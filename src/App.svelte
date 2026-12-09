@@ -55,7 +55,7 @@
     </div>
 
     <p class="mt-4 text-sm" style="color: var(--text-secondary);">
-      Faz 0 temel iskeleti hazır. Rust backend, MSVC araç zinciri ve Svelte 5 arayüzü bağlandı.
+      Phase 0 base scaffold is ready. Rust backend, MSVC toolchain, and Svelte 5 frontend are connected.
     </p>
 
     <div
@@ -71,10 +71,10 @@
         </p>
       {:else if error}
         <p style="color: var(--yellow);">
-          Tarayıcı önizleme modu (Tauri runtime bağlı değil): {error}
+          Browser preview mode (Tauri runtime not attached): {error}
         </p>
       {:else}
-        <p style="color: var(--text-muted);">Backend bilgisi yükleniyor…</p>
+        <p style="color: var(--text-muted);">Loading backend info…</p>
       {/if}
     </div>
   </section>

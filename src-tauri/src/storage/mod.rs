@@ -32,8 +32,8 @@ pub enum ThemeMode {
 #[serde(rename_all = "lowercase")]
 pub enum AppLanguage {
     #[default]
-    Tr,
     En,
+    Tr,
 }
 
 /// Persistent user configuration (`%APPDATA%/RPMsMediaTool/settings.json`).
@@ -104,7 +104,7 @@ impl Default for AppSettings {
             transcript_progress_interval: 10,
             transcript_delay: 0.5,
             theme_mode: ThemeMode::Dark,
-            language: AppLanguage::Tr,
+            language: AppLanguage::En,
             max_concurrent_downloads: 2,
             minimize_to_tray: false,
             notify_on_complete: true,
@@ -490,14 +490,14 @@ mod tests {
 
         // v3 defaults applied cleanly
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
-        assert_eq!(loaded.language, AppLanguage::Tr);
+        assert_eq!(loaded.language, AppLanguage::En);
         assert_eq!(loaded.max_concurrent_downloads, 2);
 
         // Persisted to settings.json and subsequent saves win over legacy file
         assert!(data.path().join(SETTINGS_FILENAME).is_file());
 
         let mut modified = loaded.clone();
-        modified.language = AppLanguage::En;
+        modified.language = AppLanguage::Tr;
         modified.theme_mode = ThemeMode::Light;
         modified.max_concurrent_downloads = 4;
         save_settings_to_path(&data.path().join(SETTINGS_FILENAME), &modified)
@@ -505,7 +505,7 @@ mod tests {
 
         let reloaded =
             load_or_init_settings(data.path(), Some(legacy_home.path())).expect("reload settings");
-        assert_eq!(reloaded.language, AppLanguage::En);
+        assert_eq!(reloaded.language, AppLanguage::Tr);
         assert_eq!(reloaded.theme_mode, ThemeMode::Light);
         assert_eq!(reloaded.max_concurrent_downloads, 4);
     }
@@ -580,13 +580,13 @@ mod tests {
         let data = tempdir().expect("data dir");
         fs::write(
             data.path().join(SETTINGS_FILENAME),
-            r#"{"download_path":"E:/Media","language":"en"}"#,
+            r#"{"download_path":"E:/Media","language":"tr"}"#,
         )
         .expect("write partial settings");
 
         let loaded = load_or_init_settings(data.path(), None).expect("load partial");
         assert_eq!(loaded.download_path, "E:/Media");
-        assert_eq!(loaded.language, AppLanguage::En);
+        assert_eq!(loaded.language, AppLanguage::Tr);
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
         assert_eq!(loaded.max_concurrent_downloads, 2);
         assert_eq!(loaded.default_format, "mp4");
@@ -643,10 +643,10 @@ mod tests {
         assert!((loaded.transcript_retry_delay - 3_600.0).abs() < f64::EPSILON);
 
         // Also verify BOM on v3 settings.json directly.
-        let bom_v3 = "\u{feff}{\"download_path\":\"E:/V3Bom\",\"language\":\"en\"}";
+        let bom_v3 = "\u{feff}{\"download_path\":\"E:/V3Bom\",\"language\":\"tr\"}";
         fs::write(data.path().join(SETTINGS_FILENAME), bom_v3).expect("write bom v3");
         let reloaded = load_or_init_settings(data.path(), None).expect("reload bom v3");
         assert_eq!(reloaded.download_path, "E:/V3Bom");
-        assert_eq!(reloaded.language, AppLanguage::En);
+        assert_eq!(reloaded.language, AppLanguage::Tr);
     }
 }

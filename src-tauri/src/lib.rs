@@ -277,11 +277,11 @@ mod tests {
 
         let mut updated = initial_settings.clone();
         updated.theme_mode = ThemeMode::Light;
-        updated.language = AppLanguage::En;
+        updated.language = AppLanguage::Tr;
         updated.max_concurrent_downloads = 10; // should clamp to 4
         let saved = state.save_settings(updated).expect("save settings");
         assert_eq!(saved.theme_mode, ThemeMode::Light);
-        assert_eq!(saved.language, AppLanguage::En);
+        assert_eq!(saved.language, AppLanguage::Tr);
         assert_eq!(saved.max_concurrent_downloads, 4);
 
         let history = state.list_history(None, None).expect("list history");
@@ -360,10 +360,10 @@ mod tests {
         )
         .expect("get_settings response");
         let mut settings: AppSettings = settings_res.deserialize().expect("deserialize settings");
-        assert_eq!(settings.language, AppLanguage::Tr);
+        assert_eq!(settings.language, AppLanguage::En);
 
         // 3. save_settings
-        settings.language = AppLanguage::En;
+        settings.language = AppLanguage::Tr;
         settings.max_concurrent_downloads = 99;
         let save_res = tauri::test::get_ipc_response(
             &webview,
@@ -379,7 +379,7 @@ mod tests {
         )
         .expect("save_settings response");
         let saved: AppSettings = save_res.deserialize().expect("deserialize saved settings");
-        assert_eq!(saved.language, AppLanguage::En);
+        assert_eq!(saved.language, AppLanguage::Tr);
         assert_eq!(saved.max_concurrent_downloads, 4);
 
         // 4. list_history
