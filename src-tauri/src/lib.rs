@@ -3,6 +3,7 @@ pub mod error;
 pub mod process;
 pub mod storage;
 pub mod tools;
+pub mod ytdlp;
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -20,6 +21,11 @@ use crate::tools::updater::{
     ToolInstallResult, build_http_client, install_or_update_official_tool,
 };
 use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools};
+use crate::ytdlp::models::{
+    CookieSource, DownloadOptions, DownloadProgressEvent, DownloadResult, PlaylistEntry,
+    SearchResult, VideoInfo,
+};
+use crate::ytdlp::{ActiveDownloads, ResolvedYtDlpRuntime};
 
 pub const APP_NAME: &str = "RPM's Media Tool";
 pub const APP_ID: &str = "rpms.mediatool.downloader.3.0";
@@ -49,6 +55,7 @@ pub struct AppState {
     pub db: Database,
     pub http_client: reqwest::Client,
     tool_install_lock: tokio::sync::Mutex<()>,
+    pub active_downloads: ActiveDownloads,
 }
 
 impl AppState {
@@ -73,6 +80,7 @@ impl AppState {
             db,
             http_client,
             tool_install_lock: tokio::sync::Mutex::new(()),
+            active_downloads: ActiveDownloads::default(),
         })
     }
 
@@ -133,6 +141,67 @@ impl AppState {
     pub fn clear_history(&self) -> AppResult<usize> {
         self.db.clear_history()
     }
+
+    pub fn resolve_ytdlp_runtime(&self) -> AppResult<ResolvedYtDlpRuntime> {
+        let config = self.tool_search_config()?;
+        ResolvedYtDlpRuntime::discover(&config)
+    }
+
+    pub async fn get_info(
+        &self,
+        url: &str,
+        cookie_source: Option<CookieSource>,
+    ) -> AppResult<VideoInfo> {
+        let runtime = self.resolve_ytdlp_runtime()?;
+        let cookies = cookie_source.unwrap_or_default();
+        ytdlp::get_info(url, &cookies, &runtime, None).await
+    }
+
+    pub async fn get_playlist_entries(
+        &self,
+        url: &str,
+        cookie_source: Option<CookieSource>,
+    ) -> AppResult<Vec<PlaylistEntry>> {
+        let runtime = self.resolve_ytdlp_runtime()?;
+        let cookies = cookie_source.unwrap_or_default();
+        ytdlp::get_playlist_entries(url, &cookies, &runtime, None).await
+    }
+
+    pub async fn search_youtube(
+        &self,
+        query: &str,
+        limit: Option<u32>,
+        cookie_source: Option<CookieSource>,
+    ) -> AppResult<Vec<SearchResult>> {
+        let runtime = self.resolve_ytdlp_runtime()?;
+        let cookies = cookie_source.unwrap_or_default();
+        ytdlp::search_youtube(query, limit.unwrap_or(10), &cookies, &runtime, None).await
+    }
+
+    pub async fn download_media<F>(
+        &self,
+        options: DownloadOptions,
+        on_event: F,
+    ) -> AppResult<DownloadResult>
+    where
+        F: FnMut(DownloadProgressEvent) + Send,
+    {
+        let runtime = self.resolve_ytdlp_runtime()?;
+        let max_history = self.get_settings()?.max_history;
+        ytdlp::run_download(
+            &options,
+            &runtime,
+            &self.db,
+            max_history,
+            &self.active_downloads,
+            on_event,
+        )
+        .await
+    }
+
+    pub fn cancel_download(&self, download_id: &str) -> AppResult<bool> {
+        self.active_downloads.cancel(download_id)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -155,6 +224,12 @@ pub fn run() {
             commands::save_settings,
             commands::list_history,
             commands::clear_history,
+            commands::ytdlp::get_info,
+            commands::ytdlp::get_playlist_entries,
+            commands::ytdlp::search_youtube,
+            commands::ytdlp::download_media,
+            commands::ytdlp::cancel_download,
+            commands::ytdlp::detect_browser_profiles,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RPM's Media Tool");
@@ -358,5 +433,351 @@ mod tests {
         .expect("get_tools_status response");
         let report: ToolsStatusReport = tools_res.deserialize().expect("deserialize tools report");
         assert_eq!(report.tools.len(), 5);
+    }
+
+    #[test]
+    fn tauri_ipc_router_executes_all_phase2_ytdlp_commands_end_to_end() {
+        use crate::ytdlp::models::{BrowserProfileStatus, SUPPORTED_BROWSERS};
+
+        let data = tempdir().expect("data dir");
+        let work = tempdir().expect("work dir");
+        let out_dir = work.path().join("downloads");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        let media_file = out_dir.join("IPC Video.mp4");
+        fs::write(&media_file, vec![0u8; 1024 * 1024]).expect("write 1MB media");
+
+        // Create deterministic stub payloads for info, playlist, search, and download
+        let info_payload = work.path().join("info.json");
+        fs::write(
+            &info_payload,
+            r#"{"id":"abc12345678","title":"IPC Video","webpage_url":"https://example.com/watch?v=abc12345678","duration":19,"formats":[{"format_id":"18","ext":"mp4","height":360}]}"#,
+        )
+        .expect("write info payload");
+
+        let playlist_payload = work.path().join("playlist.json");
+        fs::write(
+            &playlist_payload,
+            r#"{"_type":"playlist","id":"PL1","title":"My Playlist","entries":[{"id":"v1","ie_key":"Youtube","title":"First","duration":30},{"id":"v2","ie_key":"Youtube","title":"Second","duration":45}]}"#,
+        )
+        .expect("write playlist payload");
+
+        let search_payload = work.path().join("search.json");
+        fs::write(
+            &search_payload,
+            r#"{"_type":"playlist","id":"rust","entries":[{"id":"jNQXAC9IVRw","ie_key":"Youtube","title":"Me at the zoo","duration":19,"uploader":"jawed"}]}"#,
+        )
+        .expect("write search payload");
+
+        let done_payload = work.path().join("done.txt");
+        let done_json = serde_json::json!({
+            "title": "IPC Video",
+            "ext": "mp4",
+            "webpage_url": "https://example.com/watch?v=abc12345678",
+            "filepath": media_file.to_string_lossy().into_owned(),
+        });
+        fs::write(&done_payload, format!("RPM_DONE:{done_json}\n")).expect("write done");
+
+        // Build a single stub executable that dispatches based on CLI flags
+        #[cfg(windows)]
+        let stub_path = {
+            let p = work.path().join("stub_ytdlp.cmd");
+            let script = format!(
+                "@echo off\r\n\
+                 set MODE=download\r\n\
+                 :loop\r\n\
+                 if \"%~1\"==\"\" goto run\r\n\
+                 if \"%~1\"==\"--yes-playlist\" set MODE=playlist\r\n\
+                 if \"%~1\"==\"--dump-single-json\" if \"%MODE%\"==\"download\" set MODE=info\r\n\
+                 if \"%~1\"==\"--\" (\r\n\
+                   set \"TARGET=%~2\"\r\n\
+                   goto check_target\r\n\
+                 )\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :check_target\r\n\
+                 if \"%TARGET:~0,8%\"==\"ytsearch\" set MODE=search\r\n\
+                 :run\r\n\
+                 if \"%MODE%\"==\"playlist\" (type \"{}\" & exit /b 0)\r\n\
+                 if \"%MODE%\"==\"search\" (type \"{}\" & exit /b 0)\r\n\
+                 if \"%MODE%\"==\"info\" (type \"{}\" & exit /b 0)\r\n\
+                 echo RPM_DL^|downloading^|524288^|1048576^|NA^|50.0%%^|524288.0^|512.00KiB/s^|1^|00:01^|1^|2^|IPC Video.mp4 1>&2\r\n\
+                 type \"{}\"\r\n\
+                 exit /b 0\r\n",
+                playlist_payload.display(),
+                search_payload.display(),
+                info_payload.display(),
+                done_payload.display()
+            );
+            fs::write(&p, script).expect("write stub cmd");
+            p
+        };
+        #[cfg(unix)]
+        let stub_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = work.path().join("stub_ytdlp.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *--yes-playlist*) cat '{}' ; exit 0 ;;\n\
+                   *ytsearch*) cat '{}' ; exit 0 ;;\n\
+                   *--dump-single-json*) cat '{}' ; exit 0 ;;\n\
+                 esac\n\
+                 echo 'RPM_DL|downloading|524288|1048576|NA|50.0%|524288.0|512.00KiB/s|1|00:01|1|2|IPC Video.mp4' >&2\n\
+                 cat '{}'\n",
+                playlist_payload.display(),
+                search_payload.display(),
+                info_payload.display(),
+                done_payload.display()
+            );
+            fs::write(&p, script).expect("write stub sh");
+            let mut perms = fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).expect("chmod");
+            p
+        };
+
+        let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
+        let mut settings = state.get_settings().expect("get settings");
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, stub_path.to_string_lossy().into_owned());
+        state.save_settings(settings).expect("save stub tool path");
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::list_history,
+                commands::ytdlp::get_info,
+                commands::ytdlp::get_playlist_entries,
+                commands::ytdlp::search_youtube,
+                commands::ytdlp::download_media,
+                commands::ytdlp::cancel_download,
+                commands::ytdlp::detect_browser_profiles,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock tauri app");
+
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        let invoke_cmd = |cmd: &str, body: serde_json::Value| {
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "http://tauri.localhost".parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+        };
+
+        // 1. detect_browser_profiles
+        let profiles: Vec<BrowserProfileStatus> =
+            invoke_cmd("detect_browser_profiles", serde_json::json!({}))
+                .expect("detect_browser_profiles")
+                .deserialize()
+                .expect("deserialize profiles");
+        assert_eq!(profiles.len(), SUPPORTED_BROWSERS.len());
+
+        // 2. cancel_download (unknown ID -> false)
+        let cancelled: bool = invoke_cmd(
+            "cancel_download",
+            serde_json::json!({ "downloadId": "missing-id" }),
+        )
+        .expect("cancel_download")
+        .deserialize()
+        .expect("deserialize bool");
+        assert!(!cancelled);
+
+        // 3. get_info (validation error on malicious flag-like URL)
+        let bad_info_err = invoke_cmd("get_info", serde_json::json!({ "url": "--exec calc.exe" }))
+            .expect_err("malicious URL must return IPC error");
+        let err_val: serde_json::Value = bad_info_err;
+        assert_eq!(err_val["code"], "VALIDATION_ERROR");
+
+        // 4. get_info (valid)
+        let info: VideoInfo = invoke_cmd(
+            "get_info",
+            serde_json::json!({ "url": "https://example.com/watch?v=abc12345678" }),
+        )
+        .expect("get_info")
+        .deserialize()
+        .expect("deserialize VideoInfo");
+        assert_eq!(info.id, "abc12345678");
+        assert_eq!(info.title, "IPC Video");
+        assert_eq!(info.formats.len(), 1);
+
+        // 5. get_playlist_entries
+        let entries: Vec<PlaylistEntry> = invoke_cmd(
+            "get_playlist_entries",
+            serde_json::json!({ "url": "https://example.com/playlist?list=PL1" }),
+        )
+        .expect("get_playlist_entries")
+        .deserialize()
+        .expect("deserialize entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].title, "First");
+        assert_eq!(entries[1].index, 2);
+
+        // 6. search_youtube
+        let search: Vec<SearchResult> = invoke_cmd(
+            "search_youtube",
+            serde_json::json!({ "query": "Me at the zoo", "limit": 5 }),
+        )
+        .expect("search_youtube")
+        .deserialize()
+        .expect("deserialize search");
+        assert_eq!(search.len(), 1);
+        assert_eq!(search[0].uploader, "jawed");
+
+        // 7. download_media (with Channel + SQLite history persistence)
+        let dl_opts = DownloadOptions {
+            url: "https://example.com/watch?v=abc12345678".to_string(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            download_id: Some("ipc-dl-1".to_string()),
+            ..Default::default()
+        };
+        let dl_res: DownloadResult = invoke_cmd(
+            "download_media",
+            serde_json::json!({
+                "options": dl_opts,
+                "onEvent": "__CHANNEL__:42"
+            }),
+        )
+        .expect("download_media")
+        .deserialize()
+        .expect("deserialize DownloadResult");
+        assert_eq!(dl_res.download_id, "ipc-dl-1");
+        assert_eq!(dl_res.items.len(), 1);
+        assert!((dl_res.items[0].size_mb - 1.0).abs() < 0.01);
+
+        // 8. Verify download was persisted to SQLite download_history via list_history IPC
+        let history: Vec<HistoryEntry> = invoke_cmd("list_history", serde_json::json!({}))
+            .expect("list_history")
+            .deserialize()
+            .expect("deserialize history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].title, "IPC Video");
+    }
+
+    #[tokio::test]
+    async fn tauri_channel_delivers_serialized_download_progress_events_in_order() {
+        use std::sync::{Arc, Mutex};
+        use tauri::ipc::{Channel, InvokeResponseBody};
+
+        let data = tempdir().expect("data dir");
+        let work = tempdir().expect("work dir");
+        let out_dir = work.path().join("downloads");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        let media_file = out_dir.join("Channel Video.mp4");
+        fs::write(&media_file, vec![0u8; 512 * 1024]).expect("write media");
+
+        let done_payload = work.path().join("done.txt");
+        let done_json = serde_json::json!({
+            "title": "Channel Video",
+            "ext": "mp4",
+            "webpage_url": "https://example.com/watch?v=chan123",
+            "filepath": media_file.to_string_lossy().into_owned(),
+        });
+        fs::write(&done_payload, format!("RPM_DONE:{done_json}\n")).expect("write done");
+
+        #[cfg(windows)]
+        let stub_path = {
+            let p = work.path().join("chan_stub.cmd");
+            let script = format!(
+                "@echo off\r\n\
+                 echo RPM_DL^|downloading^|262144^|524288^|NA^|50.0%%^|262144.0^|256.00KiB/s^|1^|00:01^|1^|2^|Channel Video.mp4 1>&2\r\n\
+                 echo RPM_PP^|started^|Merger^|Channel Video.mp4 1>&2\r\n\
+                 type \"{}\"\r\n\
+                 exit /b 0\r\n",
+                done_payload.display()
+            );
+            fs::write(&p, script).expect("write cmd");
+            p
+        };
+        #[cfg(unix)]
+        let stub_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = work.path().join("chan_stub.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 echo 'RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|Channel Video.mp4' >&2\n\
+                 echo 'RPM_PP|started|Merger|Channel Video.mp4' >&2\n\
+                 cat '{}'\n",
+                done_payload.display()
+            );
+            fs::write(&p, script).expect("write sh");
+            let mut perms = fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).expect("chmod");
+            p
+        };
+
+        let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
+        let mut settings = state.get_settings().expect("get settings");
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, stub_path.to_string_lossy().into_owned());
+        state.save_settings(settings).expect("save stub tool path");
+
+        let received = Arc::new(Mutex::new(Vec::<DownloadProgressEvent>::new()));
+        let received_cb = Arc::clone(&received);
+        let channel: Channel<DownloadProgressEvent> = Channel::new(move |body| {
+            let InvokeResponseBody::Json(raw) = body else {
+                panic!("expected JSON channel payload");
+            };
+            let evt: DownloadProgressEvent =
+                serde_json::from_str(&raw).expect("deserialize channel event");
+            received_cb.lock().expect("lock").push(evt);
+            Ok(())
+        });
+
+        let dl_opts = DownloadOptions {
+            url: "https://example.com/watch?v=chan123".to_string(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            download_id: Some("chan-dl-1".to_string()),
+            ..Default::default()
+        };
+
+        let res = state
+            .download_media(dl_opts, move |event| {
+                channel.send(event).expect("send on Channel");
+            })
+            .await
+            .expect("download_media succeeds");
+
+        assert_eq!(res.download_id, "chan-dl-1");
+        let events = received.lock().expect("lock");
+        assert!(matches!(
+            events.first(),
+            Some(DownloadProgressEvent::Started { download_id, .. }) if download_id == "chan-dl-1"
+        ));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DownloadProgressEvent::Progress {
+                percent,
+                fragment_index: Some(1),
+                fragment_count: Some(2),
+                ..
+            } if (*percent - 50.0).abs() < 0.01
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DownloadProgressEvent::PostProcess {
+                stage: crate::ytdlp::models::PostProcessStage::Merging,
+                ..
+            }
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(DownloadProgressEvent::Completed { download_id, .. }) if download_id == "chan-dl-1"
+        ));
     }
 }

@@ -1,3 +1,10 @@
+pub mod ytdlp;
+
+pub use ytdlp::{
+    cancel_download, detect_browser_profiles, download_media, get_info, get_playlist_entries,
+    search_youtube,
+};
+
 use tauri::State;
 
 use crate::error::AppResult;
