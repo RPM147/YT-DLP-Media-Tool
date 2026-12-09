@@ -221,4 +221,142 @@ mod tests {
         assert_eq!(tools_report.tools.len(), 5);
         assert_eq!(tools_report.managed_bin_dir, data.path().join("bin"));
     }
+
+    #[test]
+    fn tauri_ipc_router_executes_all_phase1_commands_and_serializes_responses() {
+        let data = tempdir().expect("data dir");
+        let legacy_home = tempdir().expect("legacy home");
+        fs::write(
+            legacy_home.path().join(LEGACY_HISTORY_FILENAME),
+            r#"[{"title":"IPC Track","ext":"mp4","size_mb":12.5,"url":"https://example.com/ipc","timestamp":"2026-07-06 12:04","output_dir":"C:/DL"}]"#,
+        )
+        .expect("write legacy history");
+
+        let state = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
+            .expect("init state");
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::get_app_info,
+                commands::get_tools_status,
+                commands::install_or_update_tool,
+                commands::get_settings,
+                commands::save_settings,
+                commands::list_history,
+                commands::clear_history,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock tauri app");
+
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // 1. get_app_info
+        let info_res = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "get_app_info".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("get_app_info response");
+        let info_json: serde_json::Value = info_res.deserialize().expect("deserialize AppInfo");
+        assert_eq!(info_json["app_id"], APP_ID);
+
+        // 2. get_settings
+        let settings_res = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "get_settings".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("get_settings response");
+        let mut settings: AppSettings = settings_res.deserialize().expect("deserialize settings");
+        assert_eq!(settings.language, AppLanguage::Tr);
+
+        // 3. save_settings
+        settings.language = AppLanguage::En;
+        settings.max_concurrent_downloads = 99;
+        let save_res = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "save_settings".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: serde_json::json!({ "settings": settings }).into(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("save_settings response");
+        let saved: AppSettings = save_res.deserialize().expect("deserialize saved settings");
+        assert_eq!(saved.language, AppLanguage::En);
+        assert_eq!(saved.max_concurrent_downloads, 4);
+
+        // 4. list_history
+        let list_res = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "list_history".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: serde_json::json!({ "query": "ipc", "limit": 10 }).into(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("list_history response");
+        let entries: Vec<HistoryEntry> = list_res.deserialize().expect("deserialize history");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "IPC Track");
+
+        // 5. clear_history
+        let clear_res = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "clear_history".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("clear_history response");
+        let cleared: usize = clear_res.deserialize().expect("deserialize cleared count");
+        assert_eq!(cleared, 1);
+
+        // 6. get_tools_status
+        let tools_res = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "get_tools_status".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("get_tools_status response");
+        let report: ToolsStatusReport = tools_res.deserialize().expect("deserialize tools report");
+        assert_eq!(report.tools.len(), 5);
+    }
 }

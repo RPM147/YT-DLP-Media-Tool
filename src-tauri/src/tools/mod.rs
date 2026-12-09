@@ -105,6 +105,24 @@ pub struct ToolSearchConfig {
     pub system_path_dirs: Vec<PathBuf>,
 }
 
+fn is_repo_root(dir: &Path) -> bool {
+    dir.join("src-tauri").is_dir() && dir.join("package.json").is_file()
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 impl ToolSearchConfig {
     /// Builds the runtime discovery configuration using the priority:
     /// custom overrides -> app/repo directory -> managed AppData bin -> system PATH.
@@ -127,18 +145,22 @@ impl ToolSearchConfig {
             // During development/tests (`.../src-tauri/target/{debug|release}[/deps]`),
             // walk up to detect the repository root where local sidecar binaries may live.
             for ancestor in exe_dir.ancestors() {
-                if ancestor.join("src-tauri").is_dir() && ancestor.join("package.json").is_file() {
+                if is_repo_root(ancestor) {
                     push_unique(ancestor.to_path_buf());
                     break;
                 }
             }
         }
 
+        // Only consider `current_dir` when it actually identifies this repository root
+        // (or its `src-tauri/` directory), avoiding CWD binary-hijacking in production.
         if let Ok(cwd) = std::env::current_dir() {
-            push_unique(cwd.clone());
-            if cwd.join("Cargo.toml").is_file()
+            if is_repo_root(&cwd) {
+                push_unique(cwd);
+            } else if cwd.join("Cargo.toml").is_file()
                 && cwd.join("tauri.conf.json").is_file()
                 && let Some(parent) = cwd.parent()
+                && is_repo_root(parent)
             {
                 push_unique(parent.to_path_buf());
             }
@@ -169,7 +191,7 @@ pub fn discover_tool_path(
     config: &ToolSearchConfig,
 ) -> Option<(PathBuf, ToolSource)> {
     if let Some(custom_path) = config.custom_paths.get(&tool)
-        && custom_path.is_file()
+        && is_executable_file(custom_path)
     {
         return Some((custom_path.clone(), ToolSource::Custom));
     }
@@ -178,19 +200,19 @@ pub fn discover_tool_path(
 
     for dir in &config.app_local_dirs {
         let candidate = dir.join(binary_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some((candidate, ToolSource::AppLocal));
         }
     }
 
     let managed_candidate = config.managed_bin_dir.join(binary_name);
-    if managed_candidate.is_file() {
+    if is_executable_file(&managed_candidate) {
         return Some((managed_candidate, ToolSource::Managed));
     }
 
     for dir in &config.system_path_dirs {
         let candidate = dir.join(binary_name);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some((candidate, ToolSource::SystemPath));
         }
     }
@@ -200,25 +222,32 @@ pub fn discover_tool_path(
 
 /// Extracts a concise version string from a tool's `--version`/`-version` output.
 pub fn parse_tool_version(tool: ToolKind, output: &ProcessOutput) -> Option<String> {
-    let first_line = output
+    let lines: Vec<&str> = output
         .stdout
         .iter()
         .chain(output.stderr.iter())
         .map(|line| line.trim())
-        .find(|line| !line.is_empty())?;
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let first_line = *lines.first()?;
 
     let parsed = match tool {
         ToolKind::YtDlp => first_line.split_whitespace().next().unwrap_or(first_line),
         ToolKind::Ffmpeg | ToolKind::Ffprobe | ToolKind::Ffplay => {
-            if let Some(rest) = first_line.split("version ").nth(1) {
-                rest.split_whitespace().next().unwrap_or(first_line)
+            if let Some(version_line) = lines.iter().find(|line| line.contains("version "))
+                && let Some(rest) = version_line.split("version ").nth(1)
+            {
+                rest.split_whitespace().next().unwrap_or(version_line)
             } else {
                 first_line
             }
         }
         ToolKind::Deno => {
-            if let Some(rest) = first_line.strip_prefix("deno ") {
-                rest.split_whitespace().next().unwrap_or(first_line)
+            if let Some(deno_line) = lines.iter().find(|line| line.starts_with("deno "))
+                && let Some(rest) = deno_line.strip_prefix("deno ")
+            {
+                rest.split_whitespace().next().unwrap_or(deno_line)
             } else {
                 first_line.split_whitespace().next().unwrap_or(first_line)
             }
@@ -280,7 +309,7 @@ pub async fn inspect_single_tool(tool: ToolKind, config: &ToolSearchConfig) -> T
         },
         Err(err) => ToolStatus {
             tool,
-            available: true,
+            available: false,
             path: Some(path),
             source: Some(source),
             version: None,
@@ -468,6 +497,63 @@ mod tests {
             parse_tool_version(ToolKind::Ffplay, &out),
             Some("6.1.1".to_string())
         );
+    }
+
+    #[test]
+    fn skips_leading_warning_lines_when_parsing_ffmpeg_and_deno_versions() {
+        let ffmpeg_out = ProcessOutput {
+            exit_code: Some(0),
+            success: true,
+            stdout: vec![],
+            stderr: vec![
+                "Warning: audio device not found".to_string(),
+                "ffplay version 7.1.1 Copyright (c) 2003-2025".to_string(),
+            ],
+        };
+        assert_eq!(
+            parse_tool_version(ToolKind::Ffplay, &ffmpeg_out),
+            Some("7.1.1".to_string())
+        );
+
+        let deno_out = ProcessOutput {
+            exit_code: Some(0),
+            success: true,
+            stdout: vec![
+                "Warning: DENO_DIR fallback".to_string(),
+                "deno 2.9.9 (stable, release, x86_64-pc-windows-msvc)".to_string(),
+            ],
+            stderr: vec![],
+        };
+        assert_eq!(
+            parse_tool_version(ToolKind::Deno, &deno_out),
+            Some("2.9.9".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_or_unexecutable_binary_reports_available_false_with_error() {
+        let dir = tempdir().expect("tempdir");
+        let fake_bin = touch_fake_bin(dir.path(), ToolKind::YtDlp);
+
+        let mut custom_paths = BTreeMap::new();
+        custom_paths.insert(ToolKind::YtDlp, fake_bin.clone());
+
+        let cfg = ToolSearchConfig {
+            custom_paths,
+            app_local_dirs: vec![],
+            managed_bin_dir: dir.path().join("empty_managed"),
+            system_path_dirs: vec![],
+        };
+
+        let status = inspect_single_tool(ToolKind::YtDlp, &cfg).await;
+        assert!(!status.available, "broken binary must not report available");
+        assert_eq!(status.path, Some(fake_bin));
+        assert_eq!(status.source, Some(ToolSource::Custom));
+        assert!(status.version.is_none());
+        assert!(status.error.is_some());
+
+        let report = inspect_tools(&cfg).await;
+        assert!(!report.all_available);
     }
 
     #[tokio::test]

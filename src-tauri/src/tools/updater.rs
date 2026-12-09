@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -14,6 +15,10 @@ use crate::error::{AppError, AppResult};
 use crate::tools::{ToolKind, probe_tool_version};
 
 pub const USER_AGENT: &str = "RPMsMediaTool/3.0 (+https://github.com/RPM147/YT-DLP-Media-Tool)";
+const GITHUB_API_BASE: &str = "https://api.github.com";
+const GITHUB_WEB_BASE: &str = "https://github.com";
+const MAX_CHECKSUM_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// How a downloaded release artifact should be unpacked and placed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,11 +71,12 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
-/// Builds a shared HTTP client configured with rustls and a proper User-Agent.
+/// Builds a shared HTTP client configured with rustls, timeouts, and a proper User-Agent.
 pub fn build_http_client() -> AppResult<Client> {
     Client::builder()
         .user_agent(USER_AGENT)
-        .connect_timeout(std::time::Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
         .build()
         .map_err(AppError::from)
 }
@@ -150,13 +156,26 @@ fn official_mapping_for(tool: ToolKind) -> AppResult<OfficialReleaseMapping> {
         })
     }
 
+    #[cfg(all(
+        target_os = "windows",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    {
+        Err(AppError::Validation(format!(
+            "Automatic download for '{}' is not supported on this Windows architecture",
+            tool.id()
+        )))
+    }
+
     #[cfg(not(target_os = "windows"))]
     {
         match tool {
             ToolKind::YtDlp => {
                 #[cfg(target_os = "macos")]
                 let asset = "yt-dlp_macos";
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+                let asset = "yt-dlp_linux_aarch64";
+                #[cfg(all(not(target_os = "macos"), not(target_arch = "aarch64")))]
                 let asset = "yt-dlp_linux";
 
                 Ok(OfficialReleaseMapping {
@@ -231,10 +250,140 @@ pub fn parse_github_digest(digest: &str) -> Option<String> {
     normalize_sha256(hex_part)
 }
 
-/// Parses GNU sha256sum manifests (`SHA2-256SUMS`, `checksums.sha256`) or
+fn basename_of(raw_path: &str) -> &str {
+    let cleaned = raw_path
+        .trim()
+        .trim_matches('"')
+        .trim_start_matches('*')
+        .trim_start_matches("./")
+        .trim_start_matches(".\\");
+    cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned)
+}
+
+/// Parses PowerShell `Get-FileHash | Format-List` output (used by official Windows Deno releases):
+/// ```text
+/// Algorithm : SHA256
+/// Hash      : EFDEB5D7...
+/// Path      : C:\a\deno\deno\target\release\deno-x86_64-pc-windows-msvc.zip
+/// ```
+fn parse_powershell_filehash(text: &str, artifact_name: &str) -> Option<String> {
+    #[derive(Default)]
+    struct Record {
+        algorithm: Option<String>,
+        hash: Option<String>,
+        path: Option<String>,
+    }
+
+    let mut records: Vec<Record> = Vec::new();
+    let mut current = Record::default();
+    let mut last_field: Option<&'static str> = None;
+
+    let flush_record = |records: &mut Vec<Record>, current: &mut Record| {
+        if current.algorithm.is_some() || current.hash.is_some() || current.path.is_some() {
+            records.push(std::mem::take(current));
+        }
+    };
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            flush_record(&mut records, &mut current);
+            last_field = None;
+            continue;
+        }
+
+        // Indented continuation line (e.g. wrapped Path in PowerShell Format-List)
+        if (raw_line.starts_with(' ') || raw_line.starts_with('\t'))
+            && !trimmed.contains(':')
+            && let Some(field) = last_field
+        {
+            match field {
+                "algorithm" => {
+                    if let Some(v) = &mut current.algorithm {
+                        v.push_str(trimmed);
+                    }
+                }
+                "hash" => {
+                    if let Some(v) = &mut current.hash {
+                        v.push_str(trimmed);
+                    }
+                }
+                "path" => {
+                    if let Some(v) = &mut current.path {
+                        v.push_str(trimmed);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key_norm = key.trim().to_ascii_lowercase();
+        let val_norm = value.trim().to_string();
+
+        match key_norm.as_str() {
+            "algorithm" => {
+                if current.algorithm.is_some() {
+                    flush_record(&mut records, &mut current);
+                }
+                current.algorithm = Some(val_norm);
+                last_field = Some("algorithm");
+            }
+            "hash" => {
+                if current.hash.is_some() {
+                    flush_record(&mut records, &mut current);
+                }
+                current.hash = Some(val_norm);
+                last_field = Some("hash");
+            }
+            "path" => {
+                if current.path.is_some() {
+                    flush_record(&mut records, &mut current);
+                }
+                current.path = Some(val_norm);
+                last_field = Some("path");
+            }
+            _ => {
+                last_field = None;
+            }
+        }
+    }
+    flush_record(&mut records, &mut current);
+
+    let mut ci_fallback: Option<String> = None;
+    for rec in records {
+        if let Some(algo) = &rec.algorithm
+            && !algo.trim().eq_ignore_ascii_case("sha256")
+        {
+            continue;
+        }
+        let Some(hash) = rec.hash.as_deref().and_then(normalize_sha256) else {
+            continue;
+        };
+        let Some(path) = rec.path.as_deref() else {
+            continue;
+        };
+        let base = basename_of(path);
+        if base == artifact_name || path.trim() == artifact_name {
+            return Some(hash);
+        }
+        if ci_fallback.is_none() && base.eq_ignore_ascii_case(artifact_name) {
+            ci_fallback = Some(hash);
+        }
+    }
+
+    ci_fallback
+}
+
+/// Parses GNU sha256sum (`SHA2-256SUMS`, `checksums.sha256`), BSD `SHA256 (file) = hash`,
+/// PowerShell `Get-FileHash | Format-List` (`deno-*.zip.sha256sum` on Windows), or
 /// single-file `.sha256sum` files to extract the expected SHA256 for `artifact_name`.
 pub fn parse_sha256_for_artifact(checksum_text: &str, artifact_name: &str) -> AppResult<String> {
-    let non_empty_lines: Vec<&str> = checksum_text
+    let text = checksum_text.trim_start_matches('\u{feff}');
+    let non_empty_lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -249,22 +398,40 @@ pub fn parse_sha256_for_artifact(checksum_text: &str, artifact_name: &str) -> Ap
     let mut ci_fallback: Option<String> = None;
 
     for line in &non_empty_lines {
-        let mut parts = line.split_whitespace();
-        let Some(hash_candidate) = parts.next() else {
+        // BSD format: `SHA256 (filename) = <64-hex>`
+        if let Some(rest) = line
+            .strip_prefix("SHA256 (")
+            .or_else(|| line.strip_prefix("sha256 ("))
+            && let Some((raw_name, hash_part)) = rest.split_once(") =")
+            && let Some(normalized_hash) = normalize_sha256(hash_part)
+        {
+            let base = basename_of(raw_name);
+            if base == artifact_name || raw_name.trim() == artifact_name {
+                return Ok(normalized_hash);
+            }
+            if ci_fallback.is_none() && base.eq_ignore_ascii_case(artifact_name) {
+                ci_fallback = Some(normalized_hash);
+            }
+            continue;
+        }
+
+        // GNU sha256sum format: `<64-hex>  <filename>` or `<64-hex> *<filename>`
+        let Some((hash_candidate, rest)) = line.split_once(char::is_whitespace) else {
             continue;
         };
         let Some(normalized_hash) = normalize_sha256(hash_candidate) else {
             continue;
         };
-        let Some(raw_name) = parts.next() else {
+        let raw_name = rest.trim();
+        if raw_name.is_empty() {
             continue;
-        };
+        }
 
         let cleaned = raw_name
             .trim_start_matches('*')
             .trim_start_matches("./")
             .trim_start_matches(".\\");
-        let base_name = cleaned.rsplit(['/', '\\']).next().unwrap_or(cleaned);
+        let base_name = basename_of(cleaned);
 
         if base_name == artifact_name || cleaned == artifact_name {
             return Ok(normalized_hash);
@@ -276,6 +443,11 @@ pub fn parse_sha256_for_artifact(checksum_text: &str, artifact_name: &str) -> Ap
 
     if let Some(hash) = ci_fallback {
         return Ok(hash);
+    }
+
+    // PowerShell `Get-FileHash | Format-List` format (official Windows Deno `.sha256sum`).
+    if let Some(ps_hash) = parse_powershell_filehash(text, artifact_name) {
+        return Ok(ps_hash);
     }
 
     // Single-hash file fallback (e.g. `foo.zip.sha256sum` containing only the 64-hex hash).
@@ -343,10 +515,27 @@ pub async fn resolve_release_from_api_url(
     })
 }
 
-async fn resolve_official_artifact(client: &Client, tool: ToolKind) -> AppResult<ResolvedArtifact> {
+fn extract_release_tag_from_url(url: &reqwest::Url) -> Option<String> {
+    let (_, after_tag) = url.path().split_once("/releases/tag/")?;
+    let trimmed = after_tag.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('/') {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+async fn resolve_official_artifact_with_bases(
+    client: &Client,
+    tool: ToolKind,
+    api_base: &str,
+    web_base: &str,
+) -> AppResult<ResolvedArtifact> {
     let mapping = official_mapping_for(tool)?;
+    let api_base = api_base.trim_end_matches('/');
+    let web_base = web_base.trim_end_matches('/');
     let api_url = format!(
-        "https://api.github.com/repos/{}/{}/releases/latest",
+        "{api_base}/repos/{}/{}/releases/latest",
         mapping.owner, mapping.repo
     );
 
@@ -362,26 +551,28 @@ async fn resolve_official_artifact(client: &Client, tool: ToolKind) -> AppResult
         Ok(resolved) => Ok(resolved),
         Err(_) => {
             // Fallback when GitHub API is rate-limited: resolve the web redirect for `releases/latest`
-            // so binary and checksum URLs remain pinned to the same tag.
+            // so binary and checksum URLs remain pinned to the exact same release tag.
             let latest_web = format!(
-                "https://github.com/{}/{}/releases/latest",
+                "{web_base}/{}/{}/releases/latest",
                 mapping.owner, mapping.repo
             );
             let resp = client.head(&latest_web).send().await?;
-            let final_url = resp.url().as_str().to_string();
-            let tag = final_url
-                .rsplit("/tag/")
-                .next()
-                .filter(|seg| !seg.is_empty() && !seg.contains('/'))
-                .map(ToString::to_string);
+            if !resp.status().is_success() {
+                return Err(AppError::Network(format!(
+                    "GitHub release fallback returned HTTP {} for {}",
+                    resp.status(),
+                    latest_web
+                )));
+            }
 
+            let tag = extract_release_tag_from_url(resp.url());
             let base = match &tag {
                 Some(t) => format!(
-                    "https://github.com/{}/{}/releases/download/{}",
-                    mapping.owner, mapping.repo, t
+                    "{web_base}/{}/{}/releases/download/{t}",
+                    mapping.owner, mapping.repo
                 ),
                 None => format!(
-                    "https://github.com/{}/{}/releases/latest/download",
+                    "{web_base}/{}/{}/releases/latest/download",
                     mapping.owner, mapping.repo
                 ),
             };
@@ -398,6 +589,25 @@ async fn resolve_official_artifact(client: &Client, tool: ToolKind) -> AppResult
     }
 }
 
+async fn resolve_official_artifact(client: &Client, tool: ToolKind) -> AppResult<ResolvedArtifact> {
+    resolve_official_artifact_with_bases(client, tool, GITHUB_API_BASE, GITHUB_WEB_BASE).await
+}
+
+async fn read_bounded_text(response: reqwest::Response, max_bytes: usize) -> AppResult<String> {
+    let mut buf = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk?;
+        if buf.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(AppError::Validation(format!(
+                "Checksum manifest exceeded maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 async fn resolve_expected_sha256(client: &Client, spec: &ResolvedArtifact) -> AppResult<String> {
     let manifest_hash = match &spec.checksum_url {
         Some(url) => {
@@ -409,7 +619,7 @@ async fn resolve_expected_sha256(client: &Client, spec: &ResolvedArtifact) -> Ap
                     response.status()
                 )));
             }
-            let text = response.text().await?;
+            let text = read_bounded_text(response, MAX_CHECKSUM_MANIFEST_BYTES).await?;
             Some(parse_sha256_for_artifact(&text, &spec.artifact_name)?)
         }
         None => None,
@@ -460,17 +670,67 @@ fn set_executable_permissions(_path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+fn non_empty_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+fn backup_path_for(dest: &Path) -> PathBuf {
+    let parent = non_empty_parent(dest).unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("binary");
+    parent.join(format!(".{name}.{}.old", Uuid::new_v4().simple()))
+}
+
+fn cleanup_stale_old_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') && name_str.ends_with(".old") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Atomically replaces `dest` with `staged_tmp` inside the same filesystem directory.
+/// On Windows, if `dest` is currently executing (blocking direct overwrite), it safely
+/// renames the running binary aside to a hidden `.old` sibling, moves `staged_tmp` into
+/// place, and best-effort removes the `.old` file (rolling back on failure).
 pub fn atomic_replace_file(staged_tmp: &Path, dest: &Path) -> AppResult<()> {
-    if let Some(parent) = dest.parent() {
+    if let Some(parent) = non_empty_parent(dest) {
         fs::create_dir_all(parent)?;
     }
     set_executable_permissions(staged_tmp)?;
-    if let Err(err) = fs::rename(staged_tmp, dest) {
-        let _ = fs::remove_file(staged_tmp);
-        return Err(AppError::Io(err));
+
+    match fs::rename(staged_tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(initial_err) => {
+            #[cfg(windows)]
+            if dest.exists() {
+                let backup = backup_path_for(dest);
+                if fs::rename(dest, &backup).is_ok() {
+                    match fs::rename(staged_tmp, dest) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&backup);
+                            return Ok(());
+                        }
+                        Err(second_err) => {
+                            let _ = fs::rename(&backup, dest);
+                            let _ = fs::remove_file(staged_tmp);
+                            return Err(AppError::Io(second_err));
+                        }
+                    }
+                }
+            }
+
+            let _ = fs::remove_file(staged_tmp);
+            Err(AppError::Io(initial_err))
+        }
     }
-    Ok(())
 }
 
 fn extract_zip_binaries_atomically(
@@ -489,7 +749,7 @@ fn extract_zip_binaries_atomically(
     };
 
     for idx in 0..archive.len() {
-        let mut entry = archive.by_index(idx)?;
+        let entry = archive.by_index(idx)?;
         if entry.is_dir() || entry.is_symlink() {
             continue;
         }
@@ -509,6 +769,14 @@ fn extract_zip_binaries_atomically(
             continue;
         }
 
+        if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+            cleanup_staged(&staged);
+            return Err(AppError::Archive(format!(
+                "Archive entry '{}' exceeds maximum allowed size ({MAX_EXTRACTED_BINARY_BYTES} bytes)",
+                entry_name
+            )));
+        }
+
         let stage_path = managed_bin_dir.join(format!(
             ".{matched_target}.{}.stage.tmp",
             Uuid::new_v4().simple()
@@ -516,9 +784,17 @@ fn extract_zip_binaries_atomically(
 
         let write_result = (|| -> AppResult<()> {
             let mut out = File::create(&stage_path)?;
-            std::io::copy(&mut entry, &mut out)?;
+            let mut limited = entry.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+            let copied = std::io::copy(&mut limited, &mut out)?;
+            if copied > MAX_EXTRACTED_BINARY_BYTES {
+                return Err(AppError::Archive(format!(
+                    "Archive entry '{}' exceeded maximum allowed uncompressed size ({MAX_EXTRACTED_BINARY_BYTES} bytes)",
+                    entry_name
+                )));
+            }
             out.flush()?;
             out.sync_all()?;
+            set_executable_permissions(&stage_path)?;
             Ok(())
         })();
 
@@ -543,13 +819,53 @@ fn extract_zip_binaries_atomically(
         }
     }
 
-    let mut placed = Vec::with_capacity(target_filenames.len());
+    // Replace all binaries with rollback on partial failure so a suite (ffmpeg/ffprobe/ffplay)
+    // is never left half-upgraded.
+    let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(target_filenames.len());
+    let rollback = |committed: &[(PathBuf, Option<PathBuf>)],
+                    remaining_staged: &HashMap<String, PathBuf>| {
+        for (dest, backup) in committed.iter().rev() {
+            let _ = fs::remove_file(dest);
+            if let Some(old) = backup {
+                let _ = fs::rename(old, dest);
+            }
+        }
+        cleanup_staged(remaining_staged);
+    };
+
     for target in target_filenames {
         let stage_path = staged.remove(target).expect("verified staged binary");
         let final_path = managed_bin_dir.join(target);
-        if let Err(err) = atomic_replace_file(&stage_path, &final_path) {
-            cleanup_staged(&staged);
-            return Err(err);
+
+        let backup = if final_path.exists() {
+            let old = backup_path_for(&final_path);
+            if let Err(err) = fs::rename(&final_path, &old) {
+                let _ = fs::remove_file(&stage_path);
+                rollback(&committed, &staged);
+                return Err(AppError::Io(err));
+            }
+            Some(old)
+        } else {
+            None
+        };
+
+        if let Err(err) = fs::rename(&stage_path, &final_path) {
+            let _ = fs::remove_file(&stage_path);
+            if let Some(old) = backup {
+                let _ = fs::rename(&old, &final_path);
+            }
+            rollback(&committed, &staged);
+            return Err(AppError::Io(err));
+        }
+
+        committed.push((final_path, backup));
+    }
+
+    let mut placed = Vec::with_capacity(committed.len());
+    for (final_path, backup) in committed {
+        if let Some(old) = backup {
+            // Best-effort removal; if running on Windows, swept on next install.
+            let _ = fs::remove_file(old);
         }
         placed.push(final_path);
     }
@@ -567,6 +883,7 @@ pub async fn install_resolved_artifact(
 ) -> AppResult<ToolInstallResult> {
     let expected_sha256 = resolve_expected_sha256(client, spec).await?;
     fs::create_dir_all(managed_bin_dir)?;
+    cleanup_stale_old_files(managed_bin_dir);
 
     let download_tmp = managed_bin_dir.join(format!(
         ".download-{}-{}.tmp",
@@ -627,13 +944,13 @@ pub async fn install_resolved_artifact(
             let zip_tmp = download_tmp.clone();
             let bin_dir = managed_bin_dir.to_path_buf();
             let targets = target_filenames.clone();
-            let extracted = tokio::task::spawn_blocking(move || {
+            let join_res = tokio::task::spawn_blocking(move || {
                 extract_zip_binaries_atomically(&zip_tmp, &bin_dir, &targets)
             })
-            .await
-            .map_err(|err| AppError::Internal(format!("Zip extraction task failed: {err}")))?;
+            .await;
             let _ = fs::remove_file(&download_tmp);
-            extracted?
+            join_res
+                .map_err(|err| AppError::Internal(format!("Zip extraction task failed: {err}")))??
         }
     };
 
@@ -1206,5 +1523,245 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn checksum_parser_supports_windows_deno_powershell_format_bsd_and_bom() {
+        let deno_real_windows_sha256sum = "\u{feff}\r\nAlgorithm : SHA256\r\nHash      : EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE\r\nPath      : C:\\a\\deno\\deno\\target\\release\\deno-x86_64-pc-windows-msvc.zip\r\n\r\n";
+
+        assert_eq!(
+            parse_sha256_for_artifact(
+                deno_real_windows_sha256sum,
+                "deno-x86_64-pc-windows-msvc.zip"
+            )
+            .expect("PowerShell Get-FileHash output must parse"),
+            "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade"
+        );
+
+        // Wrong artifact name in Path must be rejected.
+        assert!(
+            parse_sha256_for_artifact(deno_real_windows_sha256sum, "other-artifact.zip").is_err()
+        );
+
+        // Non-SHA256 algorithm (e.g. SHA1) must be rejected.
+        let wrong_algo = "Algorithm : SHA1\r\nHash      : EFDEB5D780FABA02B4AF2DDDAAAE6B360C188F97F0E43774DF56E0240B7AEADE\r\nPath      : C:\\deno-x86_64-pc-windows-msvc.zip\r\n";
+        assert!(parse_sha256_for_artifact(wrong_algo, "deno-x86_64-pc-windows-msvc.zip").is_err());
+
+        // BSD format + UTF-8 BOM.
+        let hash = "c".repeat(64);
+        let bsd = format!("\u{feff}SHA256 (./bin/yt-dlp.exe) = {hash}\n");
+        assert_eq!(
+            parse_sha256_for_artifact(&bsd, "yt-dlp.exe").expect("BSD format"),
+            hash
+        );
+    }
+
+    #[test]
+    fn release_tag_extraction_handles_trailing_slash_query_and_non_tag_urls() {
+        let normal =
+            reqwest::Url::parse("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06")
+                .unwrap();
+        assert_eq!(
+            extract_release_tag_from_url(&normal).as_deref(),
+            Some("2026.12.06")
+        );
+
+        let with_query_and_slash = reqwest::Url::parse(
+            "https://github.com/denoland/deno/releases/tag/v2.9.9/?ref=abc#top",
+        )
+        .unwrap();
+        assert_eq!(
+            extract_release_tag_from_url(&with_query_and_slash).as_deref(),
+            Some("v2.9.9")
+        );
+
+        let non_tag =
+            reqwest::Url::parse("https://github.com/yt-dlp/yt-dlp/releases/latest").unwrap();
+        assert_eq!(extract_release_tag_from_url(&non_tag), None);
+    }
+
+    #[tokio::test]
+    async fn api_rate_limit_403_falls_back_to_pinned_web_redirect_and_verifies_sha256() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect test server");
+        let addr = listener.local_addr().expect("addr");
+        let base_url = format!("http://{addr}");
+
+        let mapping = official_mapping_for(ToolKind::YtDlp).expect("yt-dlp mapping");
+        let payload = b"rate-limit-fallback-yt-dlp-binary".to_vec();
+        let payload_hash = sha256_hex(&payload);
+        let sums = format!("{payload_hash}  {}\n", mapping.asset_name).into_bytes();
+
+        let api_path = format!("/repos/{}/{}/releases/latest", mapping.owner, mapping.repo);
+        let web_latest = format!("/{}/{}/releases/latest", mapping.owner, mapping.repo);
+        let web_tag = format!(
+            "/{}/{}/releases/tag/2026.12.06",
+            mapping.owner, mapping.repo
+        );
+        let dl_path = format!(
+            "/{}/{}/releases/download/2026.12.06/{}",
+            mapping.owner, mapping.repo, mapping.asset_name
+        );
+        let sum_path = format!(
+            "/{}/{}/releases/download/2026.12.06/{}",
+            mapping.owner, mapping.repo, mapping.checksum_asset_name
+        );
+
+        let server_base = base_url.clone();
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let server_base = server_base.clone();
+                let api_path = api_path.clone();
+                let web_latest = web_latest.clone();
+                let web_tag = web_tag.clone();
+                let dl_path = dl_path.clone();
+                let sum_path = sum_path.clone();
+                let server_payload = server_payload.clone();
+                let sums = sums.clone();
+
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut line_parts = req.lines().next().unwrap_or("").split_whitespace();
+                    let method = line_parts.next().unwrap_or("GET");
+                    let path = line_parts.next().unwrap_or("/");
+
+                    if path == api_path {
+                        let body = b"{\"message\":\"API rate limit exceeded\"}";
+                        let hdr = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = socket.write_all(body).await;
+                        }
+                    } else if path == web_latest {
+                        let hdr = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {server_base}{web_tag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                    } else if path == web_tag {
+                        let hdr =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                    } else if path == dl_path {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            server_payload.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = socket.write_all(&server_payload).await;
+                        }
+                    } else if path == sum_path {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sums.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = socket.write_all(&sums).await;
+                        }
+                    } else {
+                        let hdr = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let client = build_http_client().expect("http client");
+        let resolved =
+            resolve_official_artifact_with_bases(&client, ToolKind::YtDlp, &base_url, &base_url)
+                .await
+                .expect("fallback should resolve pinned release tag");
+
+        assert_eq!(resolved.release_tag.as_deref(), Some("2026.12.06"));
+        assert!(
+            resolved
+                .download_url
+                .contains("/releases/download/2026.12.06/")
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let managed_bin = dir.path().join("bin");
+        let installed =
+            install_resolved_artifact(&client, &resolved, &managed_bin, ToolKind::YtDlp)
+                .await
+                .expect("install via fallback");
+        assert_eq!(installed.sha256, payload_hash);
+        assert_eq!(fs::read(&installed.path).expect("read installed"), payload);
+
+        server.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn atomic_replace_replaces_currently_running_windows_executable() {
+        use crate::process::{ManagedChild, ProcessSpec};
+
+        let dir = tempdir().expect("tempdir");
+        let target_exe = dir.path().join("running-tool.exe");
+        let ping_src = Path::new(r"C:\Windows\System32\PING.EXE");
+        if !ping_src.is_file() {
+            return;
+        }
+        fs::copy(ping_src, &target_exe).expect("copy ping.exe");
+
+        // Launch the copied executable so Windows holds an active image lock on `target_exe`.
+        let spec = ProcessSpec::new(&target_exe).args(["-n", "20", "127.0.0.1"]);
+        let mut child = ManagedChild::spawn(&spec).expect("spawn running exe");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let staged = dir.path().join(".running-tool.stage.tmp");
+        fs::write(&staged, b"NEW-UPDATED-BINARY-BYTES").expect("write staged");
+
+        atomic_replace_file(&staged, &target_exe)
+            .expect("atomic_replace_file should side-step running Windows executable");
+        assert_eq!(
+            fs::read(&target_exe).expect("read replaced binary"),
+            b"NEW-UPDATED-BINARY-BYTES"
+        );
+
+        child.terminate_and_reap().await;
+        cleanup_stale_old_files(dir.path());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live internet access to GitHub Releases"]
+    async fn live_github_install_verifies_and_probes_ytdlp_and_deno() {
+        let dir = tempdir().expect("tempdir");
+        let managed_bin = dir.path().join("bin");
+        let client = build_http_client().expect("client");
+
+        let ytdlp = install_or_update_official_tool(&client, ToolKind::YtDlp, &managed_bin)
+            .await
+            .expect("live yt-dlp install");
+        assert!(ytdlp.path.is_file());
+        assert!(
+            ytdlp.version.as_deref().is_some_and(|v| !v.is_empty()),
+            "expected probed yt-dlp version"
+        );
+
+        let deno = install_or_update_official_tool(&client, ToolKind::Deno, &managed_bin)
+            .await
+            .expect("live deno install (verifies Windows PowerShell .sha256sum parser)");
+        assert!(deno.path.is_file());
+        assert!(
+            deno.version.as_deref().is_some_and(|v| !v.is_empty()),
+            "expected probed deno version"
+        );
     }
 }

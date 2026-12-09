@@ -2,8 +2,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use rusqlite::functions::FunctionFlags;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -161,7 +162,7 @@ impl Database {
     /// Opens or creates a file-backed SQLite database in WAL mode, applies pending
     /// schema migrations, and recovers interrupted in-progress queue items.
     pub fn open(path: &Path) -> AppResult<Self> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
@@ -181,6 +182,17 @@ impl Database {
         }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+
+        conn.create_scalar_function(
+            "unicode_contains",
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let haystack: String = ctx.get(0)?;
+                let needle_folded: String = ctx.get(1)?;
+                Ok(unicode_fold(&haystack).contains(&needle_folded))
+            },
+        )?;
 
         apply_migrations(&mut conn)?;
 
@@ -235,7 +247,7 @@ impl Database {
             return Ok(0);
         }
 
-        let parsed_entries = if legacy_history_path.is_file() {
+        let mut parsed_entries = if legacy_history_path.is_file() {
             fs::read_to_string(legacy_history_path)
                 .ok()
                 .map(|raw| parse_legacy_history_entries(&raw))
@@ -244,6 +256,12 @@ impl Database {
             Vec::new()
         };
 
+        // Respect max_history upfront (legacy array is newest-first) so `inserted`
+        // matches the exact number of persisted rows.
+        if let Some(limit) = max_history {
+            parsed_entries.truncate(limit.max(1) as usize);
+        }
+
         let tx = conn.transaction()?;
         let mut inserted = 0usize;
 
@@ -251,7 +269,12 @@ impl Database {
         // `created_at DESC` and `rowid DESC` preserve the original ordering.
         for entry in parsed_entries.into_iter().rev() {
             let id = Uuid::new_v4().to_string();
-            let created_at = entry.created_at.unwrap_or_else(|| Utc::now().to_rfc3339());
+            let created_at = entry
+                .created_at
+                .as_deref()
+                .map(normalize_timestamp)
+                .unwrap_or_else(now_utc_iso);
+            let size_mb = sanitize_non_negative_f64(entry.size_mb);
             tx.execute(
                 "INSERT INTO download_history
                     (id, title, url, ext, size_mb, output_dir, file_path, created_at)
@@ -261,7 +284,7 @@ impl Database {
                     entry.title,
                     entry.url,
                     entry.ext,
-                    entry.size_mb,
+                    size_mb,
                     entry.output_dir,
                     entry.file_path,
                     created_at,
@@ -292,8 +315,10 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let created_at = entry
             .created_at
-            .clone()
-            .unwrap_or_else(|| Utc::now().to_rfc3339());
+            .as_deref()
+            .map(normalize_timestamp)
+            .unwrap_or_else(now_utc_iso);
+        let size_mb = sanitize_non_negative_f64(entry.size_mb);
 
         let tx = conn.transaction()?;
         tx.execute(
@@ -305,7 +330,7 @@ impl Database {
                 entry.title,
                 entry.url,
                 entry.ext,
-                entry.size_mb,
+                size_mb,
                 entry.output_dir,
                 entry.file_path,
                 created_at,
@@ -321,7 +346,7 @@ impl Database {
             title: entry.title.clone(),
             url: entry.url.clone(),
             ext: entry.ext.clone(),
-            size_mb: entry.size_mb,
+            size_mb,
             output_dir: entry.output_dir.clone(),
             file_path: entry.file_path.clone(),
             created_at,
@@ -338,17 +363,17 @@ impl Database {
         let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
 
         let rows = if let Some(q) = trimmed_query {
-            let pattern = format!("%{}%", escape_like(q));
+            let folded = unicode_fold(q);
             let mut stmt = conn.prepare(
                 "SELECT id, title, url, ext, size_mb, output_dir, file_path, created_at
                  FROM download_history
-                 WHERE LOWER(title) LIKE LOWER(?1) ESCAPE '\\'
-                    OR LOWER(url) LIKE LOWER(?1) ESCAPE '\\'
-                    OR LOWER(ext) LIKE LOWER(?1) ESCAPE '\\'
+                 WHERE unicode_contains(title, ?1)
+                    OR unicode_contains(url, ?1)
+                    OR unicode_contains(ext, ?1)
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT ?2",
             )?;
-            let mapped = stmt.query_map(params![pattern, effective_limit], map_history_row)?;
+            let mapped = stmt.query_map(params![folded, effective_limit], map_history_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare(
@@ -386,7 +411,7 @@ impl Database {
     ) -> AppResult<QueueItemRecord> {
         let conn = self.lock_conn()?;
         let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc_iso();
         conn.execute(
             "INSERT INTO queue_items
                 (id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at)
@@ -441,7 +466,8 @@ impl Database {
         error_msg: Option<&str>,
     ) -> AppResult<bool> {
         let conn = self.lock_conn()?;
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc_iso();
+        let progress_pct = sanitize_progress_pct(progress_pct);
         let changed = conn.execute(
             "UPDATE queue_items
              SET status = ?2, progress_pct = ?3, error_msg = ?4, updated_at = ?5
@@ -453,7 +479,7 @@ impl Database {
 
     pub fn recover_interrupted_queue_items(&self) -> AppResult<usize> {
         let conn = self.lock_conn()?;
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE queue_items
              SET status = 'queued', updated_at = ?1
@@ -472,7 +498,7 @@ impl Database {
     ) -> AppResult<TranscriptQueueRecord> {
         let conn = self.lock_conn()?;
         let id = Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc_iso();
         conn.execute(
             "INSERT INTO transcript_queue
                 (id, url, request_json, status, error_msg, sort_order, created_at, updated_at)
@@ -517,7 +543,7 @@ impl Database {
 
     pub fn recover_interrupted_transcript_queue(&self) -> AppResult<usize> {
         let conn = self.lock_conn()?;
-        let now = Utc::now().to_rfc3339();
+        let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE transcript_queue
              SET status = 'queued', updated_at = ?1
@@ -588,15 +614,70 @@ impl Database {
     }
 }
 
+fn now_utc_iso() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Normalizes legacy local timestamps (`"YYYY-MM-DD HH:MM"` / `"YYYY-MM-DD HH:MM:SS"`)
+/// and RFC3339 strings into fixed-width UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
+/// so SQLite `ORDER BY created_at DESC` is strictly chronological across legacy and v3 rows.
+pub fn normalize_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+    }
+
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            let utc_dt = Local
+                .from_local_datetime(&naive)
+                .earliest()
+                .map(|local_dt| local_dt.with_timezone(&Utc))
+                .unwrap_or_else(|| Utc.from_utc_datetime(&naive));
+            return utc_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
+        }
+    }
+
+    trimmed.to_string()
+}
+
+fn sanitize_non_negative_f64(value: f64) -> f64 {
+    if value.is_finite() && value >= 0.0 {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_progress_pct(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+fn unicode_fold(input: &str) -> String {
+    input
+        .to_lowercase()
+        .chars()
+        .filter(|&ch| ch != '\u{0307}')
+        .map(|ch| if ch == 'ı' { 'i' } else { ch })
+        .collect()
+}
+
 fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
-    conn.execute_batch(
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
             applied_at TEXT NOT NULL
         );",
     )?;
 
-    let v1_applied: Option<i64> = conn
+    let v1_applied: Option<i64> = tx
         .query_row(
             "SELECT version FROM schema_migrations WHERE version = 1",
             [],
@@ -605,15 +686,14 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
         .optional()?;
 
     if v1_applied.is_none() {
-        let tx = conn.transaction()?;
         tx.execute_batch(MIGRATION_V1_SQL)?;
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-            params![Utc::now().to_rfc3339()],
+            params![now_utc_iso()],
         )?;
-        tx.commit()?;
     }
 
+    tx.commit()?;
     Ok(())
 }
 
@@ -629,20 +709,6 @@ fn trim_history_tx(tx: &rusqlite::Transaction<'_>, max_history: u32) -> AppResul
         params![keep],
     )?;
     Ok(())
-}
-
-fn escape_like(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
@@ -661,7 +727,8 @@ fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
 /// Safely parses legacy `~/.mediafetch_history.json` arrays, skipping malformed
 /// elements while retaining all valid entries.
 pub fn parse_legacy_history_entries(raw: &str) -> Vec<NewHistoryEntry> {
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+    else {
         return Vec::new();
     };
 
@@ -799,7 +866,11 @@ mod tests {
         let items = db.list_history(None, None).expect("list history");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "Newest Video");
-        assert_eq!(items[0].created_at, "2026-07-06 12:04");
+        assert!(
+            DateTime::parse_from_rfc3339(&items[0].created_at).is_ok(),
+            "legacy timestamp should normalize to RFC3339 UTC, got {}",
+            items[0].created_at
+        );
         assert_eq!(items[1].title, "Older Video");
         assert_eq!(items[1].ext, "mp3");
 
@@ -967,5 +1038,119 @@ mod tests {
         let remaining = db2.list_history(None, None).expect("list remaining");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].title, "Second In Legacy");
+    }
+
+    #[test]
+    fn history_search_supports_turkish_unicode_case_folding_and_bom_import_count() {
+        let dir = tempdir().expect("tempdir");
+        let legacy_path = dir.path().join("bom_history.json");
+        let bom_json = "\u{feff}[
+            {\"title\":\"BU SEFER DAĞA BEN ÇIKTIM! [PUBG]\",\"ext\":\"mp4\",\"size_mb\":918.02,\"url\":\"https://example.com/1\",\"timestamp\":\"2026-07-06 12:04\",\"output_dir\":\"C:/DL\"},
+            {\"title\":\"İstanbul Şehir Turu\",\"ext\":\"mp4\",\"size_mb\":100.0,\"url\":\"https://example.com/2\",\"timestamp\":\"2026-07-05 10:00\",\"output_dir\":\"C:/DL\"},
+            {\"title\":\"Third Excess Entry\",\"ext\":\"mp4\",\"size_mb\":50.0,\"url\":\"https://example.com/3\",\"timestamp\":\"2026-07-04 08:00\",\"output_dir\":\"C:/DL\"}
+        ]";
+        fs::write(&legacy_path, bom_json).expect("write bom history");
+
+        let db = Database::open_in_memory().expect("open db");
+        // Only 2 should be inserted and reported when max_history = 2.
+        let imported = db
+            .import_legacy_history_once(&legacy_path, Some(2))
+            .expect("import capped");
+        assert_eq!(imported, 2);
+
+        let daga = db.list_history(Some("dağa"), None).expect("search dağa");
+        assert_eq!(daga.len(), 1);
+        assert_eq!(daga[0].title, "BU SEFER DAĞA BEN ÇIKTIM! [PUBG]");
+
+        let ciktim = db
+            .list_history(Some("çıktım"), None)
+            .expect("search çıktım");
+        assert_eq!(ciktim.len(), 1);
+
+        let istanbul = db
+            .list_history(Some("istanbul"), None)
+            .expect("search istanbul");
+        assert_eq!(istanbul.len(), 1);
+        assert_eq!(istanbul[0].title, "İstanbul Şehir Turu");
+    }
+
+    #[test]
+    fn mixed_legacy_and_rfc3339_timestamps_sort_chronologically_and_sanitize_non_finite_floats() {
+        let db = Database::open_in_memory().expect("open db");
+
+        // Legacy local timestamp at 12:00 and a UTC RFC3339 timestamp 10 minutes earlier on the same day.
+        let legacy_noon = normalize_timestamp("2026-07-06 12:00");
+        let legacy_dt = DateTime::parse_from_rfc3339(&legacy_noon)
+            .expect("valid rfc3339")
+            .with_timezone(&Utc);
+        let earlier_utc = (legacy_dt - chrono::Duration::minutes(10)).to_rfc3339();
+        let later_utc = (legacy_dt + chrono::Duration::minutes(10)).to_rfc3339();
+
+        db.add_history_entry(
+            &NewHistoryEntry {
+                title: "Earlier RFC3339".into(),
+                url: "https://e/earlier".into(),
+                ext: "mp4".into(),
+                size_mb: f64::NAN,
+                output_dir: "C:/DL".into(),
+                file_path: None,
+                created_at: Some(earlier_utc),
+            },
+            None,
+        )
+        .expect("insert earlier");
+
+        db.add_history_entry(
+            &NewHistoryEntry {
+                title: "Middle Legacy".into(),
+                url: "https://e/middle".into(),
+                ext: "mp4".into(),
+                size_mb: f64::INFINITY,
+                output_dir: "C:/DL".into(),
+                file_path: None,
+                created_at: Some("2026-07-06 12:00".into()),
+            },
+            None,
+        )
+        .expect("insert middle");
+
+        db.add_history_entry(
+            &NewHistoryEntry {
+                title: "Later RFC3339".into(),
+                url: "https://e/later".into(),
+                ext: "mp4".into(),
+                size_mb: -5.0,
+                output_dir: "C:/DL".into(),
+                file_path: None,
+                created_at: Some(later_utc),
+            },
+            None,
+        )
+        .expect("insert later");
+
+        let rows = db.list_history(None, None).expect("list sorted");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].title, "Later RFC3339");
+        assert_eq!(rows[1].title, "Middle Legacy");
+        assert_eq!(rows[2].title, "Earlier RFC3339");
+        assert!(rows.iter().all(|r| r.size_mb == 0.0));
+
+        // Verify queue progress sanitization for NaN / Infinity / out-of-range.
+        let q = db
+            .insert_queue_item("https://e/q", "Q", "{}", "downloading", 0)
+            .expect("insert queue");
+        assert!(
+            db.update_queue_item_status(&q.id, "downloading", f64::NAN, None)
+                .expect("update nan")
+        );
+        assert_eq!(db.list_queue_items().expect("list q")[0].progress_pct, 0.0);
+        assert!(
+            db.update_queue_item_status(&q.id, "downloading", 150.0, None)
+                .expect("update >100")
+        );
+        assert_eq!(
+            db.list_queue_items().expect("list q")[0].progress_pct,
+            100.0
+        );
     }
 }

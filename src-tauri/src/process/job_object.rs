@@ -8,7 +8,7 @@ mod platform {
     use std::ffi::c_void;
     use std::ptr;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -17,6 +17,7 @@ mod platform {
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
     const STILL_ACTIVE: u32 = 259;
@@ -108,6 +109,10 @@ mod platform {
                 self.handle = ptr::null_mut();
             }
         }
+
+        /// No-op on Windows: Job Object handles are kernel-referenced (immune to PID reuse)
+        /// and closing on Drop still guarantees cleanup of any stray descendant processes.
+        pub fn disarm(&mut self) {}
     }
 
     impl Drop for ProcessGuard {
@@ -127,6 +132,22 @@ mod platform {
         if pid == 0 {
             return false;
         }
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if !handle.is_null() {
+            let wait_state = unsafe { WaitForSingleObject(handle, 0) };
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return wait_state == WAIT_TIMEOUT;
+        }
+
+        // Fall back to query-only access if SYNCHRONIZE is denied by ACLs.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
             return unsafe { GetLastError() == ERROR_ACCESS_DENIED };
@@ -172,6 +193,12 @@ mod platform {
                     let _ = libc::kill(-pgid, libc::SIGKILL);
                 }
             }
+        }
+
+        /// Disarms the Unix process-group guard after the child has been waited/reaped
+        /// cleanly so a later `Drop` cannot signal a recycled PID.
+        pub fn disarm(&mut self) {
+            self.pgid = None;
         }
     }
 

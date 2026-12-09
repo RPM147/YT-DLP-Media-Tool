@@ -119,29 +119,35 @@ impl AppSettings {
     pub fn sanitize(&mut self) {
         let defaults = Self::default();
 
-        if self.download_path.trim().is_empty() {
-            self.download_path = defaults.download_path;
-        }
-        if self.default_quality.trim().is_empty() {
-            self.default_quality = defaults.default_quality;
-        }
-        if self.default_format.trim().is_empty() {
-            self.default_format = defaults.default_format;
-        }
-        if self.default_audio_quality.trim().is_empty() {
-            self.default_audio_quality = defaults.default_audio_quality;
-        }
-        if self.transcript_output_path.trim().is_empty() {
-            self.transcript_output_path = defaults.transcript_output_path;
-        }
-        if self.transcript_languages.trim().is_empty() {
-            self.transcript_languages = defaults.transcript_languages;
-        }
+        let normalize_non_empty = |field: &mut String, fallback: String| {
+            let trimmed = field.trim();
+            if trimmed.is_empty() {
+                *field = fallback;
+            } else if trimmed.len() != field.len() {
+                *field = trimmed.to_string();
+            }
+        };
 
-        if !matches!(
-            self.transcript_output_format.as_str(),
-            "both" | "txt" | "md"
-        ) {
+        normalize_non_empty(&mut self.download_path, defaults.download_path);
+        normalize_non_empty(&mut self.default_quality, defaults.default_quality);
+        normalize_non_empty(&mut self.default_format, defaults.default_format);
+        normalize_non_empty(
+            &mut self.default_audio_quality,
+            defaults.default_audio_quality,
+        );
+        normalize_non_empty(
+            &mut self.transcript_output_path,
+            defaults.transcript_output_path,
+        );
+        normalize_non_empty(
+            &mut self.transcript_languages,
+            defaults.transcript_languages,
+        );
+
+        let normalized_format = self.transcript_output_format.trim().to_ascii_lowercase();
+        if matches!(normalized_format.as_str(), "both" | "txt" | "md") {
+            self.transcript_output_format = normalized_format;
+        } else {
             self.transcript_output_format = defaults.transcript_output_format;
         }
 
@@ -159,9 +165,13 @@ impl AppSettings {
 
         if !self.transcript_retry_delay.is_finite() || self.transcript_retry_delay < 0.0 {
             self.transcript_retry_delay = defaults.transcript_retry_delay;
+        } else {
+            self.transcript_retry_delay = self.transcript_retry_delay.min(3_600.0);
         }
         if !self.transcript_delay.is_finite() || self.transcript_delay < 0.0 {
             self.transcript_delay = defaults.transcript_delay;
+        } else {
+            self.transcript_delay = self.transcript_delay.min(3_600.0);
         }
 
         self.custom_tool_paths.retain(|_, value| {
@@ -217,7 +227,10 @@ pub fn default_downloads_dir() -> PathBuf {
 /// Writes `bytes` atomically to `target` using a same-directory temporary file,
 /// `sync_all`, and atomic rename.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> AppResult<()> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     let file_name = target
@@ -289,7 +302,7 @@ fn read_f64(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
 /// mirroring `legacy-python/core/config.py` so a single malformed field never drops
 /// the rest of the user's preferences.
 pub fn import_legacy_settings_from_str(raw: &str) -> Option<AppSettings> {
-    let value: Value = serde_json::from_str(raw).ok()?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let obj = value.as_object()?;
 
     let mut settings = AppSettings::default();
@@ -378,14 +391,18 @@ pub fn load_or_init_settings(
     let settings_path = data_dir.join(SETTINGS_FILENAME);
 
     if settings_path.is_file() {
-        let raw = fs::read_to_string(&settings_path)?;
-        match serde_json::from_str::<AppSettings>(&raw) {
-            Ok(mut parsed) => {
+        let bytes = fs::read(&settings_path)?;
+        let parsed_res = std::str::from_utf8(&bytes).ok().and_then(|raw| {
+            serde_json::from_str::<AppSettings>(raw.trim_start_matches('\u{feff}')).ok()
+        });
+
+        match parsed_res {
+            Some(mut parsed) => {
                 parsed.sanitize();
                 return Ok(parsed);
             }
-            Err(_) => {
-                // Preserve corrupted settings file for inspection and recover cleanly.
+            None => {
+                // Preserve corrupted (invalid UTF-8 or malformed JSON) settings file and recover cleanly.
                 let backup = data_dir.join(format!("{SETTINGS_FILENAME}.corrupt"));
                 let _ = fs::rename(&settings_path, &backup);
                 let defaults = AppSettings::default();
@@ -589,5 +606,47 @@ mod tests {
                 .is_file()
         );
         assert!(settings_path.is_file());
+    }
+
+    #[test]
+    fn non_utf8_corrupt_settings_recovers_without_crashing_startup() {
+        let data = tempdir().expect("data dir");
+        let settings_path = data.path().join(SETTINGS_FILENAME);
+        fs::write(&settings_path, [0xFF, 0xFE, 0x00, 0x80]).expect("write invalid utf8");
+
+        let recovered = load_or_init_settings(data.path(), None).expect("recover non-utf8");
+        assert_eq!(recovered.default_format, "mp4");
+        assert!(
+            data.path()
+                .join(format!("{SETTINGS_FILENAME}.corrupt"))
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn utf8_bom_settings_and_legacy_files_load_cleanly_and_sanitize_caps_huge_delays() {
+        let data = tempdir().expect("data dir");
+        let legacy_home = tempdir().expect("legacy home");
+
+        let bom_legacy = "\u{feff}{\"download_path\":\"  D:/BOMDownloads  \",\"transcript_output_format\":\" MD \",\"transcript_delay\":1e300,\"transcript_retry_delay\":999999.0}";
+        fs::write(
+            legacy_home.path().join(LEGACY_SETTINGS_FILENAME),
+            bom_legacy,
+        )
+        .expect("write bom legacy");
+
+        let loaded = load_or_init_settings(data.path(), Some(legacy_home.path()))
+            .expect("import bom legacy");
+        assert_eq!(loaded.download_path, "D:/BOMDownloads");
+        assert_eq!(loaded.transcript_output_format, "md");
+        assert!((loaded.transcript_delay - 3_600.0).abs() < f64::EPSILON);
+        assert!((loaded.transcript_retry_delay - 3_600.0).abs() < f64::EPSILON);
+
+        // Also verify BOM on v3 settings.json directly.
+        let bom_v3 = "\u{feff}{\"download_path\":\"E:/V3Bom\",\"language\":\"en\"}";
+        fs::write(data.path().join(SETTINGS_FILENAME), bom_v3).expect("write bom v3");
+        let reloaded = load_or_init_settings(data.path(), None).expect("reload bom v3");
+        assert_eq!(reloaded.download_path, "E:/V3Bom");
+        assert_eq!(reloaded.language, AppLanguage::En);
     }
 }

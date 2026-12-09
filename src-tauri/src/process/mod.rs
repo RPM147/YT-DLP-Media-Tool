@@ -99,9 +99,12 @@ impl ProcessOutput {
 }
 
 /// A spawned child process attached to an OS-level process tree guard.
+///
+/// Field declaration order matters: `guard` is declared before `child` so that on
+/// `Drop`, OS-level process-tree termination runs before `Child::drop`.
 pub struct ManagedChild {
-    pub child: Child,
     pub guard: ProcessGuard,
+    pub child: Child,
 }
 
 impl ManagedChild {
@@ -135,7 +138,7 @@ impl ManagedChild {
             return Err(err);
         }
 
-        Ok(Self { child, guard })
+        Ok(Self { guard, child })
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -154,22 +157,48 @@ where
     R: AsyncRead + Unpin,
 {
     let mut buf_reader = BufReader::new(reader);
-    let mut raw = Vec::with_capacity(256);
+    let mut line_buf = Vec::with_capacity(256);
+    let mut pending_cr = false;
 
-    loop {
-        raw.clear();
-        match buf_reader.read_until(b'\n', &mut raw).await {
-            Ok(0) => break,
-            Ok(_) => {
-                while matches!(raw.last(), Some(b'\n' | b'\r')) {
-                    raw.pop();
-                }
-                let text = String::from_utf8_lossy(&raw).into_owned();
-                if tx.send(ProcessLine { stream, line: text }).await.is_err() {
-                    break;
+    while let Ok(available) = buf_reader.fill_buf().await {
+        if available.is_empty() {
+            if !line_buf.is_empty() {
+                let text = String::from_utf8_lossy(&line_buf).into_owned();
+                let _ = tx.send(ProcessLine { stream, line: text }).await;
+            }
+            break;
+        }
+
+        let mut consumed = 0usize;
+        let mut to_emit: Vec<String> = Vec::new();
+
+        for (idx, &byte) in available.iter().enumerate() {
+            consumed = idx + 1;
+            if pending_cr {
+                pending_cr = false;
+                if byte == b'\n' {
+                    continue;
                 }
             }
-            Err(_) => break,
+
+            if byte == b'\r' {
+                to_emit.push(String::from_utf8_lossy(&line_buf).into_owned());
+                line_buf.clear();
+                pending_cr = true;
+            } else if byte == b'\n' {
+                to_emit.push(String::from_utf8_lossy(&line_buf).into_owned());
+                line_buf.clear();
+            } else {
+                line_buf.push(byte);
+            }
+        }
+
+        buf_reader.consume(consumed);
+
+        for text in to_emit {
+            if tx.send(ProcessLine { stream, line: text }).await.is_err() {
+                return;
+            }
         }
     }
 }
@@ -291,6 +320,8 @@ where
             })?
         }
     };
+
+    managed.guard.disarm();
 
     if let Some(handle) = stdout_task {
         let _ = handle.await;
@@ -545,8 +576,8 @@ wait
         let p_cb = Arc::clone(&parent_pid);
         let gc_cb = Arc::clone(&grandchild_pid);
 
-        // Give the script enough time to print PIDs (~1s), then trigger timeout at 2.5s.
-        let spec = build_tree_spawner_spec().timeout(Duration::from_millis(2500));
+        // Give the script enough time to print PIDs (~1s), then trigger timeout at 3.5s.
+        let spec = build_tree_spawner_spec().timeout(Duration::from_millis(3500));
 
         let err = run_command_streaming(&spec, None, move |item| {
             if let Some(raw) = item.line.trim().strip_prefix("PARENT_PID=")
@@ -568,18 +599,49 @@ wait
 
         let p_pid = parent_pid.load(Ordering::SeqCst);
         let gc_pid = grandchild_pid.load(Ordering::SeqCst);
-        if p_pid > 0 {
-            assert!(
-                wait_until_dead(p_pid, Duration::from_secs(3)).await,
-                "parent {p_pid} survived timeout"
-            );
+        assert!(
+            p_pid > 0,
+            "expected parent PID before timeout so termination is actually verified"
+        );
+        assert!(
+            gc_pid > 0,
+            "expected grandchild PID before timeout so tree termination is actually verified"
+        );
+        assert!(
+            wait_until_dead(p_pid, Duration::from_secs(3)).await,
+            "parent {p_pid} survived timeout"
+        );
+        assert!(
+            wait_until_dead(gc_pid, Duration::from_secs(3)).await,
+            "grandchild {gc_pid} survived timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn pump_lines_splits_cr_crlf_and_lf_across_chunks() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let pump = tokio::spawn(async move {
+            pump_lines(reader, OutputStream::Stderr, tx).await;
+        });
+
+        // Simulate ffmpeg `\r` progress lines and `\r\n` split across two writes.
+        writer.write_all(b"frame=1\rframe=2\r").await.expect("w1");
+        writer.flush().await.expect("f1");
+        writer.write_all(b"\nframe=3\nfinal").await.expect("w2");
+        drop(writer);
+
+        let mut lines = Vec::new();
+        while let Some(item) = rx.recv().await {
+            assert_eq!(item.stream, OutputStream::Stderr);
+            lines.push(item.line);
         }
-        if gc_pid > 0 {
-            assert!(
-                wait_until_dead(gc_pid, Duration::from_secs(3)).await,
-                "grandchild {gc_pid} survived timeout"
-            );
-        }
+        pump.await.expect("pump join");
+
+        assert_eq!(lines, vec!["frame=1", "frame=2", "frame=3", "final"]);
     }
 
     #[tokio::test]

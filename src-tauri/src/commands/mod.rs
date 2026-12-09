@@ -26,17 +26,20 @@ pub async fn install_or_update_tool(
 }
 
 #[tauri::command]
-pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
+pub async fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
     state.get_settings()
 }
 
 #[tauri::command]
-pub fn save_settings(settings: AppSettings, state: State<'_, AppState>) -> AppResult<AppSettings> {
+pub async fn save_settings(
+    settings: AppSettings,
+    state: State<'_, AppState>,
+) -> AppResult<AppSettings> {
     state.save_settings(settings)
 }
 
 #[tauri::command]
-pub fn list_history(
+pub async fn list_history(
     query: Option<String>,
     limit: Option<u32>,
     state: State<'_, AppState>,
@@ -45,6 +48,6 @@ pub fn list_history(
 }
 
 #[tauri::command]
-pub fn clear_history(state: State<'_, AppState>) -> AppResult<usize> {
+pub async fn clear_history(state: State<'_, AppState>) -> AppResult<usize> {
     state.clear_history()
 }
