@@ -1,0 +1,31 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+build/
+src-tauri/target/
+target/
+*.tsbuildinfo
+
+# Local Media Sidecar Binaries
+ffmpeg.exe
+ffplay.exe
+ffprobe.exe
+yt-dlp.exe
+deno.exe
+
+# Python / Legacy
+__pycache__/
+*.pyc
+.pytest_cache/
+test_downloads/
+
+# Logs, DB & Editor
+*.log
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
