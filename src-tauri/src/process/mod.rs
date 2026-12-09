@@ -1,0 +1,608 @@
+pub mod job_object;
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{AppError, AppResult};
+use crate::process::job_object::ProcessGuard;
+
+/// Indicates which pipe produced a streamed output line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+/// One line emitted by a managed child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessLine {
+    pub stream: OutputStream,
+    pub line: String,
+}
+
+/// Direct executable invocation specification (never routed through a shell).
+#[derive(Debug, Clone)]
+pub struct ProcessSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub no_window: bool,
+    pub timeout: Option<Duration>,
+}
+
+impl ProcessSpec {
+    pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            no_window: true,
+            timeout: None,
+        }
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn no_window(mut self, no_window: bool) -> Self {
+        self.no_window = no_window;
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
+/// Captured result of a completed managed child process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: Vec<String>,
+    pub stderr: Vec<String>,
+}
+
+impl ProcessOutput {
+    pub fn stdout_text(&self) -> String {
+        self.stdout.join("\n")
+    }
+
+    pub fn stderr_text(&self) -> String {
+        self.stderr.join("\n")
+    }
+}
+
+/// A spawned child process attached to an OS-level process tree guard.
+pub struct ManagedChild {
+    pub child: Child,
+    pub guard: ProcessGuard,
+}
+
+impl ManagedChild {
+    pub fn spawn(spec: &ProcessSpec) -> AppResult<Self> {
+        let mut guard = ProcessGuard::new()?;
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (key, value) in &spec.env {
+            cmd.env(key, value);
+        }
+
+        ProcessGuard::configure_command(&mut cmd, spec.no_window);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            AppError::Process(format!(
+                "Failed to spawn '{}': {err}",
+                spec.program.display()
+            ))
+        })?;
+
+        if let Err(err) = guard.assign_child(&child) {
+            let _ = child.start_kill();
+            return Err(err);
+        }
+
+        Ok(Self { child, guard })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub async fn terminate_and_reap(&mut self) {
+        self.guard.terminate();
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+    }
+}
+
+async fn pump_lines<R>(reader: R, stream: OutputStream, tx: mpsc::Sender<ProcessLine>)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf_reader = BufReader::new(reader);
+    let mut raw = Vec::with_capacity(256);
+
+    loop {
+        raw.clear();
+        match buf_reader.read_until(b'\n', &mut raw).await {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                    raw.pop();
+                }
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                if tx.send(ProcessLine { stream, line: text }).await.is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+async fn wait_optional_cancel(cancel: &Option<CancellationToken>) {
+    match cancel {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn wait_optional_deadline(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(instant) => tokio::time::sleep_until(instant).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Runs a direct executable without shell invocation, streaming stdout and stderr
+/// line-by-line while enforcing OS process-tree termination on cancellation or timeout.
+pub async fn run_command_streaming<F>(
+    spec: &ProcessSpec,
+    cancel: Option<CancellationToken>,
+    mut on_line: F,
+) -> AppResult<ProcessOutput>
+where
+    F: FnMut(ProcessLine) + Send,
+{
+    if let Some(token) = &cancel
+        && token.is_cancelled()
+    {
+        return Err(AppError::Cancelled);
+    }
+
+    let mut managed = ManagedChild::spawn(spec)?;
+    let stdout_pipe = managed.child.stdout.take();
+    let stderr_pipe = managed.child.stderr.take();
+
+    let (tx, mut rx) = mpsc::channel::<ProcessLine>(256);
+
+    let stdout_task = stdout_pipe.map(|pipe| {
+        let tx = tx.clone();
+        tokio::spawn(async move { pump_lines(pipe, OutputStream::Stdout, tx).await })
+    });
+    let stderr_task = stderr_pipe.map(|pipe| {
+        let tx = tx.clone();
+        tokio::spawn(async move { pump_lines(pipe, OutputStream::Stderr, tx).await })
+    });
+    drop(tx);
+
+    let deadline = spec.timeout.map(|d| tokio::time::Instant::now() + d);
+    let mut stdout_lines = Vec::new();
+    let mut stderr_lines = Vec::new();
+
+    let abort_readers = |stdout_t: &Option<tokio::task::JoinHandle<()>>,
+                         stderr_t: &Option<tokio::task::JoinHandle<()>>| {
+        if let Some(handle) = stdout_t {
+            handle.abort();
+        }
+        if let Some(handle) = stderr_t {
+            handle.abort();
+        }
+    };
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_optional_cancel(&cancel) => {
+                managed.terminate_and_reap().await;
+                abort_readers(&stdout_task, &stderr_task);
+                return Err(AppError::Cancelled);
+            }
+            _ = wait_optional_deadline(deadline) => {
+                managed.terminate_and_reap().await;
+                abort_readers(&stdout_task, &stderr_task);
+                return Err(AppError::Process(format!(
+                    "Process '{}' timed out after {:?}",
+                    spec.program.display(),
+                    spec.timeout.unwrap_or_default()
+                )));
+            }
+            maybe_line = rx.recv() => {
+                match maybe_line {
+                    Some(item) => {
+                        match item.stream {
+                            OutputStream::Stdout => stdout_lines.push(item.line.clone()),
+                            OutputStream::Stderr => stderr_lines.push(item.line.clone()),
+                        }
+                        on_line(item);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    let status = tokio::select! {
+        biased;
+        _ = wait_optional_cancel(&cancel) => {
+            managed.terminate_and_reap().await;
+            abort_readers(&stdout_task, &stderr_task);
+            return Err(AppError::Cancelled);
+        }
+        _ = wait_optional_deadline(deadline) => {
+            managed.terminate_and_reap().await;
+            abort_readers(&stdout_task, &stderr_task);
+            return Err(AppError::Process(format!(
+                "Process '{}' timed out after {:?}",
+                spec.program.display(),
+                spec.timeout.unwrap_or_default()
+            )));
+        }
+        status = managed.child.wait() => {
+            status.map_err(|err| {
+                AppError::Process(format!(
+                    "Failed waiting for '{}': {err}",
+                    spec.program.display()
+                ))
+            })?
+        }
+    };
+
+    if let Some(handle) = stdout_task {
+        let _ = handle.await;
+    }
+    if let Some(handle) = stderr_task {
+        let _ = handle.await;
+    }
+
+    Ok(ProcessOutput {
+        exit_code: status.code(),
+        success: status.success(),
+        stdout: stdout_lines,
+        stderr: stderr_lines,
+    })
+}
+
+/// Convenience helper that runs a process and captures stdout/stderr without a callback.
+pub async fn run_command_capture(
+    spec: &ProcessSpec,
+    cancel: Option<CancellationToken>,
+) -> AppResult<ProcessOutput> {
+    run_command_streaming(spec, cancel, |_| {}).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::job_object::is_process_alive;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    async fn wait_until_dead(pid: u32, max_wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        while tokio::time::Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        !is_process_alive(pid)
+    }
+
+    #[cfg(windows)]
+    fn build_tree_spawner_spec() -> ProcessSpec {
+        // Starts a real child powershell.exe which spawns a real grandchild powershell.exe,
+        // reports both PIDs on stdout, and waits for 60 seconds.
+        let script = r#"
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = 'powershell.exe'
+$psi.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$child = [System.Diagnostics.Process]::Start($psi)
+[Console]::Out.WriteLine("PARENT_PID=$PID")
+[Console]::Out.WriteLine("GRANDCHILD_PID=$($child.Id)")
+[Console]::Out.Flush()
+Start-Sleep -Seconds 60
+"#;
+        ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            script,
+        ])
+    }
+
+    #[cfg(unix)]
+    fn build_tree_spawner_spec() -> ProcessSpec {
+        let script = r#"
+sleep 60 &
+GC=$!
+echo "PARENT_PID=$$"
+echo "GRANDCHILD_PID=$GC"
+wait
+"#;
+        ProcessSpec::new("sh").args(["-c", script])
+    }
+
+    #[tokio::test]
+    async fn streams_stdout_and_stderr_lines_without_shell() {
+        #[cfg(windows)]
+        let spec = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::Out.WriteLine('hello-out'); [Console]::Error.WriteLine('hello-err')",
+        ]);
+        #[cfg(unix)]
+        let spec = ProcessSpec::new("sh").args(["-c", "echo hello-out; echo hello-err >&2"]);
+
+        let mut streamed = Vec::new();
+        let output = run_command_streaming(&spec, None, |line| streamed.push(line))
+            .await
+            .expect("process runs cleanly");
+
+        assert!(output.success);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(output.stdout.iter().any(|l| l.trim() == "hello-out"));
+        assert!(output.stderr.iter().any(|l| l.trim() == "hello-err"));
+        assert!(
+            streamed
+                .iter()
+                .any(|item| item.stream == OutputStream::Stdout && item.line.trim() == "hello-out")
+        );
+        assert!(
+            streamed
+                .iter()
+                .any(|item| item.stream == OutputStream::Stderr && item.line.trim() == "hello-err")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_process_tree_kills_both_parent_and_grandchild() {
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let parent_pid = Arc::new(AtomicU32::new(0));
+        let grandchild_pid = Arc::new(AtomicU32::new(0));
+        let parent_pid_cb = Arc::clone(&parent_pid);
+        let grandchild_pid_cb = Arc::clone(&grandchild_pid);
+
+        let spec = build_tree_spawner_spec().timeout(Duration::from_secs(20));
+
+        let result = run_command_streaming(&spec, Some(cancel), move |item| {
+            if item.stream != OutputStream::Stdout {
+                return;
+            }
+            if let Some(raw) = item.line.trim().strip_prefix("PARENT_PID=")
+                && let Ok(pid) = raw.parse::<u32>()
+            {
+                parent_pid_cb.store(pid, Ordering::SeqCst);
+            }
+            if let Some(raw) = item.line.trim().strip_prefix("GRANDCHILD_PID=")
+                && let Ok(pid) = raw.parse::<u32>()
+            {
+                grandchild_pid_cb.store(pid, Ordering::SeqCst);
+                assert!(
+                    is_process_alive(pid),
+                    "grandchild process {pid} should be alive before cancellation"
+                );
+                cancel_clone.cancel();
+            }
+        })
+        .await;
+
+        assert!(
+            matches!(result, Err(AppError::Cancelled)),
+            "expected AppError::Cancelled, got: {result:?}"
+        );
+
+        let p_pid = parent_pid.load(Ordering::SeqCst);
+        let gc_pid = grandchild_pid.load(Ordering::SeqCst);
+        assert!(p_pid > 0, "expected parent PID to be captured");
+        assert!(gc_pid > 0, "expected grandchild PID to be captured");
+
+        assert!(
+            wait_until_dead(p_pid, Duration::from_secs(3)).await,
+            "parent process {p_pid} was still alive after cancellation"
+        );
+        assert!(
+            wait_until_dead(gc_pid, Duration::from_secs(3)).await,
+            "grandchild process {gc_pid} survived cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn dropping_managed_child_triggers_raii_tree_termination() {
+        let spec = build_tree_spawner_spec();
+        let mut managed = ManagedChild::spawn(&spec).expect("spawn tree");
+        let stdout = managed.child.stdout.take().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+
+        let mut parent_pid = 0u32;
+        let mut grandchild_pid = 0u32;
+        let mut line = String::new();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while parent_pid == 0 || grandchild_pid == 0 {
+                line.clear();
+                let n = reader.read_line(&mut line).await.expect("read line");
+                assert!(n > 0, "unexpected EOF before PIDs emitted");
+                if let Some(raw) = line.trim().strip_prefix("PARENT_PID=") {
+                    parent_pid = raw.parse().expect("parse parent pid");
+                }
+                if let Some(raw) = line.trim().strip_prefix("GRANDCHILD_PID=") {
+                    grandchild_pid = raw.parse().expect("parse grandchild pid");
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for child/grandchild PIDs");
+
+        assert!(is_process_alive(parent_pid));
+        assert!(is_process_alive(grandchild_pid));
+
+        // Drop without calling terminate_and_reap(): RAII Drop must kill the whole tree.
+        drop(reader);
+        drop(managed);
+
+        assert!(
+            wait_until_dead(parent_pid, Duration::from_secs(3)).await,
+            "parent process {parent_pid} survived RAII drop"
+        );
+        assert!(
+            wait_until_dead(grandchild_pid, Duration::from_secs(3)).await,
+            "grandchild process {grandchild_pid} survived RAII drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_token_returns_cancelled_without_spawning() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let spec = ProcessSpec::new("nonexistent-binary-that-must-not-run");
+        let err = run_command_capture(&spec, Some(token))
+            .await
+            .expect_err("should cancel before spawning");
+        assert!(matches!(err, AppError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn missing_executable_returns_process_error() {
+        let spec = ProcessSpec::new("definitely_missing_binary_rpm_3_0_test_xyz");
+        let err = run_command_capture(&spec, None)
+            .await
+            .expect_err("missing binary must fail");
+        assert!(matches!(err, AppError::Process(_)));
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_code_is_reported_accurately() {
+        #[cfg(windows)]
+        let spec = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "exit 42",
+        ]);
+        #[cfg(unix)]
+        let spec = ProcessSpec::new("sh").args(["-c", "exit 42"]);
+
+        let output = run_command_capture(&spec, None)
+            .await
+            .expect("process should complete");
+        assert!(!output.success);
+        assert_eq!(output.exit_code, Some(42));
+    }
+
+    #[tokio::test]
+    async fn timeout_terminates_hung_process_tree() {
+        let parent_pid = Arc::new(AtomicU32::new(0));
+        let grandchild_pid = Arc::new(AtomicU32::new(0));
+        let p_cb = Arc::clone(&parent_pid);
+        let gc_cb = Arc::clone(&grandchild_pid);
+
+        // Give the script enough time to print PIDs (~1s), then trigger timeout at 2.5s.
+        let spec = build_tree_spawner_spec().timeout(Duration::from_millis(2500));
+
+        let err = run_command_streaming(&spec, None, move |item| {
+            if let Some(raw) = item.line.trim().strip_prefix("PARENT_PID=")
+                && let Ok(pid) = raw.parse::<u32>()
+            {
+                p_cb.store(pid, Ordering::SeqCst);
+            }
+            if let Some(raw) = item.line.trim().strip_prefix("GRANDCHILD_PID=")
+                && let Ok(pid) = raw.parse::<u32>()
+            {
+                gc_cb.store(pid, Ordering::SeqCst);
+            }
+        })
+        .await
+        .expect_err("hung process must time out");
+
+        assert_eq!(err.code(), "PROCESS_ERROR");
+        assert!(err.to_string().contains("timed out"));
+
+        let p_pid = parent_pid.load(Ordering::SeqCst);
+        let gc_pid = grandchild_pid.load(Ordering::SeqCst);
+        if p_pid > 0 {
+            assert!(
+                wait_until_dead(p_pid, Duration::from_secs(3)).await,
+                "parent {p_pid} survived timeout"
+            );
+        }
+        if gc_pid > 0 {
+            assert!(
+                wait_until_dead(gc_pid, Duration::from_secs(3)).await,
+                "grandchild {gc_pid} survived timeout"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lossy_utf8_output_does_not_abort_stream() {
+        #[cfg(windows)]
+        let spec = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$s = [Console]::OpenStandardOutput(); $b = [byte[]](0x61, 0xFF, 0xFE, 0x62, 0x0A); $s.Write($b, 0, $b.Length); $s.Flush()",
+        ]);
+        #[cfg(unix)]
+        let spec = ProcessSpec::new("sh").args(["-c", "printf 'a\\377\\376b\\n'"]);
+
+        let output = run_command_capture(&spec, None)
+            .await
+            .expect("non-UTF8 bytes must decode lossily");
+        assert!(output.success);
+        assert!(
+            output
+                .stdout
+                .iter()
+                .any(|line| line.starts_with('a') && line.ends_with('b'))
+        );
+    }
+}

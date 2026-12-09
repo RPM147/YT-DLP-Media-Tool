@@ -1,0 +1,593 @@
+pub mod db;
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::tools::{MANAGED_APP_DIR_NAME, ToolKind};
+
+pub const SETTINGS_FILENAME: &str = "settings.json";
+pub const DATABASE_FILENAME: &str = "app.db";
+pub const LEGACY_SETTINGS_FILENAME: &str = ".mediafetch_settings.json";
+pub const LEGACY_HISTORY_FILENAME: &str = ".mediafetch_history.json";
+pub const DEFAULT_ACCENT_HEX: &str = "#89b4fa";
+
+/// Application UI theme mode (Catppuccin Mocha dark / Latte light).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Application UI language.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AppLanguage {
+    #[default]
+    Tr,
+    En,
+}
+
+/// Persistent user configuration (`%APPDATA%/RPMsMediaTool/settings.json`).
+/// Fully backward-compatible with legacy `~/.mediafetch_settings.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    // Legacy v2.3 fields (compatible with legacy-python/core/config.py)
+    pub download_path: String,
+    pub default_quality: String,
+    pub default_format: String,
+    pub default_audio_quality: String,
+    pub embed_subtitles: bool,
+    pub embed_thumbnail: bool,
+    pub embed_metadata: bool,
+    pub write_description: bool,
+    pub max_history: u32,
+    pub theme_accent: String,
+    pub concurrent_fragments: u32,
+    pub transcript_output_path: String,
+    pub transcript_languages: String,
+    pub transcript_output_format: String,
+    pub transcript_timestamps: bool,
+    pub transcript_metadata_only: bool,
+    pub transcript_auto_fallback: bool,
+    pub transcript_manual_only: bool,
+    pub transcript_keep_cues: bool,
+    pub transcript_retries: u32,
+    pub transcript_retry_delay: f64,
+    pub transcript_progress_interval: u32,
+    pub transcript_delay: f64,
+
+    // New v3 fields
+    pub theme_mode: ThemeMode,
+    pub language: AppLanguage,
+    pub max_concurrent_downloads: u32,
+    pub minimize_to_tray: bool,
+    pub notify_on_complete: bool,
+    pub custom_tool_paths: BTreeMap<ToolKind, String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let downloads_dir = default_downloads_dir();
+        let transcript_dir = downloads_dir.join("Transcripts");
+        Self {
+            download_path: downloads_dir.to_string_lossy().into_owned(),
+            default_quality: "Best Quality".to_string(),
+            default_format: "mp4".to_string(),
+            default_audio_quality: "192".to_string(),
+            embed_subtitles: false,
+            embed_thumbnail: false,
+            embed_metadata: true,
+            write_description: false,
+            max_history: 50,
+            theme_accent: DEFAULT_ACCENT_HEX.to_string(),
+            concurrent_fragments: 4,
+            transcript_output_path: transcript_dir.to_string_lossy().into_owned(),
+            transcript_languages: "en,en-US,en-GB,en-orig".to_string(),
+            transcript_output_format: "both".to_string(),
+            transcript_timestamps: false,
+            transcript_metadata_only: false,
+            transcript_auto_fallback: true,
+            transcript_manual_only: false,
+            transcript_keep_cues: false,
+            transcript_retries: 3,
+            transcript_retry_delay: 2.0,
+            transcript_progress_interval: 10,
+            transcript_delay: 0.5,
+            theme_mode: ThemeMode::Dark,
+            language: AppLanguage::Tr,
+            max_concurrent_downloads: 2,
+            minimize_to_tray: false,
+            notify_on_complete: true,
+            custom_tool_paths: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    /// Clamps numeric bounds and normalizes string fields so persisted settings
+    /// are always internally consistent.
+    pub fn sanitize(&mut self) {
+        let defaults = Self::default();
+
+        if self.download_path.trim().is_empty() {
+            self.download_path = defaults.download_path;
+        }
+        if self.default_quality.trim().is_empty() {
+            self.default_quality = defaults.default_quality;
+        }
+        if self.default_format.trim().is_empty() {
+            self.default_format = defaults.default_format;
+        }
+        if self.default_audio_quality.trim().is_empty() {
+            self.default_audio_quality = defaults.default_audio_quality;
+        }
+        if self.transcript_output_path.trim().is_empty() {
+            self.transcript_output_path = defaults.transcript_output_path;
+        }
+        if self.transcript_languages.trim().is_empty() {
+            self.transcript_languages = defaults.transcript_languages;
+        }
+
+        if !matches!(
+            self.transcript_output_format.as_str(),
+            "both" | "txt" | "md"
+        ) {
+            self.transcript_output_format = defaults.transcript_output_format;
+        }
+
+        if !is_valid_hex_color(&self.theme_accent) {
+            self.theme_accent = DEFAULT_ACCENT_HEX.to_string();
+        } else {
+            self.theme_accent = self.theme_accent.trim().to_ascii_lowercase();
+        }
+
+        self.max_history = self.max_history.clamp(1, 10_000);
+        self.concurrent_fragments = self.concurrent_fragments.clamp(1, 32);
+        self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 4);
+        self.transcript_retries = self.transcript_retries.clamp(0, 20);
+        self.transcript_progress_interval = self.transcript_progress_interval.clamp(1, 1_000);
+
+        if !self.transcript_retry_delay.is_finite() || self.transcript_retry_delay < 0.0 {
+            self.transcript_retry_delay = defaults.transcript_retry_delay;
+        }
+        if !self.transcript_delay.is_finite() || self.transcript_delay < 0.0 {
+            self.transcript_delay = defaults.transcript_delay;
+        }
+
+        self.custom_tool_paths.retain(|_, value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                false
+            } else {
+                *value = trimmed.to_string();
+                true
+            }
+        });
+    }
+
+    pub fn custom_tool_path_map(&self) -> BTreeMap<ToolKind, PathBuf> {
+        self.custom_tool_paths
+            .iter()
+            .filter_map(|(tool, raw)| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((*tool, PathBuf::from(trimmed)))
+                }
+            })
+            .collect()
+    }
+}
+
+fn is_valid_hex_color(value: &str) -> bool {
+    let trimmed = value.trim();
+    let Some(hex_part) = trimmed.strip_prefix('#') else {
+        return false;
+    };
+    hex_part.len() == 6 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolves the platform app data directory (`%APPDATA%/RPMsMediaTool` on Windows).
+pub fn default_app_data_dir() -> PathBuf {
+    dirs::config_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(MANAGED_APP_DIR_NAME)
+}
+
+pub fn default_home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn default_downloads_dir() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(|| default_home_dir().join("Downloads"))
+}
+
+/// Writes `bytes` atomically to `target` using a same-directory temporary file,
+/// `sync_all`, and atomic rename.
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> AppResult<()> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+
+    let write_res = (|| -> AppResult<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+
+    Ok(())
+}
+
+/// Atomically persists `AppSettings` to `settings_path`.
+pub fn save_settings_to_path(
+    settings_path: &Path,
+    settings: &AppSettings,
+) -> AppResult<AppSettings> {
+    let mut sanitized = settings.clone();
+    sanitized.sanitize();
+    let encoded = serde_json::to_vec_pretty(&sanitized)?;
+    atomic_write_bytes(settings_path, &encoded)?;
+    Ok(sanitized)
+}
+
+fn read_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+}
+
+fn read_bool(obj: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    obj.get(key).and_then(Value::as_bool)
+}
+
+fn read_u32(obj: &serde_json::Map<String, Value>, key: &str) -> Option<u32> {
+    let val = obj.get(key)?;
+    if val.is_boolean() {
+        return None;
+    }
+    val.as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+fn read_f64(obj: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
+    let val = obj.get(key)?;
+    if val.is_boolean() {
+        return None;
+    }
+    val.as_f64().filter(|n| n.is_finite())
+}
+
+/// Parses a legacy `~/.mediafetch_settings.json` payload with per-field type safety,
+/// mirroring `legacy-python/core/config.py` so a single malformed field never drops
+/// the rest of the user's preferences.
+pub fn import_legacy_settings_from_str(raw: &str) -> Option<AppSettings> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let obj = value.as_object()?;
+
+    let mut settings = AppSettings::default();
+    if let Some(v) = read_str(obj, "download_path") {
+        settings.download_path = v;
+    }
+    if let Some(v) = read_str(obj, "default_quality") {
+        settings.default_quality = v;
+    }
+    if let Some(v) = read_str(obj, "default_format") {
+        settings.default_format = v;
+    }
+    if let Some(v) = read_str(obj, "default_audio_quality") {
+        settings.default_audio_quality = v;
+    }
+    if let Some(v) = read_bool(obj, "embed_subtitles") {
+        settings.embed_subtitles = v;
+    }
+    if let Some(v) = read_bool(obj, "embed_thumbnail") {
+        settings.embed_thumbnail = v;
+    }
+    if let Some(v) = read_bool(obj, "embed_metadata") {
+        settings.embed_metadata = v;
+    }
+    if let Some(v) = read_bool(obj, "write_description") {
+        settings.write_description = v;
+    }
+    if let Some(v) = read_u32(obj, "max_history") {
+        settings.max_history = v;
+    }
+    if let Some(v) = read_str(obj, "theme_accent") {
+        settings.theme_accent = v;
+    }
+    if let Some(v) = read_u32(obj, "concurrent_fragments") {
+        settings.concurrent_fragments = v;
+    }
+    if let Some(v) = read_str(obj, "transcript_output_path") {
+        settings.transcript_output_path = v;
+    }
+    if let Some(v) = read_str(obj, "transcript_languages") {
+        settings.transcript_languages = v;
+    }
+    if let Some(v) = read_str(obj, "transcript_output_format") {
+        settings.transcript_output_format = v;
+    }
+    if let Some(v) = read_bool(obj, "transcript_timestamps") {
+        settings.transcript_timestamps = v;
+    }
+    if let Some(v) = read_bool(obj, "transcript_metadata_only") {
+        settings.transcript_metadata_only = v;
+    }
+    if let Some(v) = read_bool(obj, "transcript_auto_fallback") {
+        settings.transcript_auto_fallback = v;
+    }
+    if let Some(v) = read_bool(obj, "transcript_manual_only") {
+        settings.transcript_manual_only = v;
+    }
+    if let Some(v) = read_bool(obj, "transcript_keep_cues") {
+        settings.transcript_keep_cues = v;
+    }
+    if let Some(v) = read_u32(obj, "transcript_retries") {
+        settings.transcript_retries = v;
+    }
+    if let Some(v) = read_f64(obj, "transcript_retry_delay") {
+        settings.transcript_retry_delay = v;
+    }
+    if let Some(v) = read_u32(obj, "transcript_progress_interval") {
+        settings.transcript_progress_interval = v;
+    }
+    if let Some(v) = read_f64(obj, "transcript_delay") {
+        settings.transcript_delay = v;
+    }
+
+    settings.sanitize();
+    Some(settings)
+}
+
+/// Loads `data_dir/settings.json` if present; otherwise performs a safe, read-only
+/// first-launch import from `legacy_home/.mediafetch_settings.json` (if present) and
+/// persists the initialized `settings.json` atomically.
+pub fn load_or_init_settings(
+    data_dir: &Path,
+    legacy_home: Option<&Path>,
+) -> AppResult<AppSettings> {
+    fs::create_dir_all(data_dir)?;
+    let settings_path = data_dir.join(SETTINGS_FILENAME);
+
+    if settings_path.is_file() {
+        let raw = fs::read_to_string(&settings_path)?;
+        match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(mut parsed) => {
+                parsed.sanitize();
+                return Ok(parsed);
+            }
+            Err(_) => {
+                // Preserve corrupted settings file for inspection and recover cleanly.
+                let backup = data_dir.join(format!("{SETTINGS_FILENAME}.corrupt"));
+                let _ = fs::rename(&settings_path, &backup);
+                let defaults = AppSettings::default();
+                return save_settings_to_path(&settings_path, &defaults);
+            }
+        }
+    }
+
+    let imported = legacy_home
+        .map(|home| home.join(LEGACY_SETTINGS_FILENAME))
+        .filter(|path| path.is_file())
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| import_legacy_settings_from_str(&raw));
+
+    let initial = imported.unwrap_or_default();
+    save_settings_to_path(&settings_path, &initial)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn imports_legacy_mediafetch_settings_preserving_valid_fields_and_v3_defaults() {
+        let data = tempdir().expect("data dir");
+        let legacy_home = tempdir().expect("legacy home");
+
+        let legacy_json = r##"{
+            "download_path": "D:/Videos",
+            "default_quality": "1080p",
+            "default_format": "mkv",
+            "default_audio_quality": "320",
+            "embed_subtitles": true,
+            "embed_thumbnail": true,
+            "embed_metadata": false,
+            "write_description": true,
+            "max_history": 120,
+            "theme_accent": "#CBA6F7",
+            "concurrent_fragments": 8,
+            "transcript_output_path": "D:/Transcripts",
+            "transcript_languages": "tr,en",
+            "transcript_output_format": "md",
+            "transcript_timestamps": true,
+            "transcript_metadata_only": false,
+            "transcript_auto_fallback": false,
+            "transcript_manual_only": true,
+            "transcript_keep_cues": true,
+            "transcript_retries": 5,
+            "transcript_retry_delay": 3.5,
+            "transcript_progress_interval": 25,
+            "transcript_delay": 1.25
+        }"##;
+        fs::write(
+            legacy_home.path().join(LEGACY_SETTINGS_FILENAME),
+            legacy_json,
+        )
+        .expect("write legacy settings");
+
+        let loaded = load_or_init_settings(data.path(), Some(legacy_home.path()))
+            .expect("load/import settings");
+
+        assert_eq!(loaded.download_path, "D:/Videos");
+        assert_eq!(loaded.default_quality, "1080p");
+        assert_eq!(loaded.default_format, "mkv");
+        assert_eq!(loaded.default_audio_quality, "320");
+        assert!(loaded.embed_subtitles);
+        assert!(loaded.embed_thumbnail);
+        assert!(!loaded.embed_metadata);
+        assert!(loaded.write_description);
+        assert_eq!(loaded.max_history, 120);
+        assert_eq!(loaded.theme_accent, "#cba6f7");
+        assert_eq!(loaded.concurrent_fragments, 8);
+        assert_eq!(loaded.transcript_output_path, "D:/Transcripts");
+        assert_eq!(loaded.transcript_languages, "tr,en");
+        assert_eq!(loaded.transcript_output_format, "md");
+        assert!(loaded.transcript_timestamps);
+        assert!(!loaded.transcript_auto_fallback);
+        assert!(loaded.transcript_manual_only);
+        assert!(loaded.transcript_keep_cues);
+        assert_eq!(loaded.transcript_retries, 5);
+        assert!((loaded.transcript_retry_delay - 3.5).abs() < f64::EPSILON);
+        assert_eq!(loaded.transcript_progress_interval, 25);
+        assert!((loaded.transcript_delay - 1.25).abs() < f64::EPSILON);
+
+        // v3 defaults applied cleanly
+        assert_eq!(loaded.theme_mode, ThemeMode::Dark);
+        assert_eq!(loaded.language, AppLanguage::Tr);
+        assert_eq!(loaded.max_concurrent_downloads, 2);
+
+        // Persisted to settings.json and subsequent saves win over legacy file
+        assert!(data.path().join(SETTINGS_FILENAME).is_file());
+
+        let mut modified = loaded.clone();
+        modified.language = AppLanguage::En;
+        modified.theme_mode = ThemeMode::Light;
+        modified.max_concurrent_downloads = 4;
+        save_settings_to_path(&data.path().join(SETTINGS_FILENAME), &modified)
+            .expect("save updated settings");
+
+        let reloaded =
+            load_or_init_settings(data.path(), Some(legacy_home.path())).expect("reload settings");
+        assert_eq!(reloaded.language, AppLanguage::En);
+        assert_eq!(reloaded.theme_mode, ThemeMode::Light);
+        assert_eq!(reloaded.max_concurrent_downloads, 4);
+    }
+
+    #[test]
+    fn legacy_import_handles_type_mismatches_and_corrupt_json_safely() {
+        // Mixed valid & wrong-typed fields (like legacy Python type check)
+        let partial_bad = r#"{
+            "download_path": "C:/Media",
+            "max_history": "not-a-number",
+            "embed_subtitles": "yes",
+            "theme_accent": "invalid-color",
+            "concurrent_fragments": 999,
+            "transcript_output_format": "docx",
+            "transcript_delay": -5.0
+        }"#;
+        let parsed = import_legacy_settings_from_str(partial_bad).expect("should parse object");
+        assert_eq!(parsed.download_path, "C:/Media");
+        assert_eq!(parsed.max_history, 50);
+        assert!(!parsed.embed_subtitles);
+        assert_eq!(parsed.theme_accent, DEFAULT_ACCENT_HEX);
+        assert_eq!(parsed.concurrent_fragments, 32);
+        assert_eq!(parsed.transcript_output_format, "both");
+        assert!((parsed.transcript_delay - 0.5).abs() < f64::EPSILON);
+
+        // Completely corrupt legacy JSON falls back to defaults without failing startup
+        let data = tempdir().expect("data dir");
+        let legacy_home = tempdir().expect("legacy home");
+        fs::write(
+            legacy_home.path().join(LEGACY_SETTINGS_FILENAME),
+            "{not valid json",
+        )
+        .expect("write corrupt legacy");
+
+        let loaded = load_or_init_settings(data.path(), Some(legacy_home.path()))
+            .expect("must recover with defaults");
+        assert_eq!(loaded.default_format, "mp4");
+        assert_eq!(loaded.max_concurrent_downloads, 2);
+    }
+
+    #[test]
+    fn sanitize_clamps_bounds_and_strips_blank_custom_tool_paths() {
+        let mut settings = AppSettings {
+            max_concurrent_downloads: 99,
+            concurrent_fragments: 0,
+            max_history: 0,
+            ..Default::default()
+        };
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, "  ".into());
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::Deno, " C:/tools/deno.exe ".into());
+
+        settings.sanitize();
+        assert_eq!(settings.max_concurrent_downloads, 4);
+        assert_eq!(settings.concurrent_fragments, 1);
+        assert_eq!(settings.max_history, 1);
+        assert!(!settings.custom_tool_paths.contains_key(&ToolKind::YtDlp));
+        assert_eq!(
+            settings
+                .custom_tool_paths
+                .get(&ToolKind::Deno)
+                .map(String::as_str),
+            Some("C:/tools/deno.exe")
+        );
+    }
+
+    #[test]
+    fn partial_settings_json_fills_missing_fields_with_defaults() {
+        let data = tempdir().expect("data dir");
+        fs::write(
+            data.path().join(SETTINGS_FILENAME),
+            r#"{"download_path":"E:/Media","language":"en"}"#,
+        )
+        .expect("write partial settings");
+
+        let loaded = load_or_init_settings(data.path(), None).expect("load partial");
+        assert_eq!(loaded.download_path, "E:/Media");
+        assert_eq!(loaded.language, AppLanguage::En);
+        assert_eq!(loaded.theme_mode, ThemeMode::Dark);
+        assert_eq!(loaded.max_concurrent_downloads, 2);
+        assert_eq!(loaded.default_format, "mp4");
+    }
+
+    #[test]
+    fn corrupted_settings_json_is_backed_up_and_reset_cleanly() {
+        let data = tempdir().expect("data dir");
+        let settings_path = data.path().join(SETTINGS_FILENAME);
+        fs::write(&settings_path, "corrupted-json!!!").expect("write corrupt");
+
+        let recovered = load_or_init_settings(data.path(), None).expect("recover");
+        assert_eq!(recovered.default_format, "mp4");
+        assert!(
+            data.path()
+                .join(format!("{SETTINGS_FILENAME}.corrupt"))
+                .is_file()
+        );
+        assert!(settings_path.is_file());
+    }
+}
