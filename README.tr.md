@@ -31,8 +31,8 @@
 | **Faz 0** | Git arşivi (`legacy-python-v2.3`), MSVC toolchain, Tauri v2 + Svelte 5 + Tailwind v4 iskeleti | Tamamlandı |
 | **Faz 1** | `error`, Win32 Job Object `process`, hibrit `tools`/`updater` (SHA256), SQLite `storage` ve legacy import | Tamamlandı |
 | **Faz 2** | `yt-dlp` çekirdek motoru (format/kırpma/altyazı/metadata argümanları, `--progress-template` ayrıştırıcı, tarayıcı çerezleri & `COOKIE_DB_LOCKED`, `Channel` akışı, arama & playlist) | Tamamlandı |
-| **Faz 3** | Kalıcı paralel indirme kuyruğu (`1..4`), zamanlayıcı, HTML5/`ffplay` oynatıcı, sistem tepsisi & görev çubuğu ilerleme çubuğu | Sırada |
-| **Faz 4** | Transkript arşivleme motoru Rust portu (`both`/`txt`/`md`, zaman damgaları, `metadata-only`, format-aware resume, ardışık kuyruk, önizleme & arama) | Planlandı |
+| **Faz 3** | Kalıcı paralel indirme kuyruğu (`1..4`), zamanlayıcı, HTML5/`ffplay` oynatıcı, sistem tepsisi & görev çubuğu ilerleme çubuğu | Tamamlandı |
+| **Faz 4** | Transkript arşivleme motoru Rust portu (`both`/`txt`/`md`, zaman damgaları, `metadata-only`, format-aware resume, ardışık kuyruk, önizleme & arama) | Sırada |
 | **Faz 5** | 7 sayfalık modern Svelte 5 arayüzü (İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler) ve diyaloglar | Planlandı |
 | **Faz 6** | Uçtan uca doğrulama, canlı iptal/kuyruk/transkript duman testleri ve performans profilleme | Planlandı |
 | **Faz 7** | Windows NSIS kurulum paketi dağıtımı ve son dokümantasyon | Planlandı |
@@ -89,6 +89,9 @@ YT-DLP-Media-Tool/
 │       ├── tools/              # yt-dlp / ffmpeg / deno keşif ve SHA256 güncelleyici
 │       ├── storage/            # Atomik settings.json + SQLite (WAL) + legacy import
 │       ├── ytdlp/              # Güvenli argüman üretici, progress parser, çerezler
+│       ├── queue/              # Kalıcı paralel indirme havuzu, toplu içe aktarma, zamanlayıcı
+│       ├── player/             # HTML5 akış seçici & harici ffplay başlatıcı
+│       ├── tray.rs             # Sistem tepsisi, tepsiye küçültme, görev çubuğu ilerlemesi, bildirimler
 │       └── commands/           # Tauri IPC komut katmanı
 ├── rust-toolchain.toml         # Sabitlenmiş MSVC Rust araç zinciri
 ├── README.md                   # İngilizce ana dokümantasyon

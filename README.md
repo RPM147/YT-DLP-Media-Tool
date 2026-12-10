@@ -31,8 +31,8 @@
 | **Phase 0** | Git archive (`legacy-python-v2.3`), MSVC toolchain, Tauri v2 + Svelte 5 + Tailwind v4 scaffold | Completed |
 | **Phase 1** | `error`, Win32 Job Object `process`, hybrid `tools`/`updater` (SHA256), SQLite `storage`, and legacy import | Completed |
 | **Phase 2** | `yt-dlp` core engine (format/trim/subtitles/metadata args, `--progress-template` parser, browser cookies & `COOKIE_DB_LOCKED`, `Channel` streaming, search & playlists) | Completed |
-| **Phase 3** | Persistent parallel download queue (`1..4`), scheduler, HTML5/`ffplay` player, system tray & Windows taskbar progress | Up Next |
-| **Phase 4** | Transcript archiving engine Rust port (`both`/`txt`/`md`, timestamps, `metadata-only`, format-aware resume, sequential queue, preview & search) | Planned |
+| **Phase 3** | Persistent parallel download queue (`1..4`), scheduler, HTML5/`ffplay` player, system tray & Windows taskbar progress | Completed |
+| **Phase 4** | Transcript archiving engine Rust port (`both`/`txt`/`md`, timestamps, `metadata-only`, format-aware resume, sequential queue, preview & search) | Up Next |
 | **Phase 5** | 7-page modern Svelte 5 UI (Download, Queue, Search, Transcripts, Player, History, Logs) and modals | Planned |
 | **Phase 6** | End-to-end verification, live cancellation/queue/transcript smoke tests, and performance profiling | Planned |
 | **Phase 7** | Windows NSIS installer packaging and final release documentation | Planned |
@@ -89,6 +89,9 @@ YT-DLP-Media-Tool/
 │       ├── tools/              # yt-dlp / ffmpeg / deno discovery & SHA256 updater
 │       ├── storage/            # Atomic settings.json + SQLite (WAL) + legacy import
 │       ├── ytdlp/              # Safe arg builder, progress parser, cookie detection
+│       ├── queue/              # Persistent parallel download pool, batch import, scheduler
+│       ├── player/             # HTML5 preview stream resolver & detached ffplay launcher
+│       ├── tray.rs             # System tray menu, minimize-to-tray, taskbar progress, notifications
 │       └── commands/           # Tauri IPC command handlers
 ├── rust-toolchain.toml         # Pinned MSVC Rust toolchain
 ├── README.tr.md                # Turkish documentation
