@@ -1,5 +1,4 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -239,12 +238,18 @@ pub struct TrayMenuHandles<R: Runtime> {
     toggle_visibility: MenuItem<R>,
     toggle_queue: MenuItem<R>,
     quit: MenuItem<R>,
-    window_visible: AtomicBool,
+    last_state: Mutex<(AppLanguage, bool, bool)>,
 }
 
 impl<R: Runtime> TrayMenuHandles<R> {
     pub fn update_labels(&self, language: AppLanguage, window_visible: bool, queue_running: bool) {
-        self.window_visible.store(window_visible, Ordering::SeqCst);
+        let desired = (language, window_visible, queue_running);
+        if let Ok(mut guard) = self.last_state.lock() {
+            if *guard == desired {
+                return;
+            }
+            *guard = desired;
+        }
         let labels = TrayLabels::for_state(language, window_visible, queue_running);
         let _ = self.toggle_visibility.set_text(labels.toggle_visibility);
         let _ = self.toggle_queue.set_text(labels.toggle_queue);
@@ -252,7 +257,7 @@ impl<R: Runtime> TrayMenuHandles<R> {
     }
 
     pub fn update_queue_and_language(&self, queue_running: bool, language: AppLanguage) {
-        let visible = self.window_visible.load(Ordering::SeqCst);
+        let visible = self.last_state.lock().map(|guard| guard.1).unwrap_or(true);
         self.update_labels(language, visible, queue_running);
     }
 }
@@ -403,7 +408,7 @@ pub fn setup_tray<R: Runtime>(app: &App<R>) -> AppResult<Arc<TrayMenuHandles<R>>
         toggle_visibility,
         toggle_queue,
         quit,
-        window_visible: AtomicBool::new(true),
+        last_state: Mutex::new((language, true, false)),
     });
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -498,6 +503,8 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             let is_visible = window.is_visible().unwrap_or(true);
             if should_hide_on_minimize(settings.minimize_to_tray, is_minimized, is_visible) {
                 hide_main_window(app);
+            } else {
+                state.sync_window_visibility(is_visible && !is_minimized, settings.language);
             }
         }
         _ => {}

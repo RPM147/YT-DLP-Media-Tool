@@ -261,7 +261,8 @@ impl AppState {
         )
         .await;
 
-        if settings.notify_on_complete {
+        let latest_settings = self.get_settings().unwrap_or(settings);
+        if latest_settings.notify_on_complete {
             match &result {
                 Ok(dl) => {
                     let media_title = dl
@@ -269,15 +270,18 @@ impl AppState {
                         .first()
                         .map(|item| item.title.as_str())
                         .unwrap_or(options.url.as_str());
-                    let (title, body) =
-                        format_single_download_notification(settings.language, media_title, None);
+                    let (title, body) = format_single_download_notification(
+                        latest_settings.language,
+                        media_title,
+                        None,
+                    );
                     self.current_os_sink().notify(&title, &body);
                 }
                 Err(AppError::Cancelled) => {}
                 Err(err) => {
                     let err_text = err.to_string();
                     let (title, body) = format_single_download_notification(
-                        settings.language,
+                        latest_settings.language,
                         &options.url,
                         Some(&err_text),
                     );

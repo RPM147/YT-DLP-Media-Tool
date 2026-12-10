@@ -161,8 +161,11 @@ pub fn resolve_html5_preview(
         preview_stream = best_audio_only.map(|(_, s)| s);
     }
 
-    // Fallback to top-level `info.stream_url` when `formats` did not contain a match.
+    // Fallback to top-level `info.stream_url` ONLY when `info.formats` did not list any
+    // playable media streams; otherwise `formats` already gave us authoritative codec/mux
+    // metadata and we must not bypass split-DASH or AV1/HEVC rejection via an untyped URL.
     if preview_stream.is_none()
+        && !any_playable_format
         && let Some(direct_url) = valid_format_url(info.stream_url.as_deref())
     {
         any_playable_format = true;
@@ -257,9 +260,22 @@ pub fn select_best_ffplay_stream_url(info: &VideoInfo) -> Option<String> {
             continue;
         };
 
+        let proto_tier: u64 = match fmt
+            .protocol
+            .as_deref()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("https") | Some("http") => 2,
+            Some("m3u8") | Some("m3u8_native") => 1,
+            _ => 0,
+        };
         let height = u64::from(fmt.height.unwrap_or(0));
         let tbr = fmt.tbr.unwrap_or(0.0).max(0.0).round() as u64;
-        let score = height.saturating_mul(1_000_000).saturating_add(tbr);
+        let score = proto_tier
+            .saturating_mul(1_000_000_000_000)
+            .saturating_add(height.saturating_mul(1_000_000))
+            .saturating_add(tbr);
 
         let has_video = format_has_video(fmt);
         let has_audio = format_has_audio(fmt);
@@ -1116,5 +1132,87 @@ mod tests {
         assert!(logged.contains("-window_title"));
         assert!(logged.contains("Clip Title"));
         assert!(logged.contains("-autoexit"));
+    }
+
+    #[test]
+    fn top_level_stream_url_does_not_bypass_split_dash_or_av1_rejection_when_formats_present() {
+        let mut split_info = base_video(vec![
+            make_fmt(
+                "137",
+                "mp4",
+                Some(1080),
+                Some("avc1.640028"),
+                Some("none"),
+                Some("https"),
+                "https://cdn.example/1080_v.mp4",
+            ),
+            make_fmt(
+                "140",
+                "m4a",
+                None,
+                Some("none"),
+                Some("mp4a.40.2"),
+                Some("https"),
+                "https://cdn.example/audio.m4a",
+            ),
+        ]);
+        split_info.ext = Some("mp4".into());
+        split_info.stream_url = Some("https://cdn.example/1080_v.mp4".into());
+
+        let split_res = resolve_html5_preview(&split_info, &CookieSource::None);
+        assert!(!split_res.html5_compatible);
+        assert!(split_res.preview_stream.is_none());
+        assert!(split_res.recommend_ffplay);
+        assert_eq!(
+            split_res.warning_code.as_deref(),
+            Some("SPLIT_STREAMS_ONLY")
+        );
+
+        let mut av1_info = base_video(vec![make_fmt(
+            "401",
+            "mp4",
+            Some(2160),
+            Some("av01.0.12M.08"),
+            Some("mp4a.40.2"),
+            Some("https"),
+            "https://cdn.example/4k_av1.mp4",
+        )]);
+        av1_info.ext = Some("mp4".into());
+        av1_info.stream_url = Some("https://cdn.example/4k_av1.mp4".into());
+
+        let av1_res = resolve_html5_preview(&av1_info, &CookieSource::None);
+        assert!(!av1_res.html5_compatible);
+        assert!(av1_res.preview_stream.is_none());
+        assert!(av1_res.recommend_ffplay);
+        assert_eq!(
+            av1_res.warning_code.as_deref(),
+            Some("UNSUPPORTED_HTML5_STREAM")
+        );
+
+        // Also ensure ffplay stream selector prefers direct HTTPS/HLS over http_dash_segments.
+        let dash_info = base_video(vec![
+            make_fmt(
+                "dash_1080",
+                "mp4",
+                Some(1080),
+                Some("avc1.640028"),
+                Some("mp4a.40.2"),
+                Some("http_dash_segments"),
+                "https://cdn.example/dash_manifest.mpd",
+            ),
+            make_fmt(
+                "https_720",
+                "mp4",
+                Some(720),
+                Some("avc1.64001F"),
+                Some("mp4a.40.2"),
+                Some("https"),
+                "https://cdn.example/direct_720.mp4",
+            ),
+        ]);
+        assert_eq!(
+            select_best_ffplay_stream_url(&dash_info).as_deref(),
+            Some("https://cdn.example/direct_720.mp4")
+        );
     }
 }

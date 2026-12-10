@@ -67,7 +67,7 @@ pub async fn import_queue_drop(
 
 #[tauri::command]
 pub async fn remove_queue_item(item_id: String, state: State<'_, AppState>) -> AppResult<bool> {
-    state.queue.remove_item(&item_id)
+    state.queue.remove_item(&item_id).await
 }
 
 #[tauri::command]

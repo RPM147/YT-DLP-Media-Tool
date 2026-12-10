@@ -574,6 +574,61 @@ impl Database {
         Ok(changed > 0)
     }
 
+    /// Atomically transitions a `queued` item to `cancelled`. Returns `false` if the item
+    /// does not exist or has already moved to another status (e.g. claimed as `downloading`).
+    pub fn cancel_queued_item_if_queued(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let now = now_utc_iso();
+        let changed = conn.execute(
+            "UPDATE queue_items
+             SET status = 'cancelled', progress_pct = 0.0, error_msg = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'queued'",
+            params![id, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically resets a non-downloading queue item back to `queued` inside an `IMMEDIATE`
+    /// transaction so it cannot race with `claim_next_queued_item`.
+    pub fn retry_queue_item_atomic(&self, id: &str) -> AppResult<QueueItemRecord> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
+                 FROM queue_items
+                 WHERE id = ?1",
+                params![id],
+                map_queue_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::Validation(format!("Queue item not found: '{id}'")))?;
+
+        let status_lower = existing.status.trim().to_ascii_lowercase();
+        if matches!(status_lower.as_str(), "downloading" | "running") {
+            return Err(AppError::Validation(
+                "Cannot retry a queue item that is currently downloading".to_string(),
+            ));
+        }
+
+        let now = now_utc_iso();
+        tx.execute(
+            "UPDATE queue_items
+             SET status = 'queued', progress_pct = 0.0, error_msg = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        tx.commit()?;
+
+        Ok(QueueItemRecord {
+            status: "queued".to_string(),
+            progress_pct: 0.0,
+            error_msg: None,
+            updated_at: now,
+            ..existing
+        })
+    }
+
     pub fn update_queue_item_title(&self, id: &str, title: &str) -> AppResult<bool> {
         let conn = self.lock_conn()?;
         let now = now_utc_iso();
@@ -592,17 +647,37 @@ impl Database {
         Ok(changed > 0)
     }
 
-    pub fn clear_queue_items(&self, only_finished: bool) -> AppResult<usize> {
-        let conn = self.lock_conn()?;
-        let removed = if only_finished {
-            conn.execute(
-                "DELETE FROM queue_items WHERE status IN ('done', 'error', 'cancelled')",
-                [],
-            )?
+    pub fn clear_queue_items_returning_ids(&self, only_finished: bool) -> AppResult<Vec<String>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed_ids: Vec<String> = if only_finished {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM queue_items WHERE status IN ('done', 'error', 'cancelled')",
+            )?;
+            let mapped = stmt.query_map([], |row| row.get(0))?;
+            mapped.collect::<Result<Vec<String>, _>>()?
         } else {
-            conn.execute("DELETE FROM queue_items", [])?
+            let mut stmt = tx.prepare("SELECT id FROM queue_items")?;
+            let mapped = stmt.query_map([], |row| row.get(0))?;
+            mapped.collect::<Result<Vec<String>, _>>()?
         };
-        Ok(removed)
+
+        if !removed_ids.is_empty() {
+            if only_finished {
+                tx.execute(
+                    "DELETE FROM queue_items WHERE status IN ('done', 'error', 'cancelled')",
+                    [],
+                )?;
+            } else {
+                tx.execute("DELETE FROM queue_items", [])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed_ids)
+    }
+
+    pub fn clear_queue_items(&self, only_finished: bool) -> AppResult<usize> {
+        Ok(self.clear_queue_items_returning_ids(only_finished)?.len())
     }
 
     pub fn reorder_queue_items(&self, ordered_ids: &[String]) -> AppResult<Vec<QueueItemRecord>> {
@@ -1426,6 +1501,28 @@ mod tests {
         assert_eq!(claimed.id, c.id);
         assert_eq!(claimed.status, "downloading");
 
+        // Atomic cancel/retry guards must refuse to overwrite an actively downloading item.
+        assert!(
+            !db.cancel_queued_item_if_queued(&c.id)
+                .expect("cancel downloading must return false")
+        );
+        assert_eq!(
+            db.retry_queue_item_atomic(&c.id)
+                .expect_err("retry downloading must fail")
+                .code(),
+            "VALIDATION_ERROR"
+        );
+        assert!(
+            db.cancel_queued_item_if_queued(&b.id)
+                .expect("cancel queued B succeeds")
+        );
+        assert_eq!(
+            db.retry_queue_item_atomic(&b.id)
+                .expect("retry cancelled B succeeds")
+                .status,
+            "queued"
+        );
+
         // Progress updates only while downloading.
         assert!(
             db.update_queue_item_progress(&c.id, 42.5)
@@ -1462,7 +1559,10 @@ mod tests {
         );
 
         // Clear only finished deletes A (done) while preserving B and C (queued).
-        assert_eq!(db.clear_queue_items(true).expect("clear finished"), 1);
+        let cleared_ids = db
+            .clear_queue_items_returning_ids(true)
+            .expect("clear finished");
+        assert_eq!(cleared_ids, vec![a.id.clone()]);
         assert_eq!(db.list_queue_items().expect("remaining").len(), 2);
 
         // Delete single item & clear all.

@@ -3,6 +3,7 @@ pub mod scheduler;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -210,11 +211,14 @@ pub enum QueueEvent {
 
 struct QueuePoolState {
     running: bool,
+    accepting_work: bool,
     current_run_id: u64,
     max_concurrent: u32,
     run_cancel: Option<CancellationToken>,
     item_tokens: HashMap<String, CancellationToken>,
+    worker_done: HashMap<String, watch::Receiver<bool>>,
     explicitly_cancelled: HashSet<String>,
+    pending_cancellations: HashSet<String>,
     removed_ids: HashSet<String>,
     run_progress: HashMap<String, f64>,
     completed_in_run: usize,
@@ -228,11 +232,14 @@ impl Default for QueuePoolState {
     fn default() -> Self {
         Self {
             running: false,
+            accepting_work: false,
             current_run_id: 0,
             max_concurrent: 2,
             run_cancel: None,
             item_tokens: HashMap::new(),
+            worker_done: HashMap::new(),
             explicitly_cancelled: HashSet::new(),
+            pending_cancellations: HashSet::new(),
             removed_ids: HashSet::new(),
             run_progress: HashMap::new(),
             completed_in_run: 0,
@@ -263,6 +270,18 @@ impl QueuePoolState {
         let avg = total / (self.run_progress.len() as f64);
         (avg * 100.0).round() / 100.0
     }
+
+    fn take_taskbar_update(
+        &mut self,
+        update: TaskbarProgressUpdate,
+    ) -> Option<TaskbarProgressUpdate> {
+        if self.last_taskbar != Some(update) {
+            self.last_taskbar = Some(update);
+            Some(update)
+        } else {
+            None
+        }
+    }
 }
 
 /// Persistent SQLite-backed parallel download queue manager with per-item cancellation,
@@ -277,6 +296,7 @@ pub struct QueueManager {
     events_tx: broadcast::Sender<QueueEvent>,
     scheduler: QueueScheduler,
     runtime: Arc<Mutex<QueuePoolState>>,
+    running_flag: Arc<AtomicBool>,
     work_notify: Arc<Notify>,
     running_watch_tx: watch::Sender<bool>,
     lifecycle_lock: tokio::sync::Mutex<()>,
@@ -309,6 +329,7 @@ impl QueueManager {
                 max_concurrent: initial_concurrency,
                 ..Default::default()
             })),
+            running_flag: Arc::new(AtomicBool::new(false)),
             work_notify: Arc::new(Notify::new()),
             running_watch_tx,
             lifecycle_lock: tokio::sync::Mutex::new(()),
@@ -316,7 +337,7 @@ impl QueueManager {
     }
 
     pub fn is_running(&self) -> bool {
-        self.runtime.lock().map(|s| s.running).unwrap_or(false)
+        self.running_flag.load(Ordering::Acquire)
     }
 
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<QueueEvent> {
@@ -332,11 +353,16 @@ impl QueueManager {
         // Subscribe BEFORE taking snapshot so no intermediate event is missed.
         let mut rx = self.events_tx.subscribe();
         let snapshot = self.snapshot()?;
-        let _ = channel.send(QueueEvent::Snapshot {
-            summary: snapshot.summary.clone(),
-            items: snapshot.items.clone(),
-            schedule: snapshot.schedule.clone(),
-        });
+        if channel
+            .send(QueueEvent::Snapshot {
+                summary: snapshot.summary.clone(),
+                items: snapshot.items.clone(),
+                schedule: snapshot.schedule.clone(),
+            })
+            .is_err()
+        {
+            return Ok(snapshot);
+        }
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -425,8 +451,8 @@ impl QueueManager {
             .append_queue_item(&validated_url, &title, &options_json, "queued")?;
         let item = hydrate_queue_item(record);
 
-        let should_notify_pool = if let Ok(mut state) = self.runtime.lock() {
-            if state.running {
+        let (should_notify_pool, taskbar_update) = if let Ok(mut state) = self.runtime.lock() {
+            if state.accepting_work {
                 state.run_progress.insert(item.id.clone(), 0.0);
                 let update = compute_taskbar_progress(
                     true,
@@ -434,20 +460,22 @@ impl QueueManager {
                     state.run_progress.len(),
                     false,
                 );
-                self.push_taskbar_if_changed(&mut state, update);
-                true
+                (true, state.take_taskbar_update(update))
             } else {
-                false
+                (false, None)
             }
         } else {
-            false
+            (false, None)
         };
 
+        self.apply_taskbar_update(taskbar_update);
         self.emit(QueueEvent::ItemAdded {
             item: Box::new(item.clone()),
         });
         if should_notify_pool {
             self.work_notify.notify_one();
+        } else if !self.is_running() {
+            self.refresh_idle_taskbar();
         }
 
         Ok(item)
@@ -512,36 +540,56 @@ impl QueueManager {
         })
     }
 
-    pub fn remove_item(&self, item_id: &str) -> AppResult<bool> {
+    /// Removes an item from the queue. If the item is actively downloading, cancels its
+    /// `CancellationToken` and awaits OS process-tree cleanup before returning so no
+    /// lingering subprocess or partial file lock races with subsequent operations.
+    pub async fn remove_item(&self, item_id: &str) -> AppResult<bool> {
         let trimmed = item_id.trim();
         if trimmed.is_empty() {
             return Ok(false);
         }
 
-        if let Ok(mut state) = self.runtime.lock() {
-            if let Some(token) = state.item_tokens.get(trimmed).cloned() {
-                state.removed_ids.insert(trimmed.to_string());
-                token.cancel();
-            }
-            state.run_progress.remove(trimmed);
-            if state.running {
-                let update = compute_taskbar_progress(
-                    true,
-                    state.overall_run_progress(),
-                    state.run_progress.len(),
-                    false,
-                );
-                self.push_taskbar_if_changed(&mut state, update);
-            }
-        }
+        let (maybe_token, maybe_done_rx, taskbar_update) =
+            if let Ok(mut state) = self.runtime.lock() {
+                if state.running {
+                    state.removed_ids.insert(trimmed.to_string());
+                }
+                let token = state.item_tokens.get(trimmed).cloned();
+                let done_rx = state.worker_done.get(trimmed).cloned();
+                state.run_progress.remove(trimmed);
+                let bar = if state.running {
+                    let update = compute_taskbar_progress(
+                        true,
+                        state.overall_run_progress(),
+                        state.run_progress.len(),
+                        false,
+                    );
+                    state.take_taskbar_update(update)
+                } else {
+                    None
+                };
+                (token, done_rx, bar)
+            } else {
+                (None, None, None)
+            };
+
+        self.apply_taskbar_update(taskbar_update);
 
         let deleted = self.db.delete_queue_item(trimmed)?;
+
+        if let Some(token) = maybe_token {
+            token.cancel();
+        }
+        if let Some(mut done_rx) = maybe_done_rx {
+            let _ = done_rx.wait_for(|&done| done).await;
+        }
+
         if deleted {
             self.emit(QueueEvent::ItemRemoved {
                 item_id: trimmed.to_string(),
             });
-            if !self.is_running() && !self.db.has_queued_items().unwrap_or(false) {
-                self.reset_taskbar_none();
+            if !self.is_running() {
+                self.refresh_idle_taskbar();
             }
         }
         Ok(deleted)
@@ -552,10 +600,33 @@ impl QueueManager {
             let _ = self.stop().await?;
         }
 
-        let removed = self.db.clear_queue_items(only_finished)?;
+        let removed_ids = self.db.clear_queue_items_returning_ids(only_finished)?;
+        let removed = removed_ids.len();
 
-        if !self.is_running() && (!only_finished || !self.db.has_queued_items().unwrap_or(false)) {
-            self.reset_taskbar_none();
+        let taskbar_update = if let Ok(mut state) = self.runtime.lock() {
+            if state.running {
+                for id in &removed_ids {
+                    state.run_progress.remove(id);
+                }
+                let update = compute_taskbar_progress(
+                    true,
+                    state.overall_run_progress(),
+                    state.run_progress.len(),
+                    false,
+                );
+                state.take_taskbar_update(update)
+            } else if !only_finished {
+                state.take_taskbar_update(TaskbarProgressUpdate::none())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.apply_taskbar_update(taskbar_update);
+
+        if only_finished && !self.is_running() {
+            self.refresh_idle_taskbar();
         }
 
         self.emit(QueueEvent::QueueCleared {
@@ -576,39 +647,24 @@ impl QueueManager {
 
     pub fn retry_item(&self, item_id: &str) -> AppResult<QueueItem> {
         let trimmed = item_id.trim();
-        let existing = self
-            .db
-            .get_queue_item(trimmed)?
-            .ok_or_else(|| AppError::Validation(format!("Queue item not found: '{trimmed}'")))?;
-
-        if QueueItemStatus::from_db_str(&existing.status) == QueueItemStatus::Downloading {
-            return Err(AppError::Validation(
-                "Cannot retry a queue item that is currently downloading".to_string(),
-            ));
-        }
-
-        self.db
-            .update_queue_item_status(trimmed, QueueItemStatus::Queued.as_str(), 0.0, None)?;
-        let updated = self
-            .db
-            .get_queue_item(trimmed)?
-            .ok_or_else(|| AppError::Internal("Queue item vanished during retry".to_string()))?;
+        let updated = self.db.retry_queue_item_atomic(trimmed)?;
         let item = hydrate_queue_item(updated);
 
-        let (should_notify, maybe_overall) = if let Ok(mut state) = self.runtime.lock() {
-            if state.running {
-                state.run_progress.insert(item.id.clone(), 0.0);
-                let overall = state.overall_run_progress();
-                let update =
-                    compute_taskbar_progress(true, overall, state.run_progress.len(), false);
-                self.push_taskbar_if_changed(&mut state, update);
-                (true, Some(overall))
+        let (should_notify, maybe_overall, taskbar_update) =
+            if let Ok(mut state) = self.runtime.lock() {
+                if state.accepting_work {
+                    state.run_progress.insert(item.id.clone(), 0.0);
+                    let overall = state.overall_run_progress();
+                    let update =
+                        compute_taskbar_progress(true, overall, state.run_progress.len(), false);
+                    (true, Some(overall), state.take_taskbar_update(update))
+                } else {
+                    (false, None, None)
+                }
             } else {
-                (false, None)
-            }
-        } else {
-            (false, Some(0.0))
-        };
+                (false, Some(0.0), None)
+            };
+        self.apply_taskbar_update(taskbar_update);
         let overall = maybe_overall.unwrap_or_else(|| self.compute_idle_overall_progress());
 
         self.emit(QueueEvent::ItemStatusChanged {
@@ -623,6 +679,8 @@ impl QueueManager {
 
         if should_notify {
             self.work_notify.notify_one();
+        } else if !self.is_running() {
+            self.refresh_idle_taskbar();
         }
 
         Ok(item)
@@ -634,22 +692,23 @@ impl QueueManager {
             return Ok(0);
         }
 
-        let (should_notify, maybe_overall) = if let Ok(mut state) = self.runtime.lock() {
-            if state.running {
-                for rec in &reset {
-                    state.run_progress.insert(rec.id.clone(), 0.0);
+        let (should_notify, maybe_overall, taskbar_update) =
+            if let Ok(mut state) = self.runtime.lock() {
+                if state.accepting_work {
+                    for rec in &reset {
+                        state.run_progress.insert(rec.id.clone(), 0.0);
+                    }
+                    let overall = state.overall_run_progress();
+                    let update =
+                        compute_taskbar_progress(true, overall, state.run_progress.len(), false);
+                    (true, Some(overall), state.take_taskbar_update(update))
+                } else {
+                    (false, None, None)
                 }
-                let overall = state.overall_run_progress();
-                let update =
-                    compute_taskbar_progress(true, overall, state.run_progress.len(), false);
-                self.push_taskbar_if_changed(&mut state, update);
-                (true, Some(overall))
             } else {
-                (false, None)
-            }
-        } else {
-            (false, Some(0.0))
-        };
+                (false, Some(0.0), None)
+            };
+        self.apply_taskbar_update(taskbar_update);
         let overall = maybe_overall.unwrap_or_else(|| self.compute_idle_overall_progress());
 
         for rec in &reset {
@@ -666,6 +725,8 @@ impl QueueManager {
 
         if should_notify {
             self.work_notify.notify_one();
+        } else if !self.is_running() {
+            self.refresh_idle_taskbar();
         }
 
         Ok(reset.len())
@@ -674,7 +735,7 @@ impl QueueManager {
     /// Cancels a single queue item immediately.
     /// - If actively downloading, cancels ONLY that item's `CancellationToken` (killing its
     ///   OS process tree immediately without disrupting parallel sibling downloads).
-    /// - If queued, transitions it directly to `cancelled`.
+    /// - If queued, atomically transitions it directly to `cancelled`.
     pub fn cancel_item(&self, item_id: &str) -> AppResult<bool> {
         let trimmed = item_id.trim();
         if trimmed.is_empty() {
@@ -694,48 +755,63 @@ impl QueueManager {
             }
         }
 
-        // Otherwise check if item is queued in SQLite and cancel directly.
-        let Some(record) = self.db.get_queue_item(trimmed)? else {
-            return Ok(false);
-        };
-        if QueueItemStatus::from_db_str(&record.status) != QueueItemStatus::Queued {
-            return Ok(false);
+        // Atomically transition from `queued` -> `cancelled` so we never overwrite an item
+        // that the dispatcher concurrently claimed as `downloading`.
+        if self.db.cancel_queued_item_if_queued(trimmed)? {
+            let (maybe_overall, taskbar_update) = if let Ok(mut state) = self.runtime.lock() {
+                state.run_progress.remove(trimmed);
+                if state.running {
+                    let overall = state.overall_run_progress();
+                    let update =
+                        compute_taskbar_progress(true, overall, state.run_progress.len(), false);
+                    (Some(overall), state.take_taskbar_update(update))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (Some(0.0), None)
+            };
+            self.apply_taskbar_update(taskbar_update);
+            let overall = maybe_overall.unwrap_or_else(|| self.compute_idle_overall_progress());
+
+            self.emit(QueueEvent::ItemStatusChanged {
+                item_id: trimmed.to_string(),
+                status: QueueItemStatus::Cancelled,
+                progress_pct: 0.0,
+                title: None,
+                error_code: None,
+                error_msg: None,
+                overall_progress_pct: overall,
+            });
+            if !self.is_running() {
+                self.refresh_idle_taskbar();
+            }
+
+            return Ok(true);
         }
 
-        self.db.update_queue_item_status(
-            trimmed,
-            QueueItemStatus::Cancelled.as_str(),
-            0.0,
-            None,
-        )?;
-
-        let maybe_overall = if let Ok(mut state) = self.runtime.lock() {
-            state.run_progress.remove(trimmed);
-            if state.running {
-                let overall = state.overall_run_progress();
-                let update =
-                    compute_taskbar_progress(true, overall, state.run_progress.len(), false);
-                self.push_taskbar_if_changed(&mut state, update);
-                Some(overall)
-            } else {
-                None
-            }
-        } else {
-            Some(0.0)
-        };
-        let overall = maybe_overall.unwrap_or_else(|| self.compute_idle_overall_progress());
-
-        self.emit(QueueEvent::ItemStatusChanged {
-            item_id: trimmed.to_string(),
-            status: QueueItemStatus::Cancelled,
-            progress_pct: 0.0,
-            title: None,
-            error_code: None,
-            error_msg: None,
-            overall_progress_pct: overall,
+        // Handle the narrow claim window where the dispatcher transitioned the SQLite row to
+        // `downloading` right between our first lock check and the conditional UPDATE.
+        let is_downloading = self.db.get_queue_item(trimmed)?.is_some_and(|rec| {
+            QueueItemStatus::from_db_str(&rec.status) == QueueItemStatus::Downloading
         });
+        if is_downloading {
+            let mut state = self
+                .runtime
+                .lock()
+                .map_err(|_| AppError::Internal("Queue runtime lock poisoned".to_string()))?;
+            if let Some(token) = state.item_tokens.get(trimmed).cloned() {
+                state.explicitly_cancelled.insert(trimmed.to_string());
+                token.cancel();
+                return Ok(true);
+            }
+            if state.running {
+                state.pending_cancellations.insert(trimmed.to_string());
+                return Ok(true);
+            }
+        }
 
-        Ok(true)
+        Ok(false)
     }
 
     /// Starts the parallel download pool (`tokio::sync::Semaphore(max_concurrent_downloads)`).
@@ -743,12 +819,25 @@ impl QueueManager {
     pub async fn start(self: &Arc<Self>) -> AppResult<QueueSummary> {
         let _guard = self.lifecycle_lock.lock().await;
 
-        if self.is_running() {
+        let (already_accepting, draining) = self
+            .runtime
+            .lock()
+            .map(|s| {
+                (
+                    s.running && s.accepting_work,
+                    s.running && !s.accepting_work,
+                )
+            })
+            .unwrap_or((false, false));
+
+        if already_accepting {
             return self.summary();
         }
-
-        // Validate yt-dlp binary availability upfront so missing tools surface immediately.
-        let _runtime_check = self.resolve_ytdlp_runtime()?;
+        if draining {
+            // Previous run has exited its dispatch loop and is finalizing completion events;
+            // wait for it to settle cleanly before starting a fresh run for newly queued items.
+            self.wait_until_idle().await;
+        }
 
         let all_items = self.db.list_queue_items()?;
         let queued_items: Vec<&QueueItemRecord> = all_items
@@ -760,21 +849,27 @@ impl QueueManager {
             return self.summary();
         }
 
+        // Validate yt-dlp binary availability upfront so missing tools surface immediately.
+        let _runtime_check = self.resolve_ytdlp_runtime()?;
+
         let settings = self.read_settings()?;
         let max_concurrent = settings.max_concurrent_downloads.clamp(1, 4);
         let run_cancel = CancellationToken::new();
 
-        let run_id = {
+        let (run_id, initial_taskbar) = {
             let mut state = self
                 .runtime
                 .lock()
                 .map_err(|_| AppError::Internal("Queue runtime lock poisoned".to_string()))?;
             state.current_run_id = state.current_run_id.wrapping_add(1).max(1);
             state.running = true;
+            state.accepting_work = true;
             state.max_concurrent = max_concurrent;
             state.run_cancel = Some(run_cancel.clone());
             state.item_tokens.clear();
+            state.worker_done.clear();
             state.explicitly_cancelled.clear();
+            state.pending_cancellations.clear();
             state.removed_ids.clear();
             state.run_progress.clear();
             for item in &queued_items {
@@ -787,11 +882,13 @@ impl QueueManager {
             state.last_taskbar = None;
 
             let initial_bar = compute_taskbar_progress(true, 0.0, state.run_progress.len(), false);
-            self.push_taskbar_if_changed(&mut state, initial_bar);
-            state.current_run_id
+            let bar_update = state.take_taskbar_update(initial_bar);
+            (state.current_run_id, bar_update)
         };
 
+        self.running_flag.store(true, Ordering::Release);
         let _ = self.running_watch_tx.send_replace(true);
+        self.apply_taskbar_update(initial_taskbar);
         self.sink().sync_tray_state(true, settings.language);
         self.emit(QueueEvent::QueueStarted {
             max_concurrent,
@@ -930,6 +1027,7 @@ impl QueueManager {
         struct RunExitGuard {
             run_id: u64,
             runtime: Arc<Mutex<QueuePoolState>>,
+            running_flag: Arc<AtomicBool>,
             running_watch_tx: watch::Sender<bool>,
         }
         impl Drop for RunExitGuard {
@@ -937,9 +1035,12 @@ impl QueueManager {
                 let is_current = if let Ok(mut state) = self.runtime.lock() {
                     if state.current_run_id == self.run_id {
                         state.running = false;
+                        state.accepting_work = false;
                         state.run_cancel = None;
                         state.item_tokens.clear();
+                        state.worker_done.clear();
                         state.explicitly_cancelled.clear();
+                        state.pending_cancellations.clear();
                         state.removed_ids.clear();
                         state.run_progress.clear();
                         true
@@ -950,6 +1051,7 @@ impl QueueManager {
                     false
                 };
                 if is_current {
+                    self.running_flag.store(false, Ordering::Release);
                     let _ = self.running_watch_tx.send_replace(false);
                 }
             }
@@ -958,6 +1060,7 @@ impl QueueManager {
         let _exit_guard = RunExitGuard {
             run_id,
             runtime: Arc::clone(&self.runtime),
+            running_flag: Arc::clone(&self.running_flag),
             running_watch_tx: self.running_watch_tx.clone(),
         };
 
@@ -975,6 +1078,18 @@ impl QueueManager {
             let has_queued = self.db.has_queued_items().unwrap_or(false);
             if !has_queued {
                 if workers.is_empty() {
+                    // Mark `accepting_work = false` BEFORE the final DB check so any concurrent
+                    // `add_item`/`retry_item` either lands before our check (and we keep running)
+                    // or observes `accepting_work == false` and will not assume this run handles it.
+                    if let Ok(mut state) = self.runtime.lock() {
+                        state.accepting_work = false;
+                    }
+                    if !run_cancel.is_cancelled() && self.db.has_queued_items().unwrap_or(false) {
+                        if let Ok(mut state) = self.runtime.lock() {
+                            state.accepting_work = true;
+                        }
+                        continue;
+                    }
                     break;
                 }
                 tokio::select! {
@@ -1012,14 +1127,67 @@ impl QueueManager {
             };
 
             let item_cancel = run_cancel.child_token();
-            let overall = if let Ok(mut state) = self.runtime.lock() {
-                state
-                    .item_tokens
-                    .insert(claimed.id.clone(), item_cancel.clone());
-                state.run_progress.entry(claimed.id.clone()).or_insert(0.0);
-                state.overall_run_progress()
+            let (done_tx, done_rx) = watch::channel(false);
+
+            enum ClaimDisposition {
+                Proceed(f64),
+                Removed,
+                Cancelled(f64, Option<TaskbarProgressUpdate>),
+            }
+
+            let disposition = if let Ok(mut state) = self.runtime.lock() {
+                if state.removed_ids.remove(&claimed.id) {
+                    ClaimDisposition::Removed
+                } else if state.pending_cancellations.remove(&claimed.id) {
+                    state.run_progress.remove(&claimed.id);
+                    state.cancelled_in_run += 1;
+                    let overall = state.overall_run_progress();
+                    let bar = compute_taskbar_progress(
+                        state.running,
+                        overall,
+                        state.run_progress.len(),
+                        false,
+                    );
+                    ClaimDisposition::Cancelled(overall, state.take_taskbar_update(bar))
+                } else {
+                    state
+                        .item_tokens
+                        .insert(claimed.id.clone(), item_cancel.clone());
+                    state.worker_done.insert(claimed.id.clone(), done_rx);
+                    state.run_progress.entry(claimed.id.clone()).or_insert(0.0);
+                    ClaimDisposition::Proceed(state.overall_run_progress())
+                }
             } else {
-                0.0
+                ClaimDisposition::Proceed(0.0)
+            };
+
+            let overall = match disposition {
+                ClaimDisposition::Removed => {
+                    let _ = self.db.delete_queue_item(&claimed.id);
+                    drop(permit);
+                    continue;
+                }
+                ClaimDisposition::Cancelled(overall, bar_update) => {
+                    let _ = self.db.update_queue_item_status(
+                        &claimed.id,
+                        QueueItemStatus::Cancelled.as_str(),
+                        0.0,
+                        None,
+                    );
+                    self.apply_taskbar_update(bar_update);
+                    self.emit(QueueEvent::ItemStatusChanged {
+                        item_id: claimed.id.clone(),
+                        status: QueueItemStatus::Cancelled,
+                        progress_pct: 0.0,
+                        title: None,
+                        error_code: None,
+                        error_msg: None,
+                        overall_progress_pct: overall,
+                    });
+                    drop(permit);
+                    continue;
+                }
+                ClaimDisposition::Proceed(overall) => overall,
             };
 
             self.emit(QueueEvent::ItemStatusChanged {
@@ -1036,9 +1204,13 @@ impl QueueManager {
             let run_cancel_clone = run_cancel.clone();
             workers.spawn(async move {
                 let _permit = permit;
-                mgr.execute_worker_item(claimed, item_cancel, run_cancel_clone)
+                mgr.execute_worker_item(claimed, item_cancel, run_cancel_clone, done_tx)
                     .await;
             });
+        }
+
+        if let Ok(mut state) = self.runtime.lock() {
+            state.accepting_work = false;
         }
 
         // Wait for all active workers to finish killing/reaping their processes and committing SQLite rows.
@@ -1048,7 +1220,7 @@ impl QueueManager {
         let settings = self.read_settings().unwrap_or_default();
         let remaining_queued = self.db.has_queued_items().unwrap_or(false);
 
-        let (completed, failed, cancelled, requeued) = {
+        let (completed, failed, cancelled, requeued, final_taskbar) = {
             let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
             let completed = state.completed_in_run;
             let failed = state.failed_in_run;
@@ -1058,11 +1230,12 @@ impl QueueManager {
 
             let final_bar =
                 compute_taskbar_progress(false, final_overall, 0, was_stopped && remaining_queued);
-            self.push_taskbar_if_changed(&mut state, final_bar);
+            let bar_update = state.take_taskbar_update(final_bar);
 
-            (completed, failed, cancelled, requeued)
+            (completed, failed, cancelled, requeued, bar_update)
         };
 
+        self.apply_taskbar_update(final_taskbar);
         self.sink().sync_tray_state(false, settings.language);
 
         if was_stopped {
@@ -1091,13 +1264,42 @@ impl QueueManager {
         record: QueueItemRecord,
         item_cancel: CancellationToken,
         run_cancel: CancellationToken,
+        done_tx: watch::Sender<bool>,
     ) {
+        struct WorkerDoneGuard {
+            item_id: String,
+            runtime: Arc<Mutex<QueuePoolState>>,
+            done_tx: watch::Sender<bool>,
+        }
+        impl Drop for WorkerDoneGuard {
+            fn drop(&mut self) {
+                let _ = self.done_tx.send_replace(true);
+                if let Ok(mut state) = self.runtime.lock() {
+                    state.item_tokens.remove(&self.item_id);
+                    state.worker_done.remove(&self.item_id);
+                }
+            }
+        }
+
         let item_id = record.id.clone();
+        let _done_guard = WorkerDoneGuard {
+            item_id: item_id.clone(),
+            runtime: Arc::clone(&self.runtime),
+            done_tx,
+        };
+
         let settings = self.read_settings().unwrap_or_default();
         let runtime = match self.resolve_ytdlp_runtime() {
             Ok(rt) => rt,
             Err(err) => {
-                self.finalize_worker_error(&item_id, 0.0, err);
+                let was_removed = self
+                    .runtime
+                    .lock()
+                    .map(|mut state| state.removed_ids.remove(&item_id))
+                    .unwrap_or(false);
+                if !was_removed {
+                    self.finalize_worker_error(&item_id, 0.0, err);
+                }
                 return;
             }
         };
@@ -1146,6 +1348,23 @@ impl QueueManager {
                         *lp = clean_pct;
                     }
 
+                    let (overall, bar_update) = if let Ok(mut state) = mgr_cb.runtime.lock() {
+                        if state.removed_ids.contains(&item_id_cb) {
+                            return;
+                        }
+                        state.run_progress.insert(item_id_cb.clone(), clean_pct);
+                        let overall = state.overall_run_progress();
+                        let bar = compute_taskbar_progress(
+                            state.running,
+                            overall,
+                            state.run_progress.len(),
+                            false,
+                        );
+                        (overall, state.take_taskbar_update(bar))
+                    } else {
+                        (clean_pct, None)
+                    };
+
                     let should_write_db = {
                         let prev = last_db_pct_cb.lock().map(|g| *g).unwrap_or(0.0);
                         let elapsed = last_db_write_cb
@@ -1165,24 +1384,7 @@ impl QueueManager {
                         }
                     }
 
-                    let overall = if let Ok(mut state) = mgr_cb.runtime.lock() {
-                        if state.removed_ids.contains(&item_id_cb) {
-                            return;
-                        }
-                        state.run_progress.insert(item_id_cb.clone(), clean_pct);
-                        let overall = state.overall_run_progress();
-                        let bar = compute_taskbar_progress(
-                            true,
-                            overall,
-                            state.run_progress.len(),
-                            false,
-                        );
-                        mgr_cb.push_taskbar_if_changed(&mut state, bar);
-                        overall
-                    } else {
-                        clean_pct
-                    };
-
+                    mgr_cb.apply_taskbar_update(bar_update);
                     mgr_cb.emit(QueueEvent::ItemProgress {
                         item_id: item_id_cb.clone(),
                         percent: clean_pct,
@@ -1204,6 +1406,13 @@ impl QueueManager {
                     message,
                     ..
                 } => {
+                    if mgr_cb
+                        .runtime
+                        .lock()
+                        .is_ok_and(|s| s.removed_ids.contains(&item_id_cb))
+                    {
+                        return;
+                    }
                     mgr_cb.emit(QueueEvent::ItemPostProcess {
                         item_id: item_id_cb.clone(),
                         stage,
@@ -1212,6 +1421,13 @@ impl QueueManager {
                     });
                 }
                 DownloadProgressEvent::Log { stream, line, .. } => {
+                    if mgr_cb
+                        .runtime
+                        .lock()
+                        .is_ok_and(|s| s.removed_ids.contains(&item_id_cb))
+                    {
+                        return;
+                    }
                     mgr_cb.emit(QueueEvent::ItemLog {
                         item_id: item_id_cb.clone(),
                         stream,
@@ -1238,7 +1454,7 @@ impl QueueManager {
         };
 
         if was_removed {
-            if let Ok(mut state) = self.runtime.lock() {
+            let bar_update = if let Ok(mut state) = self.runtime.lock() {
                 state.run_progress.remove(&item_id);
                 let overall = state.overall_run_progress();
                 let bar = compute_taskbar_progress(
@@ -1247,8 +1463,11 @@ impl QueueManager {
                     state.run_progress.len(),
                     false,
                 );
-                self.push_taskbar_if_changed(&mut state, bar);
-            }
+                state.take_taskbar_update(bar)
+            } else {
+                None
+            };
+            self.apply_taskbar_update(bar_update);
             return;
         }
 
@@ -1271,17 +1490,21 @@ impl QueueManager {
                     None,
                 );
 
-                let overall = {
+                let (overall, bar_update) = {
                     let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
                     state.run_progress.insert(item_id.clone(), 100.0);
                     state.completed_in_run += 1;
                     let overall = state.overall_run_progress();
-                    let bar =
-                        compute_taskbar_progress(true, overall, state.run_progress.len(), false);
-                    self.push_taskbar_if_changed(&mut state, bar);
-                    overall
+                    let bar = compute_taskbar_progress(
+                        state.running,
+                        overall,
+                        state.run_progress.len(),
+                        false,
+                    );
+                    (overall, state.take_taskbar_update(bar))
                 };
 
+                self.apply_taskbar_update(bar_update);
                 self.emit(QueueEvent::ItemStatusChanged {
                     item_id,
                     status: QueueItemStatus::Done,
@@ -1300,21 +1523,21 @@ impl QueueManager {
                         final_pct,
                         None,
                     );
-                    let overall = {
+                    let (overall, bar_update) = {
                         let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
                         state.run_progress.remove(&item_id);
                         state.cancelled_in_run += 1;
                         let overall = state.overall_run_progress();
                         let bar = compute_taskbar_progress(
-                            true,
+                            state.running,
                             overall,
                             state.run_progress.len(),
                             false,
                         );
-                        self.push_taskbar_if_changed(&mut state, bar);
-                        overall
+                        (overall, state.take_taskbar_update(bar))
                     };
 
+                    self.apply_taskbar_update(bar_update);
                     self.emit(QueueEvent::ItemStatusChanged {
                         item_id,
                         status: QueueItemStatus::Cancelled,
@@ -1366,17 +1589,18 @@ impl QueueManager {
             Some(&err_msg),
         );
 
-        let overall = {
+        let (overall, bar_update) = {
             let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
             state.item_tokens.remove(item_id);
             state.run_progress.insert(item_id.to_string(), 100.0);
             state.failed_in_run += 1;
             let overall = state.overall_run_progress();
-            let bar = compute_taskbar_progress(true, overall, state.run_progress.len(), false);
-            self.push_taskbar_if_changed(&mut state, bar);
-            overall
+            let bar =
+                compute_taskbar_progress(state.running, overall, state.run_progress.len(), false);
+            (overall, state.take_taskbar_update(bar))
         };
 
+        self.apply_taskbar_update(bar_update);
         self.emit(QueueEvent::ItemStatusChanged {
             item_id: item_id.to_string(),
             status: QueueItemStatus::Error,
@@ -1408,17 +1632,30 @@ impl QueueManager {
             .unwrap_or_else(|_| Arc::new(crate::tray::NoopOsSink))
     }
 
-    fn push_taskbar_if_changed(&self, state: &mut QueuePoolState, update: TaskbarProgressUpdate) {
-        if state.last_taskbar != Some(update) {
-            state.last_taskbar = Some(update);
-            self.sink().set_taskbar_progress(update);
+    fn apply_taskbar_update(&self, update: Option<TaskbarProgressUpdate>) {
+        if let Some(bar) = update {
+            self.sink().set_taskbar_progress(bar);
         }
     }
 
-    fn reset_taskbar_none(&self) {
-        if let Ok(mut state) = self.runtime.lock() {
-            self.push_taskbar_if_changed(&mut state, TaskbarProgressUpdate::none());
-        }
+    fn refresh_idle_taskbar(&self) {
+        let has_queued = self.db.has_queued_items().unwrap_or(false);
+        let idle_overall = self.compute_idle_overall_progress();
+        let bar_update = if let Ok(mut state) = self.runtime.lock() {
+            if state.running {
+                None
+            } else {
+                let was_paused = state
+                    .last_taskbar
+                    .is_some_and(|bar| bar.mode == crate::tray::TaskbarProgressMode::Paused);
+                let desired =
+                    compute_taskbar_progress(false, idle_overall, 0, was_paused && has_queued);
+                state.take_taskbar_update(desired)
+            }
+        } else {
+            None
+        };
+        self.apply_taskbar_update(bar_update);
     }
 
     fn emit(&self, event: QueueEvent) {
@@ -1694,12 +1931,14 @@ mod tests {
 $url = $args[-1]
 $statsDir = '{stats}'
 $mediaPath = '{media}'
-$slotFile = Join-Path $statsDir ("active_" + [Guid]::NewGuid().ToString("N") + ".tmp")
+$slotId = [Guid]::NewGuid().ToString("N")
+$slotFile = Join-Path $statsDir ("active_" + $slotId + ".tmp")
+$sampleFile = Join-Path $statsDir ("sample_" + $slotId + ".txt")
 Set-Content -Path $slotFile -Value $PID
 try {{
     Start-Sleep -Milliseconds 120
     $activeCount = (Get-ChildItem -Path $statsDir -Filter "active_*.tmp" | Measure-Object).Count
-    Add-Content -Path (Join-Path $statsDir "concurrency.log") -Value $activeCount
+    Set-Content -Path $sampleFile -Value $activeCount
     [Console]::Error.WriteLine("RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|queued_sample.mp4")
     Start-Sleep -Milliseconds 220
     [Console]::Error.WriteLine("RPM_DL|downloading|524288|524288|NA|100.0%|262144.0|256.00KiB/s|0|00:00|2|2|queued_sample.mp4")
@@ -1742,12 +1981,14 @@ URL=""
 for arg in "$@"; do URL="$arg"; done
 STATS="{stats}"
 MEDIA="{media}"
-SLOT="$STATS/active_$$_$(date +%s%N).tmp"
+SLOT_ID="$$_$(date +%s%N)"
+SLOT="$STATS/active_${SLOT_ID}.tmp"
+SAMPLE="$STATS/sample_${SLOT_ID}.txt"
 touch "$SLOT"
 trap 'rm -f "$SLOT"' EXIT
 sleep 0.12
 COUNT=$(ls "$STATS"/active_*.tmp 2>/dev/null | wc -l | tr -d ' ')
-echo "$COUNT" >> "$STATS/concurrency.log"
+echo "$COUNT" > "$SAMPLE"
 echo "RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|queued_sample.mp4" >&2
 sleep 0.22
 echo "RPM_DL|downloading|524288|524288|NA|100.0%|262144.0|256.00KiB/s|0|00:00|2|2|queued_sample.mp4" >&2
@@ -1819,11 +2060,20 @@ printf 'RPM_DONE:{{"title":"Title %s","ext":"mp4","webpage_url":"%s","filepath":
         assert_eq!(history.len(), 4);
 
         // Verify true parallelism occurred (> 1) AND never exceeded semaphore limit (<= 2).
-        let log = fs::read_to_string(stats_dir.join("concurrency.log")).expect("read log");
-        let observed: Vec<usize> = log
-            .lines()
-            .filter_map(|l| l.trim().parse::<usize>().ok())
-            .collect();
+        let mut observed: Vec<usize> = Vec::new();
+        for entry in fs::read_dir(&stats_dir).expect("read stats dir") {
+            let path = entry.expect("dir entry").path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("sample_") && n.ends_with(".txt"))
+            {
+                let content = fs::read_to_string(&path).expect("read sample");
+                if let Ok(val) = content.trim().parse::<usize>() {
+                    observed.push(val);
+                }
+            }
+        }
         assert_eq!(observed.len(), 4, "expected 4 concurrency samples");
         let peak = observed.iter().copied().max().unwrap_or(0);
         assert_eq!(
@@ -2271,7 +2521,7 @@ printf 'RPM_DONE:{{"title":"Recovered Video","ext":"mp4","webpage_url":"%s","fil
         );
 
         // Remove sleepy and add a failing item -> fails -> retry_item succeeds after flag removed.
-        assert!(queue.remove_item(&sleepy.id).expect("remove sleepy"));
+        assert!(queue.remove_item(&sleepy.id).await.expect("remove sleepy"));
         let flaky = queue
             .add_item(QueueAddRequest {
                 url: "https://example.com/flaky".into(),
@@ -2315,43 +2565,314 @@ printf 'RPM_DONE:{{"title":"Recovered Video","ext":"mp4","webpage_url":"%s","fil
         let db = Database::open_in_memory().expect("db");
         let out_dir = work.path().join("downloads");
         fs::create_dir_all(&out_dir).expect("mkdir");
-        let stats_dir = work.path().join("stats");
-        let stub = write_concurrency_tracking_stub(work.path(), &out_dir, &stats_dir);
+        let media = out_dir.join("dynamic_ok.mp4");
+        fs::write(&media, vec![0u8; 64 * 1024]).expect("write media");
+        let pid_file = work.path().join("removable_pids.txt");
+
+        #[cfg(windows)]
+        let stub = {
+            let ps_script = work.path().join("remove_active_stub.ps1");
+            let code = format!(
+                r#"
+$url = $args[-1]
+$pidFile = '{pid_file}'
+$mediaPath = '{media}'
+if ($url -like '*removable*') {{
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $child = [System.Diagnostics.Process]::Start($psi)
+    Set-Content -Path $pidFile -Value "$PID,$($child.Id)"
+    [Console]::Error.WriteLine("RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|removable.mp4")
+    Start-Sleep -Seconds 60
+}} else {{
+    Start-Sleep -Milliseconds 250
+    [Console]::Error.WriteLine("RPM_DL|downloading|65536|65536|NA|100.0%|65536.0|64KiB/s|0|00:00|NA|NA|dynamic_ok.mp4")
+    $json = @{{ title = "Dynamic OK"; ext = "mp4"; webpage_url = $url; filepath = $mediaPath }} | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine("RPM_DONE:" + $json)
+}}
+"#,
+                pid_file = pid_file.display().to_string().replace('\'', "''"),
+                media = media.display().to_string().replace('\'', "''"),
+            );
+            fs::write(&ps_script, code).expect("write ps1");
+            let cmd = work.path().join("remove_active_stub.cmd");
+            fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_script.display()
+                ),
+            )
+            .expect("write cmd");
+            cmd
+        };
+
+        #[cfg(unix)]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh = work.path().join("remove_active_stub.sh");
+            let code = format!(
+                r#"#!/bin/sh
+URL=""
+for arg in "$@"; do URL="$arg"; done
+case "$URL" in
+  *removable*)
+    sleep 60 &
+    GC=$!
+    echo "$$,$GC" > "{pid_file}"
+    echo "RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|removable.mp4" >&2
+    wait
+    ;;
+  *)
+    sleep 0.25
+    echo "RPM_DL|downloading|65536|65536|NA|100.0%|65536.0|64KiB/s|0|00:00|NA|NA|dynamic_ok.mp4" >&2
+    printf 'RPM_DONE:{{"title":"Dynamic OK","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$URL" "{media}"
+    ;;
+esac
+"#,
+                pid_file = pid_file.display(),
+                media = media.display(),
+            );
+            fs::write(&sh, code).expect("write sh");
+            let mut perms = fs::metadata(&sh).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sh, perms).expect("chmod");
+            sh
+        };
 
         let (queue, _sink, _) =
             create_test_queue(db.clone(), work.path(), &stub, 2, false, AppLanguage::En);
 
-        let first = queue
+        let mut rx = queue.subscribe_broadcast();
+
+        let removable = queue
             .add_item(QueueAddRequest {
-                url: "https://example.com/first".into(),
-                title: Some("First".into()),
+                url: "https://example.com/removable-video".into(),
+                title: Some("Removable".into()),
                 options: None,
             })
-            .expect("add first");
+            .expect("add removable");
 
         queue.start().await.expect("start with single item");
 
-        // While the first item is downloading, dynamically add a second item; the running
-        // dispatcher must wake up and execute it in the same run.
+        // Wait until removable item is actively executing and has spawned its grandchild.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut active_pids: Option<(u32, u32)> = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(&pid_file) {
+                let parts: Vec<u32> = raw
+                    .trim()
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<u32>().ok())
+                    .collect();
+                if parts.len() == 2 {
+                    active_pids = Some((parts[0], parts[1]));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let (parent_pid, grandchild_pid) = active_pids.expect("removable stub must record PIDs");
+        assert!(is_process_alive(parent_pid));
+        assert!(is_process_alive(grandchild_pid));
+
+        // Retrying an actively downloading item must be rejected atomically.
+        let retry_err = queue
+            .retry_item(&removable.id)
+            .expect_err("cannot retry active download");
+        assert_eq!(retry_err.code(), "VALIDATION_ERROR");
+
+        // Dynamically add a second item while running -> dispatcher must wake and complete it.
         let second = queue
             .add_item(QueueAddRequest {
-                url: "https://example.com/second".into(),
+                url: "https://example.com/second-fast".into(),
                 title: Some("Second".into()),
                 options: None,
             })
             .expect("add second mid-run");
+
+        // Remove the actively downloading item -> must kill process tree and await cleanup.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), queue.remove_item(&removable.id))
+                .await
+                .expect("remove_item must not hang")
+                .expect("remove_item succeeds")
+        );
+
+        // Immediately after `remove_item().await` returns, its process tree must be dead.
+        let kill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < kill_deadline
+            && (is_process_alive(parent_pid) || is_process_alive(grandchild_pid))
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(
+            !is_process_alive(parent_pid),
+            "removed active parent PID {parent_pid} survived"
+        );
+        assert!(
+            !is_process_alive(grandchild_pid),
+            "removed active grandchild PID {grandchild_pid} survived"
+        );
 
         tokio::time::timeout(Duration::from_secs(15), queue.wait_until_idle())
             .await
             .expect("dynamic run completes");
 
         let items = queue.list_items().expect("list items");
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, second.id);
+        assert_eq!(items[0].status, QueueItemStatus::Done);
+
+        let history = db.list_history(None, None).expect("list history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].url, "https://example.com/second-fast");
+
+        // Verify no Done/Error status event was emitted for the removed item.
+        while let Ok(evt) = rx.try_recv() {
+            if let QueueEvent::ItemStatusChanged {
+                item_id, status, ..
+            } = evt
+                && item_id == removable.id
+            {
+                assert!(
+                    !matches!(status, QueueItemStatus::Done | QueueItemStatus::Error),
+                    "removed item must never emit terminal Done/Error event: {status:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_finished_prunes_run_progress_and_resets_paused_idle_taskbar() {
+        let work = tempdir().expect("work dir");
+        let db = Database::open_in_memory().expect("db");
+        let out_dir = work.path().join("downloads");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let media = out_dir.join("fast_done.mp4");
+        fs::write(&media, vec![0u8; 32 * 1024]).expect("write media");
+        let hold_started = work.path().join("hold_started.flag");
+
+        #[cfg(windows)]
+        let stub = {
+            let ps_script = work.path().join("clear_stub.ps1");
+            let code = format!(
+                r#"
+$url = $args[-1]
+$hold = '{hold}'
+$mediaPath = '{media}'
+if ($url -like '*hold*') {{
+    Set-Content -Path $hold -Value '1'
+    [Console]::Error.WriteLine("RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|hold.mp4")
+    Start-Sleep -Seconds 60
+}} else {{
+    [Console]::Error.WriteLine("RPM_DL|downloading|32768|32768|NA|100.0%|32768.0|32KiB/s|0|00:00|NA|NA|fast_done.mp4")
+    $json = @{{ title = "Fast Done"; ext = "mp4"; webpage_url = $url; filepath = $mediaPath }} | ConvertTo-Json -Compress
+    [Console]::Out.WriteLine("RPM_DONE:" + $json)
+}}
+"#,
+                hold = hold_started.display().to_string().replace('\'', "''"),
+                media = media.display().to_string().replace('\'', "''"),
+            );
+            fs::write(&ps_script, code).expect("write ps1");
+            let cmd = work.path().join("clear_stub.cmd");
+            fs::write(
+                &cmd,
+                format!(
+                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
+                    ps_script.display()
+                ),
+            )
+            .expect("write cmd");
+            cmd
+        };
+
+        #[cfg(unix)]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let sh = work.path().join("clear_stub.sh");
+            let code = format!(
+                r#"#!/bin/sh
+URL=""
+for arg in "$@"; do URL="$arg"; done
+case "$URL" in
+  *hold*)
+    touch "{hold}"
+    echo "RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|hold.mp4" >&2
+    sleep 60
+    ;;
+  *)
+    echo "RPM_DL|downloading|32768|32768|NA|100.0%|32768.0|32KiB/s|0|00:00|NA|NA|fast_done.mp4" >&2
+    printf 'RPM_DONE:{{"title":"Fast Done","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$URL" "{media}"
+    ;;
+esac
+"#,
+                hold = hold_started.display(),
+                media = media.display(),
+            );
+            fs::write(&sh, code).expect("write sh");
+            let mut perms = fs::metadata(&sh).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&sh, perms).expect("chmod");
+            sh
+        };
+
+        let (queue, sink, _) =
+            create_test_queue(db.clone(), work.path(), &stub, 1, false, AppLanguage::En);
+
+        // 1. Empty queue start() succeeds as a no-op even before items are added.
+        let empty_summary = queue.start().await.expect("empty start succeeds");
+        assert!(!empty_summary.running);
+
+        // 2. Item 1 finishes quickly -> Item 2 enters downloading -> stop() leaves taskbar Paused(50%).
+        let fast = queue
+            .add_item(QueueAddRequest {
+                url: "https://example.com/fast-first".into(),
+                title: Some("Fast First".into()),
+                options: None,
+            })
+            .expect("add fast");
+        let _hold = queue
+            .add_item(QueueAddRequest {
+                url: "https://example.com/hold-second".into(),
+                title: Some("Hold Second".into()),
+                options: None,
+            })
+            .expect("add hold");
+
+        queue.start().await.expect("start");
+        let wait_hold = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !hold_started.is_file() && tokio::time::Instant::now() < wait_hold {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(hold_started.is_file(), "second item should have started");
+
+        let requeued = queue.stop().await.expect("stop");
+        assert_eq!(requeued, 1);
+
+        // Taskbar must now be Paused(50) because 1 of 2 items finished and 1 remains queued.
+        assert_eq!(
+            sink.taskbar_updates.lock().expect("bars").last().copied(),
+            Some(TaskbarProgressUpdate::paused(50))
+        );
+
+        // Calling clear(only_finished = true) removes the finished item; remaining item is 0% queued,
+        // so the idle paused taskbar must reset to None instead of staying stuck at Paused(50).
+        let cleared = queue.clear(true).await.expect("clear finished");
+        assert_eq!(cleared, 1);
         assert!(
-            items
+            queue
+                .list_items()
+                .expect("list")
                 .iter()
-                .all(|i| i.status == QueueItemStatus::Done
-                    && (i.id == first.id || i.id == second.id))
+                .all(|i| i.id != fast.id)
+        );
+        assert_eq!(
+            sink.taskbar_updates.lock().expect("bars").last().copied(),
+            Some(TaskbarProgressUpdate::none())
         );
     }
 }

@@ -69,6 +69,13 @@ mod platform {
             }
         }
 
+        pub fn configure_std_command(cmd: &mut std::process::Command, no_window: bool) {
+            use std::os::windows::process::CommandExt;
+            if no_window {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+        }
+
         pub fn assign_child(&mut self, child: &Child) -> AppResult<()> {
             if self.handle.is_null() {
                 return Err(AppError::Process(
@@ -177,6 +184,11 @@ mod platform {
 
         pub fn configure_command(cmd: &mut Command, _no_window: bool) {
             // Place the child in its own process group (pgid == child pid).
+            cmd.process_group(0);
+        }
+
+        pub fn configure_std_command(cmd: &mut std::process::Command, _no_window: bool) {
+            use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
 

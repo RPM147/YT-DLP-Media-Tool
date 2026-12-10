@@ -350,40 +350,64 @@ pub async fn run_command_capture(
 /// `ffplay` player window). The process is NOT bound to a kill-on-drop guard, and a
 /// lightweight background reaper awaits exit so OS process handles are never leaked.
 pub fn spawn_detached(spec: &ProcessSpec) -> AppResult<Option<u32>> {
-    let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args)
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+
+        if let Some(cwd) = &spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        for (key, value) in &spec.env {
+            cmd.env(key, value);
+        }
+
+        ProcessGuard::configure_command(&mut cmd, spec.no_window);
+
+        let mut child = cmd.spawn().map_err(|err| {
+            AppError::Process(format!(
+                "Failed to spawn '{}': {err}",
+                spec.program.display()
+            ))
+        })?;
+
+        let pid = child.id();
+        handle.spawn(async move {
+            let _ = child.wait().await;
+        });
+        return Ok(pid);
+    }
+
+    let mut std_cmd = std::process::Command::new(&spec.program);
+    std_cmd
+        .args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(false);
+        .stderr(Stdio::null());
 
     if let Some(cwd) = &spec.cwd {
-        cmd.current_dir(cwd);
+        std_cmd.current_dir(cwd);
     }
     for (key, value) in &spec.env {
-        cmd.env(key, value);
+        std_cmd.env(key, value);
     }
 
-    ProcessGuard::configure_command(&mut cmd, spec.no_window);
+    ProcessGuard::configure_std_command(&mut std_cmd, spec.no_window);
 
-    let mut child = cmd.spawn().map_err(|err| {
+    let mut child = std_cmd.spawn().map_err(|err| {
         AppError::Process(format!(
             "Failed to spawn '{}': {err}",
             spec.program.display()
         ))
     })?;
 
-    let pid = child.id();
-
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn(async move {
-            let _ = child.wait().await;
-        });
-    } else {
-        std::thread::spawn(move || {
-            let _ = child.try_wait();
-        });
-    }
+    let pid = Some(child.id());
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
 
     Ok(pid)
 }
@@ -743,6 +767,35 @@ wait
         assert!(
             marker.is_file(),
             "detached process should run to completion"
+        );
+    }
+
+    #[test]
+    fn spawn_detached_works_outside_tokio_runtime_and_reaps_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("detached_sync_ok.txt");
+
+        #[cfg(windows)]
+        let spec = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Set-Content -Path '{}' -Value 'ok'", marker.display()),
+        ]);
+        #[cfg(unix)]
+        let spec =
+            ProcessSpec::new("sh").args(["-c", &format!("printf ok > '{}'", marker.display())]);
+
+        let pid = spawn_detached(&spec).expect("spawn detached outside tokio succeeds");
+        assert!(pid.is_some_and(|p| p > 0));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !marker.is_file() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            marker.is_file(),
+            "detached sync process should run to completion"
         );
     }
 }

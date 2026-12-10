@@ -65,9 +65,21 @@ pub fn parse_schedule_target<Tz: TimeZone>(
 
     let time = parse_strict_time(trimmed, raw)?;
     let today_naive = NaiveDateTime::new(now.date_naive(), time);
-    let today_target = resolve_local_datetime(&now.timezone(), today_naive, raw)?;
-    if today_target > now {
-        return Ok(today_target);
+    match now.timezone().from_local_datetime(&today_naive) {
+        LocalResult::Single(today_target) | LocalResult::Ambiguous(today_target, _) => {
+            if today_target > now {
+                return Ok(today_target);
+            }
+        }
+        LocalResult::None => {
+            // Only error if the non-existent DST gap is still ahead of `now` today;
+            // if that local time is already in the past, wrap cleanly to tomorrow.
+            if today_naive > now.naive_local() {
+                return Err(AppError::Validation(format!(
+                    "Scheduled local time '{raw}' falls in a non-existent daylight saving gap"
+                )));
+            }
+        }
     }
 
     let tomorrow = now
@@ -238,6 +250,13 @@ impl QueueScheduler {
         let active_ref = Arc::clone(&self.active);
         let id_for_task = schedule_id.clone();
 
+        // Hold `self.active` across task spawn and installation so the spawned task can
+        // never reach the completion check before `ActiveSchedule` is installed.
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Internal("Scheduler lock poisoned".to_string()))?;
+
         let task = tokio::spawn(async move {
             loop {
                 let now = Utc::now();
@@ -287,10 +306,6 @@ impl QueueScheduler {
         };
         let status = build_status(&entry, Utc::now());
 
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| AppError::Internal("Scheduler lock poisoned".to_string()))?;
         if let Some(previous) = guard.replace(entry) {
             previous.cancel.cancel();
             previous.task.abort();
@@ -506,5 +521,104 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(160)).await;
         assert_eq!(cancelled_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn hh_mm_wraps_past_dst_spring_forward_gap_to_tomorrow_but_rejects_upcoming_gap() {
+        /// Synthetic timezone with a spring-forward gap on 2026-03-08 02:00..02:59
+        /// (UTC-5 before 02:00, UTC-4 from 03:00 onward).
+        #[derive(Clone, Copy, Debug)]
+        struct SpringForwardTz;
+
+        impl TimeZone for SpringForwardTz {
+            type Offset = FixedOffset;
+
+            fn from_offset(_offset: &Self::Offset) -> Self {
+                Self
+            }
+
+            fn offset_from_local_date(&self, _local: &NaiveDate) -> LocalResult<Self::Offset> {
+                LocalResult::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+            }
+
+            fn offset_from_local_datetime(
+                &self,
+                local: &NaiveDateTime,
+            ) -> LocalResult<Self::Offset> {
+                let gap_start = NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(2, 0, 0)
+                    .unwrap();
+                let gap_end = NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(3, 0, 0)
+                    .unwrap();
+                if *local < gap_start {
+                    LocalResult::Single(FixedOffset::west_opt(5 * 3600).unwrap())
+                } else if *local < gap_end {
+                    LocalResult::None
+                } else {
+                    LocalResult::Single(FixedOffset::west_opt(4 * 3600).unwrap())
+                }
+            }
+
+            fn offset_from_utc_date(&self, _utc: &NaiveDate) -> Self::Offset {
+                FixedOffset::west_opt(5 * 3600).unwrap()
+            }
+
+            fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+                let switch_utc = NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(7, 0, 0)
+                    .unwrap();
+                if *utc < switch_utc {
+                    FixedOffset::west_opt(5 * 3600).unwrap()
+                } else {
+                    FixedOffset::west_opt(4 * 3600).unwrap()
+                }
+            }
+        }
+
+        // At 14:00 on DST spring-forward day, "02:30" is in the past -> must wrap to tomorrow!
+        let afternoon = SpringForwardTz
+            .with_ymd_and_hms(2026, 3, 8, 14, 0, 0)
+            .single()
+            .unwrap();
+        let wrapped =
+            parse_schedule_target("02:30", afternoon).expect("past DST gap must wrap to tomorrow");
+        assert_eq!(
+            wrapped.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 3, 9).unwrap()
+        );
+        assert_eq!(wrapped.time(), NaiveTime::from_hms_opt(2, 30, 0).unwrap());
+
+        // At 01:30 on DST spring-forward day, "02:30" is an upcoming non-existent gap -> error!
+        let before_gap = SpringForwardTz
+            .with_ymd_and_hms(2026, 3, 8, 1, 30, 0)
+            .single()
+            .unwrap();
+        let err = parse_schedule_target("02:30", before_gap)
+            .expect_err("upcoming DST gap must return validation error");
+        assert_eq!(err.code(), "VALIDATION_ERROR");
+    }
+
+    #[tokio::test]
+    async fn near_immediate_schedule_always_fires_and_never_leaves_stale_active_slot() {
+        let scheduler = QueueScheduler::new();
+        for _ in 0..10 {
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let notify_cb = Arc::clone(&notify);
+            let target = Utc::now() + chrono::Duration::milliseconds(2);
+            scheduler
+                .schedule_at_utc(target, "imm".into(), "imm".into(), move |_| async move {
+                    notify_cb.notify_one();
+                })
+                .expect("schedule");
+
+            tokio::time::timeout(Duration::from_secs(2), notify.notified())
+                .await
+                .expect("near-immediate schedule must always trigger");
+            assert!(!scheduler.status().active);
+        }
     }
 }

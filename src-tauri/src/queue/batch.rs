@@ -188,6 +188,15 @@ fn starts_with_http_scheme_ignoring_wrappers(s: &str) -> bool {
 /// angle brackets `<url>`, quotes `"url"`, etc.) and strips trailing punctuation while
 /// keeping balanced parentheses/brackets intact.
 fn clean_url_candidate(token: &str) -> Option<String> {
+    // Handle markdown `[label](https://...)` explicitly so URL-like labels such as
+    // `[https://a.example](https://b.example)` extract the actual link target cleanly.
+    if let Some(md_idx) = token.find("](") {
+        let after_md = &token[md_idx + 2..];
+        if starts_with_http_scheme_ignoring_wrappers(after_md) {
+            return clean_url_candidate(&token[md_idx + 1..]);
+        }
+    }
+
     let lower = token.to_ascii_lowercase();
     let start_idx = match (lower.find("https://"), lower.find("http://")) {
         (Some(a), Some(b)) => a.min(b),
@@ -197,14 +206,31 @@ fn clean_url_candidate(token: &str) -> Option<String> {
     };
 
     // Guard against schemes like `foohttps://...` or `javascript:https://...`.
-    if start_idx > 0 {
+    let opening_wrapper = if start_idx > 0 {
         let prev = token[..start_idx].chars().next_back()?;
         if !matches!(prev, '(' | '[' | '{' | '<' | '"' | '\'' | '`') {
             return None;
         }
-    }
+        Some(prev)
+    } else {
+        None
+    };
 
     let mut slice = &token[start_idx..];
+
+    // If wrapped in an explicit quote or angle bracket, terminate at its matching close.
+    let closing_delim = match opening_wrapper {
+        Some('<') => Some('>'),
+        Some('"') => Some('"'),
+        Some('\'') => Some('\''),
+        Some('`') => Some('`'),
+        _ => None,
+    };
+    if let Some(delim) = closing_delim
+        && let Some(end_idx) = slice.find(delim)
+    {
+        slice = &slice[..end_idx];
+    }
 
     loop {
         let before = slice;
@@ -351,6 +377,26 @@ https://\n";
             "# https://example.com/comment\nhttps://example.com/video#t=42\n",
         );
         assert_eq!(res.urls, vec!["https://example.com/video#t=42"]);
+        assert_eq!(res.skipped_count, 0);
+    }
+
+    #[test]
+    fn extracts_markdown_url_labels_and_quoted_or_angle_bracketed_urls_cleanly() {
+        let input = "\
+[https://youtu.be/label](https://youtu.be/target_(hd)).\n\
+[https://youtu.be/same](https://youtu.be/same)\n\
+\"https://example.com/quoted\"trailing\n\
+<https://example.com/angle>note\n";
+        let res = extract_urls_from_text(input);
+        assert_eq!(
+            res.urls,
+            vec![
+                "https://youtu.be/target_(hd)",
+                "https://youtu.be/same",
+                "https://example.com/quoted",
+                "https://example.com/angle",
+            ]
+        );
         assert_eq!(res.skipped_count, 0);
     }
 }
