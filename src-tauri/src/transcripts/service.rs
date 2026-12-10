@@ -169,7 +169,11 @@ pub fn build_transcript_download_subtitle_args(
 ) -> AppResult<Vec<String>> {
     let valid_url = validate_media_url(video_url)?;
     let clean_lang = lang.trim();
-    if clean_lang.is_empty() || clean_lang.chars().any(char::is_control) {
+    if clean_lang.is_empty()
+        || clean_lang.starts_with('-')
+        || clean_lang.contains(',')
+        || clean_lang.chars().any(char::is_control)
+    {
         return Err(AppError::Validation(
             "Subtitle language must be a valid non-empty identifier".to_string(),
         ));
@@ -199,7 +203,11 @@ pub fn build_transcript_download_subtitle_args(
     }
 
     push_flag_value(&mut args, "--sub-langs", clean_lang.to_string());
-    let out_tmpl = out_dir.join("%(id)s").to_string_lossy().into_owned();
+    let escaped_dir = out_dir.to_string_lossy().replace('%', "%%");
+    let out_tmpl = PathBuf::from(escaped_dir)
+        .join("%(id)s")
+        .to_string_lossy()
+        .into_owned();
     push_flag_value(&mut args, "-o", out_tmpl);
 
     append_runtime_args(&mut args, runtime);
@@ -246,6 +254,35 @@ fn read_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn collect_flat_entries(entries: &[Value], videos: &mut Vec<RawVideoEntry>) {
+    for entry in entries {
+        let Some(entry_obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(nested) = entry_obj.get("entries").and_then(Value::as_array) {
+            collect_flat_entries(nested, videos);
+            continue;
+        }
+        if entry_obj.get("_type").and_then(Value::as_str) == Some("playlist") {
+            continue;
+        }
+        let Some(video_id) = read_str(entry_obj, "id") else {
+            continue;
+        };
+        let title = read_str(entry_obj, "title").unwrap_or_else(|| video_id.clone());
+        let webpage_url = read_str(entry_obj, "webpage_url");
+        let url_field = read_str(entry_obj, "url");
+        let url = resolve_video_url(webpage_url.as_deref(), url_field.as_deref(), &video_id);
+        let upload_date = read_str(entry_obj, "upload_date");
+        videos.push(RawVideoEntry {
+            id: video_id,
+            title,
+            url,
+            upload_date,
+        });
+    }
+}
+
 /// Parses `yt-dlp --dump-single-json --flat-playlist` output into `(channel_name, entries)`,
 /// matching `legacy-python/core/transcripts/ytdlp_adapter.py::list_videos`.
 pub fn parse_list_videos_json(raw: &str) -> AppResult<(String, Vec<RawVideoEntry>)> {
@@ -260,29 +297,11 @@ pub fn parse_list_videos_json(raw: &str) -> AppResult<(String, Vec<RawVideoEntry
         .unwrap_or_else(|| "channel".to_string());
 
     let mut videos = Vec::new();
-    if let Some(entries) = obj.get("entries").and_then(Value::as_array)
-        && !entries.is_empty()
+    if let Some(entries) = obj.get("entries").and_then(Value::as_array) {
+        collect_flat_entries(entries, &mut videos);
+    } else if obj.get("_type").and_then(Value::as_str) != Some("playlist")
+        && let Some(video_id) = read_str(obj, "id")
     {
-        for entry in entries {
-            let Some(entry_obj) = entry.as_object() else {
-                continue;
-            };
-            let Some(video_id) = read_str(entry_obj, "id") else {
-                continue;
-            };
-            let title = read_str(entry_obj, "title").unwrap_or_else(|| video_id.clone());
-            let webpage_url = read_str(entry_obj, "webpage_url");
-            let url_field = read_str(entry_obj, "url");
-            let url = resolve_video_url(webpage_url.as_deref(), url_field.as_deref(), &video_id);
-            let upload_date = read_str(entry_obj, "upload_date");
-            videos.push(RawVideoEntry {
-                id: video_id,
-                title,
-                url,
-                upload_date,
-            });
-        }
-    } else if let Some(video_id) = read_str(obj, "id") {
         let title = read_str(obj, "title").unwrap_or_else(|| video_id.clone());
         let webpage_url = read_str(obj, "webpage_url");
         let url_field = read_str(obj, "url");
@@ -514,15 +533,17 @@ impl TranscriptServiceHooks {
 
 /// Validates and normalizes a `TranscriptRequest` with 100% parity with `service.py::_validate_request`.
 pub fn validate_transcript_request(request: &TranscriptRequest) -> AppResult<TranscriptRequest> {
-    let normalized = request.normalized();
+    let mut normalized = request.normalized();
     if normalized.url.trim().is_empty() {
         return Err(AppError::Validation("URL is required.".to_string()));
     }
-    validate_media_url(&normalized.url)?;
+    normalized.url = validate_media_url(&normalized.url)?;
 
-    if normalized.output_dir.trim().is_empty() {
+    let trimmed_output_dir = normalized.output_dir.trim();
+    if trimmed_output_dir.is_empty() {
         return Err(AppError::Validation("output_dir is required.".to_string()));
     }
+    normalized.output_dir = trimmed_output_dir.to_string();
     if normalized.progress_interval < 1 {
         return Err(AppError::Validation(
             "progress_interval must be at least 1.".to_string(),
@@ -598,7 +619,7 @@ async fn sleep_cancellable(
     }
 
     let mut remaining = delay_secs;
-    while remaining > 0.0 {
+    while remaining > 1e-9 {
         let step_secs = remaining.min(0.1);
         let step = Duration::from_secs_f64(step_secs);
         tokio::select! {

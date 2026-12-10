@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::{SecondsFormat, Utc};
 use tauri::ipc::Channel;
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -50,12 +50,10 @@ impl Drop for ActiveRunGuard {
 struct TranscriptQueueRuntime {
     running: bool,
     accepting_work: bool,
-    run_cancel: Option<CancellationToken>,
     active_item_id: Option<String>,
     active_item_token: Option<CancellationToken>,
     active_worker_done: Option<watch::Receiver<bool>>,
     explicitly_cancelled: HashSet<String>,
-    pending_cancellations: HashSet<String>,
     removed_ids: HashSet<String>,
     completed_in_run: usize,
     failed_in_run: usize,
@@ -65,6 +63,10 @@ struct TranscriptQueueRuntime {
 
 /// Persistent SQLite-backed sequential multi-URL transcript queue and standalone transcript runner.
 /// Completely independent from the parallel media download queue (`crate::queue::QueueManager`).
+///
+/// Concurrency invariant: lock ordering is strictly `runtime -> db` whenever both are needed.
+/// Claiming, cancelling, removing, clearing, and finalizing the active item all coordinate under
+/// `runtime` so DB `'running'` status and `active_item_id` never diverge.
 pub struct TranscriptQueueManager {
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
@@ -74,7 +76,6 @@ pub struct TranscriptQueueManager {
     events_tx: broadcast::Sender<TranscriptEvent>,
     runtime: Arc<Mutex<TranscriptQueueRuntime>>,
     running_flag: Arc<AtomicBool>,
-    work_notify: Arc<Notify>,
     running_watch_tx: watch::Sender<bool>,
     lifecycle_lock: tokio::sync::Mutex<()>,
     active_single_runs: Arc<Mutex<HashMap<String, CancellationToken>>>,
@@ -120,7 +121,6 @@ impl TranscriptQueueManager {
             events_tx,
             runtime: Arc::new(Mutex::new(TranscriptQueueRuntime::default())),
             running_flag: Arc::new(AtomicBool::new(false)),
-            work_notify: Arc::new(Notify::new()),
             running_watch_tx,
             lifecycle_lock: tokio::sync::Mutex::new(()),
             active_single_runs: Arc::new(Mutex::new(HashMap::new())),
@@ -176,17 +176,18 @@ impl TranscriptQueueManager {
         raw: Option<TranscriptRequest>,
     ) -> AppResult<TranscriptRequest> {
         let settings = self.current_settings();
+        let trimmed_url = url.trim();
         let mut req = match raw {
             Some(mut custom) => {
-                if custom.url.trim().is_empty() {
-                    custom.url = url.trim().to_string();
+                if !trimmed_url.is_empty() {
+                    custom.url = trimmed_url.to_string();
                 }
                 if custom.output_dir.trim().is_empty() {
                     custom.output_dir = settings.transcript_output_path.clone();
                 }
                 custom
             }
-            None => TranscriptRequest::from_settings(url.trim(), &settings),
+            None => TranscriptRequest::from_settings(trimmed_url, &settings),
         };
         req.url = req.url.trim().to_string();
         req.output_dir = req.output_dir.trim().to_string();
@@ -307,7 +308,6 @@ impl TranscriptQueueManager {
         self.emit(TranscriptEvent::ItemAdded {
             item: Box::new(item.clone()),
         });
-        self.work_notify.notify_one();
         Ok(item)
     }
 
@@ -339,29 +339,28 @@ impl TranscriptQueueManager {
             });
             added.push(item);
         }
-        self.work_notify.notify_one();
         Ok(added)
     }
 
     pub async fn remove_item(&self, item_id: &str) -> AppResult<bool> {
-        let wait_done = {
+        let (deleted, wait_done) = {
             let mut rt = self
                 .runtime
                 .lock()
                 .map_err(|_| AppError::Internal("TranscriptQueueRuntime lock poisoned".into()))?;
-            rt.removed_ids.insert(item_id.to_string());
-            if rt.active_item_id.as_deref() == Some(item_id) {
+            let wait_done = if rt.active_item_id.as_deref() == Some(item_id) {
+                rt.removed_ids.insert(item_id.to_string());
                 if let Some(tok) = &rt.active_item_token {
                     tok.cancel();
                 }
                 rt.active_worker_done.clone()
             } else {
                 None
-            }
+            };
+            // Delete under `runtime` lock so worker_loop can never claim `item_id` in a gap.
+            let deleted = self.db.delete_transcript_queue_item(item_id)?;
+            (deleted, wait_done)
         };
-
-        // Delete before awaiting worker termination so a queued item cannot be claimed in the gap.
-        let deleted = self.db.delete_transcript_queue_item(item_id)?;
 
         if let Some(mut done_rx) = wait_done {
             let _ = done_rx.wait_for(|done| *done).await;
@@ -376,28 +375,30 @@ impl TranscriptQueueManager {
     }
 
     pub async fn clear(&self, only_finished: bool) -> AppResult<usize> {
-        let wait_done = if !only_finished {
+        let (removed_ids, wait_done) = {
             let mut rt = self
                 .runtime
                 .lock()
                 .map_err(|_| AppError::Internal("TranscriptQueueRuntime lock poisoned".into()))?;
-            if let Some(active_id) = rt.active_item_id.clone() {
-                rt.removed_ids.insert(active_id);
-                if let Some(tok) = &rt.active_item_token {
-                    tok.cancel();
+            let wait_done = if !only_finished {
+                if let Some(active_id) = rt.active_item_id.clone() {
+                    rt.removed_ids.insert(active_id);
+                    if let Some(tok) = &rt.active_item_token {
+                        tok.cancel();
+                    }
+                    rt.active_worker_done.clone()
+                } else {
+                    None
                 }
-                rt.active_worker_done.clone()
             } else {
                 None
-            }
-        } else {
-            None
+            };
+            // Delete under `runtime` lock so worker_loop can never claim a deleted row.
+            let removed_ids = self
+                .db
+                .clear_transcript_queue_items_returning_ids(only_finished)?;
+            (removed_ids, wait_done)
         };
-
-        // Delete DB rows before awaiting worker termination so the worker cannot claim another item.
-        let removed_ids = self
-            .db
-            .clear_transcript_queue_items_returning_ids(only_finished)?;
 
         if let Some(mut done_rx) = wait_done {
             let _ = done_rx.wait_for(|done| *done).await;
@@ -434,7 +435,6 @@ impl TranscriptQueueManager {
             error_code: None,
             error_msg: None,
         });
-        self.work_notify.notify_one();
         Ok(item)
     }
 
@@ -449,15 +449,27 @@ impl TranscriptQueueManager {
                 error_msg: None,
             });
         }
-        if count > 0 {
-            self.work_notify.notify_one();
-        }
         Ok(count)
     }
 
     pub fn cancel_item(&self, item_id: &str) -> AppResult<bool> {
-        // First try to atomically cancel a still-queued item in DB.
-        if self.db.cancel_queued_transcript_item_if_queued(item_id)? {
+        let cancelled_in_db = {
+            let mut rt = self
+                .runtime
+                .lock()
+                .map_err(|_| AppError::Internal("TranscriptQueueRuntime lock poisoned".into()))?;
+            if rt.active_item_id.as_deref() == Some(item_id) {
+                rt.explicitly_cancelled.insert(item_id.to_string());
+                if let Some(tok) = &rt.active_item_token {
+                    tok.cancel();
+                }
+                return Ok(true);
+            }
+            // Cancel atomically under `runtime` lock so worker_loop cannot claim `item_id`.
+            self.db.cancel_queued_transcript_item_if_queued(item_id)?
+        };
+
+        if cancelled_in_db {
             self.emit(TranscriptEvent::ItemStatusChanged {
                 item_id: item_id.to_string(),
                 status: TranscriptQueueStatus::Cancelled,
@@ -467,29 +479,6 @@ impl TranscriptQueueManager {
             self.emit(TranscriptEvent::ItemCancelled {
                 item_id: Some(item_id.to_string()),
             });
-            return Ok(true);
-        }
-
-        // Otherwise check if it's currently active (or just claimed).
-        let mut rt = self
-            .runtime
-            .lock()
-            .map_err(|_| AppError::Internal("TranscriptQueueRuntime lock poisoned".into()))?;
-        if rt.active_item_id.as_deref() == Some(item_id) {
-            rt.explicitly_cancelled.insert(item_id.to_string());
-            if let Some(tok) = &rt.active_item_token {
-                tok.cancel();
-            }
-            return Ok(true);
-        }
-        if rt.running
-            && self
-                .db
-                .get_transcript_queue_item(item_id)?
-                .is_some_and(|rec| rec.status == "running")
-        {
-            rt.pending_cancellations.insert(item_id.to_string());
-            rt.explicitly_cancelled.insert(item_id.to_string());
             return Ok(true);
         }
 
@@ -515,7 +504,6 @@ impl TranscriptQueueManager {
                 .map_err(|_| AppError::Internal("TranscriptQueueRuntime lock poisoned".into()))?;
             if rt.running {
                 rt.accepting_work = true;
-                self.work_notify.notify_one();
                 drop(rt);
                 return self.summary();
             }
@@ -527,12 +515,10 @@ impl TranscriptQueueManager {
 
             rt.running = true;
             rt.accepting_work = true;
-            rt.run_cancel = Some(CancellationToken::new());
             rt.active_item_id = None;
             rt.active_item_token = None;
             rt.active_worker_done = None;
             rt.explicitly_cancelled.clear();
-            rt.pending_cancellations.clear();
             rt.removed_ids.clear();
             rt.completed_in_run = 0;
             rt.failed_in_run = 0;
@@ -566,13 +552,9 @@ impl TranscriptQueueManager {
                 false
             } else {
                 rt.accepting_work = false;
-                if let Some(tok) = &rt.run_cancel {
-                    tok.cancel();
-                }
                 if let Some(tok) = &rt.active_item_token {
                     tok.cancel();
                 }
-                self.work_notify.notify_waiters();
                 true
             }
         };
@@ -595,14 +577,10 @@ impl TranscriptQueueManager {
     pub fn cancel_all_nonblocking(&self) {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.accepting_work = false;
-            if let Some(tok) = &rt.run_cancel {
-                tok.cancel();
-            }
             if let Some(tok) = &rt.active_item_token {
                 tok.cancel();
             }
         }
-        self.work_notify.notify_waiters();
 
         if let Ok(runs) = self.active_single_runs.lock() {
             for tok in runs.values() {
@@ -613,6 +591,7 @@ impl TranscriptQueueManager {
 
     async fn worker_loop(self: Arc<Self>) {
         struct WorkerPanicGuard {
+            db: Database,
             runtime: Arc<Mutex<TranscriptQueueRuntime>>,
             running_flag: Arc<AtomicBool>,
             running_watch_tx: watch::Sender<bool>,
@@ -623,10 +602,17 @@ impl TranscriptQueueManager {
             fn drop(&mut self) {
                 if !self.disarmed {
                     if let Ok(mut rt) = self.runtime.lock() {
+                        if let Some(active_id) = rt.active_item_id.take()
+                            && !rt.removed_ids.remove(&active_id)
+                        {
+                            let _ = self.db.update_transcript_queue_item_status(
+                                &active_id,
+                                TranscriptQueueStatus::Error.as_str(),
+                                Some("Transcript worker terminated unexpectedly"),
+                            );
+                        }
                         rt.running = false;
                         rt.accepting_work = false;
-                        rt.run_cancel = None;
-                        rt.active_item_id = None;
                         rt.active_item_token = None;
                         rt.active_worker_done = None;
                     }
@@ -637,6 +623,7 @@ impl TranscriptQueueManager {
         }
 
         let mut panic_guard = WorkerPanicGuard {
+            db: self.db.clone(),
             runtime: Arc::clone(&self.runtime),
             running_flag: Arc::clone(&self.running_flag),
             running_watch_tx: self.running_watch_tx.clone(),
@@ -644,49 +631,39 @@ impl TranscriptQueueManager {
         };
 
         let (stopped, completed, failed, cancelled, requeued) = loop {
-            let should_continue = self
-                .runtime
-                .lock()
-                .map(|rt| rt.accepting_work)
-                .unwrap_or(false);
-            if !should_continue {
-                break self.finish_worker_state();
-            }
-
-            let next_record = match self.db.claim_next_queued_transcript_item() {
-                Ok(Some(rec)) => rec,
-                Ok(None) => {
-                    if let Some(summary) = self.try_finish_worker_if_idle() {
-                        break summary;
-                    }
-                    continue;
-                }
-                Err(_) => break self.finish_worker_state(),
-            };
-
-            let item_id = next_record.id.clone();
-            let item_token = CancellationToken::new();
-            let (done_tx, done_rx) = watch::channel(false);
-
-            let pre_cancelled = {
+            // Atomically check `accepting_work`, claim next queued item from SQLite, and
+            // install active tracking under `runtime` lock (strict `runtime -> db` order).
+            let (next_record, item_token, done_tx) = {
                 let Ok(mut rt) = self.runtime.lock() else {
                     break self.finish_worker_state();
                 };
                 if !rt.accepting_work {
-                    item_token.cancel();
+                    break Self::finish_runtime_locked(
+                        &mut rt,
+                        &self.running_flag,
+                        &self.running_watch_tx,
+                    );
                 }
-                if rt.pending_cancellations.remove(&item_id) {
-                    item_token.cancel();
+                match self.db.claim_next_queued_transcript_item() {
+                    Ok(Some(rec)) => {
+                        let token = CancellationToken::new();
+                        let (done_tx, done_rx) = watch::channel(false);
+                        rt.active_item_id = Some(rec.id.clone());
+                        rt.active_item_token = Some(token.clone());
+                        rt.active_worker_done = Some(done_rx);
+                        (rec, token, done_tx)
+                    }
+                    Ok(None) | Err(_) => {
+                        break Self::finish_runtime_locked(
+                            &mut rt,
+                            &self.running_flag,
+                            &self.running_watch_tx,
+                        );
+                    }
                 }
-                if rt.removed_ids.contains(&item_id) {
-                    item_token.cancel();
-                }
-                rt.active_item_id = Some(item_id.clone());
-                rt.active_item_token = Some(item_token.clone());
-                rt.active_worker_done = Some(done_rx);
-                item_token.is_cancelled()
             };
 
+            let item_id = next_record.id.clone();
             self.emit(TranscriptEvent::ItemStatusChanged {
                 item_id: item_id.clone(),
                 status: TranscriptQueueStatus::Running,
@@ -696,147 +673,135 @@ impl TranscriptQueueManager {
 
             let item = self.hydrate_record(next_record);
             let created_at = now_utc_iso();
+            let result = self
+                .execute_request_with_events(&item.request, Some(item_id.clone()), item_token, None)
+                .await;
 
-            let result = if pre_cancelled {
-                Err(AppError::Cancelled)
-            } else {
-                self.execute_request_with_events(
-                    &item.request,
-                    Some(item_id.clone()),
-                    item_token.clone(),
-                    None,
-                )
-                .await
-            };
+            // Finalize DB status and clear `active_item_id` atomically under `runtime` lock
+            // so `cancel_item` / `remove_item` / `clear` can never observe a stale `'running'` row.
+            let mut pending_events: Vec<TranscriptEvent> = Vec::with_capacity(2);
+            {
+                if let Ok(mut rt) = self.runtime.lock() {
+                    let was_removed = rt.removed_ids.remove(&item_id);
+                    let was_explicitly_cancelled = rt.explicitly_cancelled.remove(&item_id);
+                    let still_accepting = rt.accepting_work;
 
-            let (was_removed, was_explicitly_cancelled, still_accepting) = self
-                .runtime
-                .lock()
-                .map(|mut rt| {
-                    let removed = rt.removed_ids.remove(&item_id);
-                    let cancelled = rt.explicitly_cancelled.remove(&item_id);
-                    let accepting = rt.accepting_work;
+                    match result {
+                        Ok(report) => {
+                            let job = if !item.request.dry_run {
+                                let rec =
+                                    build_completed_job_record(&item.request, &report, created_at);
+                                let _ = self.db.insert_transcript_job(&rec);
+                                Some(rec)
+                            } else {
+                                None
+                            };
+
+                            if !was_removed {
+                                let _ = self.db.update_transcript_queue_item_status(
+                                    &item_id,
+                                    TranscriptQueueStatus::Done.as_str(),
+                                    None,
+                                );
+                                pending_events.push(TranscriptEvent::ItemStatusChanged {
+                                    item_id: item_id.clone(),
+                                    status: TranscriptQueueStatus::Done,
+                                    error_code: None,
+                                    error_msg: None,
+                                });
+                                pending_events.push(TranscriptEvent::ItemCompleted {
+                                    item_id: Some(item_id.clone()),
+                                    report: Box::new(report),
+                                    job: job.map(Box::new),
+                                });
+                                rt.completed_in_run += 1;
+                            }
+                        }
+                        Err(AppError::Cancelled) => {
+                            if was_removed {
+                                // Already deleted from DB.
+                            } else if was_explicitly_cancelled || still_accepting {
+                                let _ = self.db.update_transcript_queue_item_status(
+                                    &item_id,
+                                    TranscriptQueueStatus::Cancelled.as_str(),
+                                    None,
+                                );
+                                if !item.request.dry_run {
+                                    let rec = build_failed_or_cancelled_job_record(
+                                        &item.request,
+                                        "cancelled",
+                                        created_at,
+                                    );
+                                    let _ = self.db.insert_transcript_job(&rec);
+                                }
+                                pending_events.push(TranscriptEvent::ItemStatusChanged {
+                                    item_id: item_id.clone(),
+                                    status: TranscriptQueueStatus::Cancelled,
+                                    error_code: None,
+                                    error_msg: None,
+                                });
+                                pending_events.push(TranscriptEvent::ItemCancelled {
+                                    item_id: Some(item_id.clone()),
+                                });
+                                rt.cancelled_in_run += 1;
+                            } else {
+                                // Stopped via `stop()` -> requeue for next run.
+                                let _ = self.db.update_transcript_queue_item_status(
+                                    &item_id,
+                                    TranscriptQueueStatus::Queued.as_str(),
+                                    None,
+                                );
+                                pending_events.push(TranscriptEvent::ItemStatusChanged {
+                                    item_id: item_id.clone(),
+                                    status: TranscriptQueueStatus::Queued,
+                                    error_code: None,
+                                    error_msg: None,
+                                });
+                                rt.requeued_on_stop += 1;
+                            }
+                        }
+                        Err(err) => {
+                            let error_code = err.code().to_string();
+                            let error_msg = err.to_string();
+                            if !was_removed {
+                                let _ = self.db.update_transcript_queue_item_status(
+                                    &item_id,
+                                    TranscriptQueueStatus::Error.as_str(),
+                                    Some(&error_msg),
+                                );
+                                if !item.request.dry_run {
+                                    let rec = build_failed_or_cancelled_job_record(
+                                        &item.request,
+                                        "failed",
+                                        created_at,
+                                    );
+                                    let _ = self.db.insert_transcript_job(&rec);
+                                }
+                                pending_events.push(TranscriptEvent::ItemStatusChanged {
+                                    item_id: item_id.clone(),
+                                    status: TranscriptQueueStatus::Error,
+                                    error_code: Some(error_code.clone()),
+                                    error_msg: Some(error_msg.clone()),
+                                });
+                                pending_events.push(TranscriptEvent::ItemFailed {
+                                    item_id: Some(item_id.clone()),
+                                    error_code,
+                                    error_msg,
+                                });
+                                rt.failed_in_run += 1;
+                            }
+                        }
+                    }
+
                     rt.active_item_id = None;
                     rt.active_item_token = None;
                     rt.active_worker_done = None;
-                    (removed, cancelled, accepting)
-                })
-                .unwrap_or((false, false, false));
-
-            match result {
-                Ok(report) => {
-                    let job = if !item.request.dry_run {
-                        let rec = build_completed_job_record(&item.request, &report, created_at);
-                        let _ = self.db.insert_transcript_job(&rec);
-                        Some(rec)
-                    } else {
-                        None
-                    };
-
-                    if !was_removed {
-                        let _ = self.db.update_transcript_queue_item_status(
-                            &item_id,
-                            TranscriptQueueStatus::Done.as_str(),
-                            None,
-                        );
-                        self.emit(TranscriptEvent::ItemStatusChanged {
-                            item_id: item_id.clone(),
-                            status: TranscriptQueueStatus::Done,
-                            error_code: None,
-                            error_msg: None,
-                        });
-                        self.emit(TranscriptEvent::ItemCompleted {
-                            item_id: Some(item_id),
-                            report: Box::new(report),
-                            job: job.map(Box::new),
-                        });
-                    }
-                    if let Ok(mut rt) = self.runtime.lock() {
-                        rt.completed_in_run += 1;
-                    }
-                }
-                Err(AppError::Cancelled) => {
-                    if was_removed {
-                        // Already deleted from DB.
-                    } else if was_explicitly_cancelled || still_accepting {
-                        let _ = self.db.update_transcript_queue_item_status(
-                            &item_id,
-                            TranscriptQueueStatus::Cancelled.as_str(),
-                            None,
-                        );
-                        if !item.request.dry_run {
-                            let rec = build_failed_or_cancelled_job_record(
-                                &item.request,
-                                "cancelled",
-                                created_at,
-                            );
-                            let _ = self.db.insert_transcript_job(&rec);
-                        }
-                        self.emit(TranscriptEvent::ItemStatusChanged {
-                            item_id: item_id.clone(),
-                            status: TranscriptQueueStatus::Cancelled,
-                            error_code: None,
-                            error_msg: None,
-                        });
-                        self.emit(TranscriptEvent::ItemCancelled {
-                            item_id: Some(item_id),
-                        });
-                        if let Ok(mut rt) = self.runtime.lock() {
-                            rt.cancelled_in_run += 1;
-                        }
-                    } else {
-                        // Stopped via `stop()` -> requeue for next run.
-                        let _ = self.db.update_transcript_queue_item_status(
-                            &item_id,
-                            TranscriptQueueStatus::Queued.as_str(),
-                            None,
-                        );
-                        self.emit(TranscriptEvent::ItemStatusChanged {
-                            item_id: item_id.clone(),
-                            status: TranscriptQueueStatus::Queued,
-                            error_code: None,
-                            error_msg: None,
-                        });
-                        if let Ok(mut rt) = self.runtime.lock() {
-                            rt.requeued_on_stop += 1;
-                        }
-                    }
-                }
-                Err(err) => {
-                    let error_code = err.code().to_string();
-                    let error_msg = err.to_string();
-                    if !was_removed {
-                        let _ = self.db.update_transcript_queue_item_status(
-                            &item_id,
-                            TranscriptQueueStatus::Error.as_str(),
-                            Some(&error_msg),
-                        );
-                        if !item.request.dry_run {
-                            let rec = build_failed_or_cancelled_job_record(
-                                &item.request,
-                                "failed",
-                                created_at,
-                            );
-                            let _ = self.db.insert_transcript_job(&rec);
-                        }
-                        self.emit(TranscriptEvent::ItemStatusChanged {
-                            item_id: item_id.clone(),
-                            status: TranscriptQueueStatus::Error,
-                            error_code: Some(error_code.clone()),
-                            error_msg: Some(error_msg.clone()),
-                        });
-                        self.emit(TranscriptEvent::ItemFailed {
-                            item_id: Some(item_id),
-                            error_code,
-                            error_msg,
-                        });
-                    }
-                    if let Ok(mut rt) = self.runtime.lock() {
-                        rt.failed_in_run += 1;
-                    }
                 }
             }
 
+            for ev in pending_events {
+                self.emit(ev);
+            }
             let _ = done_tx.send_replace(true);
         };
 
@@ -861,37 +826,11 @@ impl TranscriptQueueManager {
         }
     }
 
-    fn finish_worker_state(&self) -> (bool, usize, usize, usize, usize) {
-        self.runtime
-            .lock()
-            .map(|mut rt| {
-                let stopped = !rt.accepting_work;
-                let completed = rt.completed_in_run;
-                let failed = rt.failed_in_run;
-                let cancelled = rt.cancelled_in_run;
-                let requeued = rt.requeued_on_stop;
-                rt.running = false;
-                rt.accepting_work = false;
-                rt.run_cancel = None;
-                rt.active_item_id = None;
-                rt.active_item_token = None;
-                rt.active_worker_done = None;
-                self.running_flag.store(false, Ordering::Release);
-                let _ = self.running_watch_tx.send_replace(false);
-                (stopped, completed, failed, cancelled, requeued)
-            })
-            .unwrap_or_else(|_| {
-                self.running_flag.store(false, Ordering::Release);
-                let _ = self.running_watch_tx.send_replace(false);
-                (true, 0, 0, 0, 0)
-            })
-    }
-
-    fn try_finish_worker_if_idle(&self) -> Option<(bool, usize, usize, usize, usize)> {
-        let mut rt = self.runtime.lock().ok()?;
-        if rt.accepting_work && self.db.has_queued_transcript_items().unwrap_or(false) {
-            return None;
-        }
+    fn finish_runtime_locked(
+        rt: &mut TranscriptQueueRuntime,
+        running_flag: &AtomicBool,
+        running_watch_tx: &watch::Sender<bool>,
+    ) -> (bool, usize, usize, usize, usize) {
         let stopped = !rt.accepting_work;
         let completed = rt.completed_in_run;
         let failed = rt.failed_in_run;
@@ -899,13 +838,25 @@ impl TranscriptQueueManager {
         let requeued = rt.requeued_on_stop;
         rt.running = false;
         rt.accepting_work = false;
-        rt.run_cancel = None;
         rt.active_item_id = None;
         rt.active_item_token = None;
         rt.active_worker_done = None;
-        self.running_flag.store(false, Ordering::Release);
-        let _ = self.running_watch_tx.send_replace(false);
-        Some((stopped, completed, failed, cancelled, requeued))
+        running_flag.store(false, Ordering::Release);
+        let _ = running_watch_tx.send_replace(false);
+        (stopped, completed, failed, cancelled, requeued)
+    }
+
+    fn finish_worker_state(&self) -> (bool, usize, usize, usize, usize) {
+        self.runtime
+            .lock()
+            .map(|mut rt| {
+                Self::finish_runtime_locked(&mut rt, &self.running_flag, &self.running_watch_tx)
+            })
+            .unwrap_or_else(|_| {
+                self.running_flag.store(false, Ordering::Release);
+                let _ = self.running_watch_tx.send_replace(false);
+                (true, 0, 0, 0, 0)
+            })
     }
 
     async fn execute_request_with_events(

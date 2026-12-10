@@ -201,15 +201,26 @@ pub fn unescape_html(input: &str) -> String {
 }
 
 fn decode_html_entity(slice: &str) -> Option<(String, usize)> {
-    // Expects `slice` to start with '&'. Scan up to ';' within a bounded window.
-    let rest = &slice[1..];
+    // Expects `slice` to start with '&'. Scan ASCII bytes up to ';' within a bounded window
+    // so we never slice on an arbitrary byte offset inside multibyte UTF-8 text.
+    let rest = &slice.as_bytes()[1..];
     let max_scan = rest.len().min(32);
-    let window = &rest[..max_scan];
-    let semi_pos = window.find(';')?;
-    let entity = &window[..semi_pos];
-    if entity.is_empty() {
+    let mut semi_pos = None;
+    for (idx, &byte) in rest[..max_scan].iter().enumerate() {
+        if byte == b';' {
+            semi_pos = Some(idx);
+            break;
+        }
+        if !byte.is_ascii_alphanumeric() && byte != b'#' {
+            return None;
+        }
+    }
+    let semi_pos = semi_pos?;
+    if semi_pos == 0 {
         return None;
     }
+    // Guaranteed valid UTF-8 slice because every byte in `rest[..semi_pos]` is ASCII.
+    let entity = &slice[1..1 + semi_pos];
     let consumed = 1 + semi_pos + 1;
 
     if let Some(num) = entity.strip_prefix('#') {
@@ -217,12 +228,12 @@ fn decode_html_entity(slice: &str) -> Option<(String, usize)> {
             if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
-            u32::from_str_radix(hex, 16).ok()?
+            u32::from_str_radix(hex, 16).unwrap_or(u32::MAX)
         } else {
             if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
-            num.parse::<u32>().ok()?
+            num.parse::<u32>().unwrap_or(u32::MAX)
         };
 
         // Match HTML5 numeric character reference rules (Windows-1252 C1 remapping + replacement char).
@@ -432,8 +443,17 @@ fn is_metadata_line(line: &str) -> bool {
     false
 }
 
+fn normalize_line_endings(content: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = content.trim_start_matches('\u{feff}');
+    if trimmed.contains('\r') {
+        std::borrow::Cow::Owned(trimmed.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(trimmed)
+    }
+}
+
 fn parse_plain(content: &str, keep_cues: bool) -> String {
-    let content = content.trim_start_matches('\u{feff}');
+    let content = normalize_line_endings(content);
     let mut lines: Vec<String> = Vec::new();
 
     for raw_line in content.lines() {
@@ -462,7 +482,7 @@ fn parse_plain(content: &str, keep_cues: bool) -> String {
 }
 
 fn parse_timestamped(content: &str, keep_cues: bool) -> String {
-    let content = content.trim_start_matches('\u{feff}');
+    let content = normalize_line_endings(content);
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut current_ts: Option<String> = None;
     let mut pending: Vec<String> = Vec::new();
@@ -694,6 +714,29 @@ mod tests {
         assert_eq!(
             clean_transcript_text(raw, true),
             "Hello & 'world! [Music] [Applause] [Submit subtitle corrections at foo] ♪"
+        );
+
+        // Regression: '&' followed by multibyte UTF-8 crossing byte offset 32 must never panic
+        let utf8_amp = format!("AT&T {}", "şğüöçı".repeat(10));
+        assert_eq!(unescape_html(&utf8_amp), utf8_amp);
+        let utf8_boundary_32 = format!("A&BC {}", "ş".repeat(20));
+        assert_eq!(unescape_html(&utf8_boundary_32), utf8_boundary_32);
+
+        // Numeric overflow decodes to Unicode replacement char (matching Python html.unescape)
+        assert_eq!(unescape_html("&#999999999999;"), "\u{FFFD}");
+        assert_eq!(unescape_html("&#xFFFFFFFFFFFF;"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn parse_handles_bare_cr_line_endings_like_python_splitlines() {
+        let cr_vtt = "WEBVTT\r\r00:00:01.000 --> 00:00:02.000\rFirst line\r\r00:00:03.000 --> 00:00:04.000\rSecond line\r";
+        assert_eq!(
+            parse_subtitle_content(cr_vtt, false, false),
+            "First line Second line"
+        );
+        assert_eq!(
+            parse_subtitle_content(cr_vtt, false, true),
+            "[00:00:01] First line\n[00:00:03] Second line"
         );
     }
 

@@ -687,5 +687,25 @@ mod tests {
         let (_, single_tr_err) =
             format_single_download_notification(AppLanguage::Tr, "", Some("timeout"));
         assert_eq!(single_tr_err, "İndirme başarısız: timeout");
+
+        let (_, trans_en) =
+            format_transcript_completion_notification(AppLanguage::En, "Rust Channel", 3, 1, None);
+        assert_eq!(
+            trans_en,
+            "Transcript archiving complete (Rust Channel): 3 saved, 1 skipped."
+        );
+
+        let (_, trans_tr_err) =
+            format_transcript_completion_notification(AppLanguage::Tr, "", 0, 0, Some("locked"));
+        assert_eq!(trans_tr_err, "Transkript arşivleme başarısız: locked");
+
+        let (_, tq_en_1) = format_transcript_queue_notification(AppLanguage::En, 1, 0);
+        assert_eq!(tq_en_1, "Transcript queue completed: 1 job finished.");
+
+        let (_, tq_tr_err) = format_transcript_queue_notification(AppLanguage::Tr, 2, 1);
+        assert_eq!(
+            tq_tr_err,
+            "Transkript kuyruğu hatalarla bitti: 2 tamamlandı, 1 başarısız."
+        );
     }
 }

@@ -58,15 +58,74 @@ fn detect_channel_slug(root_dir: &Path, relative_path: &str) -> Option<String> {
     }
 }
 
+fn display_path_string(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return stripped.to_string();
+        }
+    }
+    raw.into_owned()
+}
+
 fn looks_timestamped(text: &str) -> bool {
     text.lines().take(5).any(|line| {
         let trimmed = line.trim();
-        trimmed.len() >= 10
-            && trimmed.starts_with('[')
-            && trimmed.as_bytes().get(9) == Some(&b']')
-            && trimmed.as_bytes().get(3) == Some(&b':')
-            && trimmed.as_bytes().get(6) == Some(&b':')
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            return false;
+        };
+        let Some((ts, _after)) = rest.split_once(']') else {
+            return false;
+        };
+        let parts: Vec<&str> = ts.split(':').collect();
+        parts.len() == 3
+            && (2..=3).contains(&parts[0].len())
+            && parts[1].len() == 2
+            && parts[2].len() == 2
+            && parts
+                .iter()
+                .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+fn peek_file_head(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn trim_incomplete_trailing_utf8(buf: &mut Vec<u8>) {
+    if buf.is_empty() {
+        return;
+    }
+    // Walk back across up to 3 trailing continuation bytes (10xxxxxx) to locate the start
+    // of the final UTF-8 codepoint in O(1), without rescanning the entire buffer.
+    let mut start = buf.len() - 1;
+    let floor = buf.len().saturating_sub(4);
+    while start > floor && (buf[start] & 0b1100_0000) == 0b1000_0000 {
+        start -= 1;
+    }
+    let lead = buf[start];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        // Standalone invalid byte/continuation at truncation boundary; leave for lossy decode.
+        return;
+    };
+    if buf.len() - start < expected_len {
+        buf.truncate(start);
+    }
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> AppResult<(String, bool, u64)> {
@@ -79,15 +138,7 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> AppResult<(String, bool, 
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
-        // Trim trailing incomplete UTF-8 sequence if sliced mid-character.
-        while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-            let last_byte = *buf.last().expect("non-empty");
-            buf.pop();
-            // Stop once we popped the leading byte of the broken multibyte sequence.
-            if (last_byte & 0b1100_0000) != 0b1000_0000 {
-                break;
-            }
-        }
+        trim_incomplete_trailing_utf8(&mut buf);
     }
 
     let content = String::from_utf8_lossy(&buf).into_owned();
@@ -101,6 +152,7 @@ fn build_file_entry(
     size_bytes: u64,
     preloaded_frontmatter: Option<&BTreeMap<String, String>>,
     preloaded_body: Option<&str>,
+    enforce_sibling_in_root: bool,
 ) -> TranscriptPreviewFile {
     let relative_path = relative_path_string(file_path, root_dir);
     let file_name = file_path
@@ -123,12 +175,19 @@ fn build_file_entry(
         owned_meta = parse_md_frontmatter(file_path);
         &owned_meta
     } else {
-        // For `.txt`, check sibling `../md/<basename>.md` to enrich title/video_id when available.
+        // For `.txt`, check sibling `../md/<basename>.md` to enrich title/video_id when available
+        // (staying strictly inside `root_dir` when containment is enforced).
         let sibling_md = file_path
             .parent()
             .and_then(|p| p.parent())
             .map(|channel_dir| channel_dir.join("md").join(format!("{basename}.md")))
-            .filter(|p| p.is_file());
+            .filter(|p| {
+                p.is_file()
+                    && !fs::symlink_metadata(p)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(true)
+                    && (!enforce_sibling_in_root || p.starts_with(root_dir))
+            });
         owned_meta = sibling_md
             .as_deref()
             .map(parse_md_frontmatter)
@@ -145,10 +204,13 @@ fn build_file_entry(
     let url = meta.get("url").filter(|s| !s.is_empty()).cloned();
     let upload_date = meta.get("upload_date").filter(|s| !s.is_empty()).cloned();
     let timestamps = meta.get("timestamps").map(String::as_str) == Some("true")
-        || preloaded_body.is_some_and(looks_timestamped);
+        || preloaded_body.is_some_and(looks_timestamped)
+        || (preloaded_body.is_none()
+            && format == "txt"
+            && peek_file_head(file_path, 512).is_some_and(|head| looks_timestamped(&head)));
 
     TranscriptPreviewFile {
-        path: file_path.to_string_lossy().into_owned(),
+        path: display_path_string(file_path),
         relative_path,
         file_name,
         basename,
@@ -202,6 +264,7 @@ fn walk_transcript_files(
                 sym_meta.len(),
                 None,
                 None,
+                true,
             ));
         }
     }
@@ -365,11 +428,11 @@ pub fn read_transcript_preview(
         ));
     }
 
-    let Some(format) = transcript_extension(file_path) else {
+    if transcript_extension(file_path).is_none() {
         return Err(AppError::Validation(
             "Only .txt and .md transcript files can be previewed.".to_string(),
         ));
-    };
+    }
 
     if !file_path.is_file() {
         return Err(AppError::Validation(format!(
@@ -379,7 +442,15 @@ pub fn read_transcript_preview(
     }
 
     let canonical_file = fs::canonicalize(file_path)?;
-    let effective_root: PathBuf = if let Some(root) = root_dir {
+    // Re-verify extension on the canonical target so a `.txt` symlink to a non-transcript file
+    // cannot bypass the extension allowlist.
+    let Some(format) = transcript_extension(&canonical_file) else {
+        return Err(AppError::Validation(
+            "Only .txt and .md transcript files can be previewed.".to_string(),
+        ));
+    };
+
+    let (effective_root, enforce_root): (PathBuf, bool) = if let Some(root) = root_dir {
         if !root.is_dir() {
             return Err(AppError::Validation(format!(
                 "Transcript root directory not found: '{}'",
@@ -392,12 +463,15 @@ pub fn read_transcript_preview(
                 "Transcript file path is outside the allowed output directory.".to_string(),
             ));
         }
-        canonical_root
+        (canonical_root, true)
     } else {
-        canonical_file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."))
+        (
+            canonical_file
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(".")),
+            false,
+        )
     };
 
     let limit = max_bytes
@@ -411,13 +485,16 @@ pub fn read_transcript_preview(
         (BTreeMap::new(), content.clone())
     };
 
+    // For `.txt`, pass `None` so `build_file_entry` enriches metadata from sibling `../md/<basename>.md`.
+    let preloaded_fm = (format == "md").then_some(&frontmatter);
     let file = build_file_entry(
         &canonical_file,
         &effective_root,
         format,
         size_bytes,
-        Some(&frontmatter),
+        preloaded_fm,
         Some(&body),
+        enforce_root,
     );
 
     let line_count = body.lines().count();
@@ -599,10 +676,28 @@ mod tests {
         assert_eq!(listed[0].video_id.as_deref(), Some("vid1"));
         assert_eq!(listed[0].channel_slug.as_deref(), Some("demo-channel"));
 
-        // Sibling .md enriches .txt title & video_id
+        // Sibling .md enriches .txt title & video_id in BOTH list and read_transcript_preview
         let txt_entry = listed.iter().find(|f| f.format == "txt").expect("txt");
         assert_eq!(txt_entry.title, "İstanbul Rust Giriş");
         assert_eq!(txt_entry.video_id.as_deref(), Some("vid1"));
+
+        let txt_preview = read_transcript_preview(
+            Path::new(&txt_entry.path),
+            Some(dir.path()),
+            Some("istanbul"),
+            false,
+            None,
+        )
+        .expect("preview txt");
+        assert_eq!(txt_preview.file.title, "İstanbul Rust Giriş");
+        assert_eq!(txt_preview.file.video_id.as_deref(), Some("vid1"));
+        assert_eq!(
+            txt_preview.file.url.as_deref(),
+            Some("https://www.youtube.com/watch?v=vid1")
+        );
+        assert!(txt_preview.file.timestamps);
+        assert!(!txt_preview.file.path.starts_with(r"\\?\"));
+        assert_eq!(txt_preview.total_matches, 1);
 
         // Preview .md with Turkish case-insensitive search ("istanbul" matches "İstanbul")
         let md_path = dir
@@ -635,6 +730,72 @@ mod tests {
         assert_eq!(dir_search.hits.len(), 1);
         assert_eq!(dir_search.hits[0].file.basename, "001_intro");
         assert_eq!(dir_search.hits[0].match_count, 3); // Heading + 2 lines
+    }
+
+    #[test]
+    fn preview_handles_standalone_txt_timestamps_non_ascii_names_and_utf8_truncation() {
+        let dir = tempdir().expect("tempdir");
+
+        // Standalone .txt-only timestamped file with non-ASCII name reports timestamps=true
+        let txt_only_dir = dir.path().join("txt-only-ch").join("txt");
+        fs::create_dir_all(&txt_only_dir).expect("mkdir txt-only");
+        fs::write(
+            txt_only_dir.join("001_şarkı.txt"),
+            "[00:00:01] Türkçe içerik\n",
+        )
+        .expect("write non-ascii txt");
+        let listed = list_transcript_files(dir.path()).expect("list");
+        let non_ascii = listed
+            .iter()
+            .find(|f| f.file_name == "001_şarkı.txt")
+            .expect("non-ascii entry");
+        assert!(non_ascii.timestamps);
+        assert!(!looks_timestamped("[ab:cd:ef] not a timestamp"));
+
+        // Truncation preserves valid trailing ASCII even when an earlier byte is non-UTF-8,
+        // and trims incomplete multibyte chars at the exact truncation boundary.
+        let mixed_path = dir.path().join("003_mixed.txt");
+        let mut raw = vec![0xFFu8, b' '];
+        raw.extend(std::iter::repeat_n(b'a', 1_021));
+        raw.extend_from_slice("ş".as_bytes()); // bytes 1023..1025; cut at 1024 splits 'ş'
+        raw.extend_from_slice(b"tail");
+        fs::write(&mixed_path, raw).expect("write mixed");
+        let mixed_prev =
+            read_transcript_preview(&mixed_path, Some(dir.path()), None, false, Some(1_024))
+                .expect("preview mixed");
+        assert!(mixed_prev.truncated);
+        assert!(mixed_prev.content.ends_with("aaa"));
+        assert!(!mixed_prev.content.ends_with('\u{FFFD}'));
+
+        // Truncated .md cut mid-frontmatter handles gracefully without panicking
+        let huge_fm_md = dir.path().join("004_huge_fm.md");
+        fs::write(
+            &huge_fm_md,
+            format!(
+                "---\ntitle: \"{}\"\nvideo_id: \"v4\"\n---\n\nBody\n",
+                "x".repeat(2_000)
+            ),
+        )
+        .expect("write huge fm");
+        let trunc_md =
+            read_transcript_preview(&huge_fm_md, Some(dir.path()), None, false, Some(1_024))
+                .expect("preview truncated fm");
+        assert!(trunc_md.truncated);
+        assert!(trunc_md.frontmatter.is_empty());
+
+        // Symlink inside root pointing to a non-transcript file must be rejected by canonical extension check
+        let secret_db = dir.path().join("app.db");
+        fs::write(&secret_db, "sqlite-secret").expect("write db");
+        let link_txt = dir.path().join("005_link.txt");
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&secret_db, &link_txt);
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&secret_db, &link_txt);
+        if link_res.is_ok() {
+            let err = read_transcript_preview(&link_txt, Some(dir.path()), None, false, None)
+                .expect_err("symlink to non-transcript extension must be rejected");
+            assert_eq!(err.code(), "VALIDATION_ERROR");
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -142,7 +142,7 @@ pub fn format_upload_date(raw: Option<&str>) -> String {
     let Some(s) = raw else {
         return String::new();
     };
-    if s.len() != 8 || !s.is_ascii() {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return String::new();
     }
     format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8])
@@ -345,20 +345,34 @@ fn frontmatter_value_to_str(value: &Value) -> String {
 }
 
 /// Splits YAML frontmatter and body from Markdown text, normalizing all frontmatter values to strings.
+/// Matches standalone `---` delimiter lines so `---` inside title/channel values never splits frontmatter.
 pub fn split_md_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
     let clean = content.trim_start_matches('\u{feff}');
-    if !clean.starts_with("---") {
+    let rest = if let Some(after) = clean.strip_prefix("---\r\n") {
+        after
+    } else if let Some(after) = clean.strip_prefix("---\n") {
+        after
+    } else {
         return (BTreeMap::new(), clean.to_string());
+    };
+
+    let mut offset = 0usize;
+    let mut closing_range: Option<(usize, usize)> = None;
+    for raw_line in rest.split_inclusive('\n') {
+        let line_trimmed = raw_line.trim_end_matches(['\r', '\n']);
+        if line_trimmed == "---" {
+            closing_range = Some((offset, offset + raw_line.len()));
+            break;
+        }
+        offset += raw_line.len();
     }
 
-    let mut parts = clean.splitn(3, "---");
-    let _before = parts.next();
-    let Some(header) = parts.next() else {
+    let Some((header_end, body_start)) = closing_range else {
         return (BTreeMap::new(), clean.to_string());
     };
-    let Some(body) = parts.next() else {
-        return (BTreeMap::new(), clean.to_string());
-    };
+
+    let header = &rest[..header_end];
+    let body = &rest[body_start..];
 
     let mut fields = BTreeMap::new();
     for line in header.lines() {
@@ -381,13 +395,45 @@ pub fn split_md_frontmatter(content: &str) -> (BTreeMap<String, String>, String)
     (fields, trimmed_body)
 }
 
+const FRONTMATTER_FAST_READ_BYTES: u64 = 16 * 1024;
+
 /// Parses YAML frontmatter from a Markdown file on disk into string key/value pairs.
+/// Reads only the first 16 KiB in the common case, falling back to a full read only if
+/// an opening frontmatter block extends past 16 KiB.
 pub fn parse_md_frontmatter(md_path: &Path) -> BTreeMap<String, String> {
-    let Ok(bytes) = fs::read(md_path) else {
+    let Ok(file) = File::open(md_path) else {
         return BTreeMap::new();
     };
-    let content = String::from_utf8_lossy(&bytes);
-    split_md_frontmatter(&content).0
+    let mut head = Vec::new();
+    if file
+        .take(FRONTMATTER_FAST_READ_BYTES + 1)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return BTreeMap::new();
+    }
+
+    let truncated = head.len() as u64 > FRONTMATTER_FAST_READ_BYTES;
+    if truncated {
+        head.truncate(FRONTMATTER_FAST_READ_BYTES as usize);
+    }
+
+    let content = String::from_utf8_lossy(&head);
+    let clean = content.trim_start_matches('\u{feff}');
+    if !clean.starts_with("---\n") && !clean.starts_with("---\r\n") {
+        return BTreeMap::new();
+    }
+
+    let (fields, _) = split_md_frontmatter(&content);
+    if !fields.is_empty() || !truncated {
+        return fields;
+    }
+
+    let Ok(full_bytes) = fs::read(md_path) else {
+        return BTreeMap::new();
+    };
+    let full_content = String::from_utf8_lossy(&full_bytes);
+    split_md_frontmatter(&full_content).0
 }
 
 pub fn build_metadata_videos_list(selected_videos: &[TranscriptVideo]) -> Vec<MetadataVideoRow> {
@@ -448,9 +494,9 @@ pub fn write_videos_json(path: &Path, payload: &MetadataPayload) -> AppResult<()
     atomic_write_json(path, payload)
 }
 
-/// Protects spreadsheet tools against CSV formula injection (`=`, `+`, `-`, `@`).
+/// Protects spreadsheet tools against CSV formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
 pub fn safe_csv_cell(value: &str) -> String {
-    if value.starts_with(['=', '+', '-', '@']) {
+    if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{value}")
     } else {
         value.to_string()
@@ -786,7 +832,11 @@ pub fn collect_completed_from_disk(
                 txt_file: Some(relative_path_string(&txt_path, base_dir)),
             });
         }
-        items.sort_by_key(|row| row.index);
+        items.sort_by(|a, b| {
+            a.index
+                .cmp(&b.index)
+                .then_with(|| a.basename.cmp(&b.basename))
+        });
         return items;
     }
 
@@ -833,7 +883,11 @@ pub fn collect_completed_from_disk(
         });
     }
 
-    items.sort_by_key(|row| row.index);
+    items.sort_by(|a, b| {
+        a.index
+            .cmp(&b.index)
+            .then_with(|| a.basename.cmp(&b.basename))
+    });
     items
 }
 
@@ -935,7 +989,15 @@ pub fn build_cumulative_report(
     }
 
     let mut cumulative_skipped: Vec<Value> = skipped_by_id.into_values().collect();
-    cumulative_skipped.sort_by_key(|row| row.get("index").and_then(Value::as_u64).unwrap_or(0));
+    cumulative_skipped.sort_by(|a, b| {
+        let a_idx = a.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let b_idx = b.get("index").and_then(Value::as_u64).unwrap_or(0);
+        a_idx.cmp(&b_idx).then_with(|| {
+            let a_id = a.get("id").and_then(Value::as_str).unwrap_or("");
+            let b_id = b.get("id").and_then(Value::as_str).unwrap_or("");
+            a_id.cmp(b_id)
+        })
+    });
 
     CumulativeReport {
         channel_url: channel_url.to_string(),
@@ -1003,7 +1065,11 @@ pub fn collect_index_items_from_disk(
                 basename,
             });
         }
-        items.sort_by_key(|row| row.index);
+        items.sort_by(|a, b| {
+            a.index
+                .cmp(&b.index)
+                .then_with(|| a.basename.cmp(&b.basename))
+        });
         return items;
     }
 
@@ -1040,7 +1106,11 @@ pub fn collect_index_items_from_disk(
         });
     }
 
-    items.sort_by_key(|row| row.index);
+    items.sort_by(|a, b| {
+        a.index
+            .cmp(&b.index)
+            .then_with(|| a.basename.cmp(&b.basename))
+    });
     items
 }
 
@@ -1235,6 +1305,7 @@ mod tests {
         assert_eq!(format_upload_date(Some("20260607")), "2026-06-07");
         assert_eq!(format_upload_date(Some("2026")), "");
         assert_eq!(format_upload_date(Some("ğüşı")), ""); // 8 UTF-8 bytes, non-ASCII
+        assert_eq!(format_upload_date(Some("abcdefgh")), ""); // 8 ASCII non-digits
         assert_eq!(format_upload_date(None), "");
     }
 
@@ -1278,6 +1349,49 @@ mod tests {
         assert_eq!(meta.get("video_id").map(String::as_str), Some("abc123"));
         assert_eq!(meta.get("timestamps").map(String::as_str), Some("true"));
         assert_eq!(meta.get("year").map(String::as_str), Some("2024"));
+
+        // Regression: titles containing `---` must not prematurely terminate YAML frontmatter
+        let dashed_md = build_md_content(
+            "Part 1 --- Rust Tutorial",
+            "https://www.youtube.com/watch?v=dash99",
+            "2026-06-08",
+            "Dev --- Channel",
+            "dash99",
+            "Body text here.",
+            true,
+        );
+        let (dash_fm, dash_body) = split_md_frontmatter(&dashed_md);
+        assert_eq!(
+            dash_fm.get("title").map(String::as_str),
+            Some("Part 1 --- Rust Tutorial")
+        );
+        assert_eq!(
+            dash_fm.get("channel").map(String::as_str),
+            Some("Dev --- Channel")
+        );
+        assert_eq!(dash_fm.get("video_id").map(String::as_str), Some("dash99"));
+        assert_eq!(dash_fm.get("timestamps").map(String::as_str), Some("true"));
+        assert!(dash_body.starts_with("# Part 1 --- Rust Tutorial"));
+        assert!(dash_body.contains("Body text here."));
+
+        // Frontmatter fast-read fallback when frontmatter itself exceeds 16 KiB
+        let huge_title = "A".repeat(20_000);
+        let huge_md_path = dir.path().join("002_huge.md");
+        fs::write(
+            &huge_md_path,
+            build_md_content(
+                &huge_title,
+                "https://example.com/huge",
+                "2026-06-09",
+                "Channel",
+                "huge1",
+                "Short body",
+                false,
+            ),
+        )
+        .expect("write huge md");
+        let huge_meta = parse_md_frontmatter(&huge_md_path);
+        assert_eq!(huge_meta.get("video_id").map(String::as_str), Some("huge1"));
     }
 
     #[test]

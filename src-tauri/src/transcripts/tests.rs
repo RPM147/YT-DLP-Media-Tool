@@ -2104,3 +2104,386 @@ async fn transcript_queue_clear_while_running_cookie_lock_and_metadata_vs_dry_ru
     assert!(meta_jobs[0].videos_csv_path.is_some());
     assert!(meta_jobs[0].report_path.is_none());
 }
+
+#[tokio::test]
+async fn regressions_empty_playlist_nested_tabs_args_hardening_and_dashed_frontmatter_resume() {
+    // 1. Empty channel/playlist JSON must NOT fabricate a fake video from the channel/playlist ID
+    let empty_playlist_json = r#"{
+        "_type": "playlist",
+        "id": "UC_empty_channel",
+        "channel": "Empty Channel",
+        "entries": []
+    }"#;
+    let (ch, vids) = parse_list_videos_json(empty_playlist_json).expect("parse empty playlist");
+    assert_eq!(ch, "Empty Channel");
+    assert!(vids.is_empty());
+
+    let empty_dir = tempdir().expect("empty_dir");
+    let empty_adapter = Arc::new(MockAdapter {
+        list_fn: Arc::new(|_, _| Ok(("Empty Channel".into(), Vec::new()))),
+        meta_fn: Arc::new(|_, _| panic!("must not fetch metadata for empty channel")),
+        sub_fn: Arc::new(|_, _, _, _, _, _| panic!("must not download for empty channel")),
+    });
+    let empty_err = TranscriptService::new(empty_adapter)
+        .with_sleeper(instant_sleeper())
+        .process(
+            &make_request(empty_dir.path()),
+            &TranscriptServiceHooks::default(),
+        )
+        .await
+        .expect_err("empty channel must return Validation error");
+    assert_eq!(empty_err.code(), "VALIDATION_ERROR");
+
+    // 2. Nested playlist tabs (e.g. /c/Channel root JSON) flatten into real video rows
+    let nested_tabs_json = r#"{
+        "_type": "playlist",
+        "id": "UC_nested",
+        "channel": "Nested Channel",
+        "entries": [
+            {
+                "_type": "playlist",
+                "id": "UC_nested_videos",
+                "title": "Nested Channel - Videos",
+                "entries": [
+                    {"id": "v1", "title": "First", "url": "v1"}
+                ]
+            },
+            {
+                "_type": "playlist",
+                "id": "UC_nested_shorts",
+                "title": "Nested Channel - Shorts",
+                "entries": [
+                    {"id": "v2", "title": "Second", "url": "https://www.youtube.com/shorts/v2"}
+                ]
+            }
+        ]
+    }"#;
+    let (n_ch, n_vids) = parse_list_videos_json(nested_tabs_json).expect("parse nested");
+    assert_eq!(n_ch, "Nested Channel");
+    assert_eq!(n_vids.len(), 2);
+    assert_eq!(n_vids[0].id, "v1");
+    assert_eq!(n_vids[1].id, "v2");
+
+    // 3. Subtitle download arg hardening: escapes `%` in out_dir, rejects leading `-` or `,` in lang
+    let pct_dir = PathBuf::from(r"C:\Users\100%real\tmp");
+    let sub_args = build_transcript_download_subtitle_args(
+        "https://example.com/watch?v=v1",
+        "en-US",
+        SubtitleType::Manual,
+        &pct_dir,
+        &CookieSource::None,
+        &YtDlpRuntimePaths::default(),
+    )
+    .expect("args with % dir");
+    let out_pos = sub_args.iter().position(|a| a == "-o").expect("-o flag");
+    assert!(sub_args[out_pos + 1].contains("100%%real"));
+    assert!(sub_args[out_pos + 1].ends_with("%(id)s"));
+
+    assert_eq!(
+        build_transcript_download_subtitle_args(
+            "https://example.com/watch?v=v1",
+            "-en",
+            SubtitleType::Manual,
+            &pct_dir,
+            &CookieSource::None,
+            &YtDlpRuntimePaths::default(),
+        )
+        .unwrap_err()
+        .code(),
+        "VALIDATION_ERROR"
+    );
+    assert_eq!(
+        build_transcript_download_subtitle_args(
+            "https://example.com/watch?v=v1",
+            "en,tr",
+            SubtitleType::Manual,
+            &pct_dir,
+            &CookieSource::None,
+            &YtDlpRuntimePaths::default(),
+        )
+        .unwrap_err()
+        .code(),
+        "VALIDATION_ERROR"
+    );
+
+    // 4. validate_transcript_request trims url and output_dir
+    let mut padded = make_request(empty_dir.path());
+    padded.url = "  https://www.youtube.com/@padded  ".into();
+    padded.output_dir = format!("  {}  ", empty_dir.path().display());
+    let validated = validate_transcript_request(&padded).expect("validate padded");
+    assert_eq!(validated.url, "https://www.youtube.com/@padded");
+    assert_eq!(validated.output_dir, empty_dir.path().to_string_lossy());
+
+    // 5. Resume by video_id still works when video title contains `---`
+    let dash_dir = tempdir().expect("dash_dir");
+    let dash_base = dash_dir.path().join("dash-channel");
+    write_existing_pair(
+        &dash_base,
+        "Dash Channel",
+        "001_part-1-rust",
+        "dash1",
+        "Part 1 --- Rust",
+        true,
+        true,
+    );
+    let dash_adapter = Arc::new(MockAdapter {
+        list_fn: Arc::new(|_, _| {
+            Ok((
+                "Dash Channel".into(),
+                vec![sample_video("dash1", "Renamed Title", Some("20260606"))],
+            ))
+        }),
+        meta_fn: Arc::new(|_, _| panic!("existing dashed-title video must skip by video_id")),
+        sub_fn: Arc::new(|_, _, _, _, _, _| panic!("must not download")),
+    });
+    let dash_rep = TranscriptService::new(dash_adapter)
+        .with_sleeper(instant_sleeper())
+        .process(
+            &make_request(dash_dir.path()),
+            &TranscriptServiceHooks::default(),
+        )
+        .await
+        .expect("skip dashed");
+    assert_eq!(dash_rep.processed_count, Some(0));
+    assert_eq!(dash_rep.existing_count, Some(1));
+}
+
+#[tokio::test]
+async fn transcript_queue_concurrency_stress_template_url_precedence_and_panic_recovery() {
+    let dir = tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("stress.db")).expect("open db");
+    let settings = Arc::new(RwLock::new(AppSettings {
+        transcript_output_path: dir.path().join("out").to_string_lossy().into_owned(),
+        transcript_delay: 0.0,
+        ..Default::default()
+    }));
+    let os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>> =
+        Arc::new(RwLock::new(Arc::new(crate::tray::NoopOsSink)));
+
+    // 1. Batch add_items with cloned template `request` prefers each `add_req.url`
+    let template_req = TranscriptRequest {
+        url: "https://www.youtube.com/@form-url".into(),
+        output_dir: dir.path().join("out").to_string_lossy().into_owned(),
+        timestamps: true,
+        delay: 0.0,
+        ..Default::default()
+    };
+
+    struct StressAdapter;
+
+    #[async_trait]
+    impl TranscriptYtDlpAdapter for StressAdapter {
+        async fn list_videos(
+            &self,
+            url: &str,
+            _cookie_source: &CookieSource,
+            cancel: Option<CancellationToken>,
+        ) -> AppResult<(String, Vec<RawVideoEntry>)> {
+            if url.contains("panicme") {
+                panic!("simulated adapter panic");
+            }
+            if let Some(tok) = cancel {
+                tokio::select! {
+                    biased;
+                    () = tok.cancelled() => return Err(AppError::Cancelled),
+                    () = tokio::time::sleep(Duration::from_millis(15)) => {}
+                }
+            }
+            let tag = url.rsplit('@').next().unwrap_or("ch");
+            Ok((
+                format!("Stress {tag}"),
+                vec![sample_video(&format!("v_{tag}"), "Ep", Some("20260703"))],
+            ))
+        }
+
+        async fn fetch_metadata(
+            &self,
+            video_url: &str,
+            _cookie_source: &CookieSource,
+            cancel: Option<CancellationToken>,
+        ) -> AppResult<VideoSubtitleMetadata> {
+            if let Some(tok) = cancel
+                && tok.is_cancelled()
+            {
+                return Err(AppError::Cancelled);
+            }
+            let vid = video_url.rsplit('=').next().unwrap_or("v").to_string();
+            Ok(VideoSubtitleMetadata {
+                id: vid,
+                title: Some("Ep".into()),
+                channel: None,
+                uploader: None,
+                upload_date: Some("20260703".into()),
+                subtitles: vec!["en".into()],
+                automatic_captions: Vec::new(),
+            })
+        }
+
+        async fn download_subtitle(
+            &self,
+            _video_url: &str,
+            video_id: &str,
+            lang: &str,
+            _sub_type: SubtitleType,
+            out_dir: &Path,
+            _cookie_source: &CookieSource,
+            _cancel: Option<CancellationToken>,
+        ) -> AppResult<Option<PathBuf>> {
+            let p = out_dir.join(format!("{video_id}.{lang}.vtt"));
+            fs::write(&p, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nStress ok\n")?;
+            Ok(Some(p))
+        }
+    }
+
+    let tq = TranscriptQueueManager::with_adapter_factory(
+        db.clone(),
+        Arc::clone(&settings),
+        Arc::clone(&os_sink),
+        Arc::new(|| Ok(Arc::new(StressAdapter))),
+        instant_sleeper(),
+    );
+
+    let batch = tq
+        .add_items(vec![
+            TranscriptQueueAddRequest {
+                url: "https://www.youtube.com/@alpha".into(),
+                request: Some(template_req.clone()),
+            },
+            TranscriptQueueAddRequest {
+                url: "https://www.youtube.com/@beta".into(),
+                request: Some(template_req.clone()),
+            },
+        ])
+        .expect("batch add");
+    assert_eq!(batch[0].url, "https://www.youtube.com/@alpha");
+    assert_eq!(batch[0].request.url, "https://www.youtube.com/@alpha");
+    assert!(batch[0].request.timestamps);
+    assert_eq!(batch[1].url, "https://www.youtube.com/@beta");
+    assert_eq!(batch[1].request.url, "https://www.youtube.com/@beta");
+
+    // 2. Run to completion, then verify cancelling a Done item returns false and retrying works
+    tq.start().await.expect("start batch");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tq.is_running() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!tq.is_running());
+    assert!(!tq.cancel_item(&batch[0].id).expect("cancel done"));
+
+    let retried = tq.retry_item(&batch[0].id).expect("retry done item");
+    assert_eq!(retried.status, TranscriptQueueStatus::Queued);
+    tq.start().await.expect("restart retried");
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tq.is_running() && tokio::time::Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        tq.list_items()
+            .expect("list")
+            .iter()
+            .find(|i| i.id == batch[0].id)
+            .unwrap()
+            .status,
+        TranscriptQueueStatus::Done
+    );
+
+    // 3. Interleaved concurrency stress: add / remove / cancel / clear / stop concurrently
+    tq.clear(false).await.expect("clear before stress");
+    for round in 0..8 {
+        let items = tq
+            .add_items(vec![
+                TranscriptQueueAddRequest {
+                    url: format!("https://www.youtube.com/@s{round}a"),
+                    request: None,
+                },
+                TranscriptQueueAddRequest {
+                    url: format!("https://www.youtube.com/@s{round}b"),
+                    request: None,
+                },
+                TranscriptQueueAddRequest {
+                    url: format!("https://www.youtube.com/@s{round}c"),
+                    request: None,
+                },
+            ])
+            .expect("add 3");
+
+        tq.start().await.expect("start stress");
+        let _ = tq.cancel_item(&items[1].id);
+        let _ = tq.remove_item(&items[0].id).await;
+        if round % 2 == 0 {
+            let _ = tq.clear(false).await;
+        } else {
+            let _ = tq.stop().await;
+            let _ = tq.clear(false).await;
+        }
+        let d = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tq.is_running() && tokio::time::Instant::now() < d {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!tq.is_running());
+        assert!(tq.list_items().expect("empty after clear").is_empty());
+    }
+
+    // 4. Panic guard recovery: a panicking adapter never wedges the queue or leaves status='running'
+    let panic_item = tq
+        .add_item(TranscriptQueueAddRequest {
+            url: "https://www.youtube.com/@panicme".into(),
+            request: None,
+        })
+        .expect("add panic item");
+    tq.start().await.expect("start panic item");
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tq.is_running() && tokio::time::Instant::now() < deadline3 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!tq.is_running(), "panic guard must clear running state");
+    let after_panic = tq.list_items().expect("list after panic");
+    let row = after_panic
+        .iter()
+        .find(|i| i.id == panic_item.id)
+        .expect("panic row");
+    assert_eq!(row.status, TranscriptQueueStatus::Error);
+    assert!(row.error_msg.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires live internet access to YouTube"]
+async fn live_ytdlp_smoke_transcript_archiving_on_jawed_channel() {
+    use crate::tools::ToolSearchConfig;
+
+    let dir = tempdir().expect("tempdir");
+    let config = ToolSearchConfig::from_runtime(dir.path().join("bin"), Default::default());
+    let runtime = ResolvedYtDlpRuntime::discover(&config).expect("discover yt-dlp runtime");
+
+    let service = TranscriptService::from_runtime(runtime);
+    let mut req = make_request(dir.path());
+    req.url = "https://www.youtube.com/@jawed".to_string();
+    req.languages = vec!["en".into()];
+    req.timestamps = true;
+    req.max_videos = Some(1);
+
+    let report = service
+        .process(&req, &TranscriptServiceHooks::default())
+        .await
+        .expect("live transcript archiving");
+
+    assert_eq!(report.processed_count, Some(1));
+    let processed = report.processed.as_ref().expect("processed");
+    assert_eq!(processed[0].video_id, "jNQXAC9IVRw");
+    assert_eq!(processed[0].subtitle_lang, "en");
+
+    let listed = list_transcript_files(dir.path()).expect("list live files");
+    assert_eq!(listed.len(), 2);
+    let txt_file = listed.iter().find(|f| f.format == "txt").expect("txt");
+    let prev = read_transcript_preview(
+        Path::new(&txt_file.path),
+        Some(dir.path()),
+        Some("elephants"),
+        false,
+        None,
+    )
+    .expect("preview live txt");
+    assert!(prev.total_matches >= 1);
+    assert_eq!(prev.file.video_id.as_deref(), Some("jNQXAC9IVRw"));
+    assert!(prev.file.timestamps);
+}
