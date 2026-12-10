@@ -1,0 +1,1384 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use chrono::{SecondsFormat, Utc};
+use icu_normalizer::DecomposingNormalizerBorrowed;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+use crate::transcripts::models::{
+    MetadataVideoRow, RawVideoEntry, TranscriptOutputFormat, TranscriptProcessedItem,
+    TranscriptSkippedItem, TranscriptVideo, VideoAction,
+};
+
+pub const CHANNEL_TAB_SUFFIXES: [&str; 6] = [
+    "/videos",
+    "/shorts",
+    "/streams",
+    "/playlists",
+    "/featured",
+    "/about",
+];
+
+fn md_index_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+)_.+\.md$").expect("valid md index regex"))
+}
+
+fn txt_index_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^(\d+)_.+\.txt$").expect("valid txt index regex"))
+}
+
+fn slug_strip_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[^\w\s-]").expect("valid slug strip regex"))
+}
+
+fn slug_dash_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[-\s]+").expect("valid slug dash regex"))
+}
+
+fn heading_breaks_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\r\n\t]+").expect("valid heading breaks regex"))
+}
+
+fn whitespace_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").expect("valid whitespace regex"))
+}
+
+fn video_id_non_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[^\w-]").expect("valid video id strip regex"))
+}
+
+fn multi_dash_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"-+").expect("valid multi dash regex"))
+}
+
+/// Normalizes YouTube channel URLs (`/@handle` or `/channel/...`) to their `/videos` tab
+/// while preserving query parameters, fragments, watch URLs, playlist URLs, and explicit tabs.
+pub fn normalize_channel_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    if trimmed.contains("watch?v=") || trimmed.contains("playlist?list=") {
+        return trimmed.trim_end_matches('/').to_string();
+    }
+
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let mut path = parsed.path().trim_end_matches('/').to_string();
+        let has_tab_suffix = CHANNEL_TAB_SUFFIXES
+            .iter()
+            .any(|suffix| path.ends_with(suffix));
+
+        if (path.contains("/@") || path.contains("/channel/")) && !has_tab_suffix {
+            path.push_str("/videos");
+            parsed.set_path(&path);
+            return parsed.to_string();
+        }
+
+        // Preserve non-channel URLs with trailing slash stripped on non-root paths.
+        if parsed.path() != "/" && parsed.path().ends_with('/') {
+            parsed.set_path(&path);
+            return parsed.to_string();
+        }
+        return trimmed.to_string();
+    }
+
+    trimmed.trim_end_matches('/').to_string()
+}
+
+/// Resolves a playable video URL from flat/full yt-dlp entry fields with YouTube watch fallback.
+pub fn resolve_video_url(webpage_url: Option<&str>, url: Option<&str>, video_id: &str) -> String {
+    let candidate = webpage_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| url.map(str::trim).filter(|s| !s.is_empty()));
+
+    if let Some(raw) = candidate
+        && raw.starts_with("http")
+    {
+        return raw.to_string();
+    }
+
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+/// Converts text into a filename-safe lowercase ASCII slug using Unicode NFKD decomposition,
+/// matching `legacy-python/core/transcripts/io.py::slugify`.
+pub fn slugify(text: &str, max_length: usize) -> String {
+    const NFKD: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizerBorrowed::new_nfkd();
+    let decomposed = NFKD.normalize(text);
+    let ascii: String = decomposed.chars().filter(char::is_ascii).collect();
+    let lower = ascii.to_ascii_lowercase();
+    let stripped = slug_strip_re().replace_all(&lower, "");
+    let dashed = slug_dash_re().replace_all(&stripped, "-");
+    let trimmed = dashed.trim_matches('-');
+    let truncated: String = trimmed.chars().take(max_length).collect();
+    let final_slug = truncated.trim_end_matches('-');
+    if final_slug.is_empty() {
+        "untitled".to_string()
+    } else {
+        final_slug.to_string()
+    }
+}
+
+/// Formats a `YYYYMMDD` upload date string as `YYYY-MM-DD`, or `""` if missing/malformed.
+pub fn format_upload_date(raw: Option<&str>) -> String {
+    let Some(s) = raw else {
+        return String::new();
+    };
+    if s.len() != 8 || !s.is_ascii() {
+        return String::new();
+    }
+    format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8])
+}
+
+/// Returns current UTC timestamp in ISO-8601 seconds precision (`YYYY-MM-DDTHH:MM:SS+00:00`).
+pub fn utc_now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, false)
+}
+
+/// Serializes a string as a JSON-quoted YAML scalar without escaping non-ASCII Unicode.
+pub fn yaml_str(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Escapes pipes and line breaks for Markdown table cells.
+pub fn md_table_cell(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
+}
+
+/// Sanitizes a title for safe use inside a single-line Markdown H1 heading.
+pub fn md_heading_text(value: &str) -> String {
+    let no_breaks = heading_breaks_re().replace_all(value, " ");
+    let escaped = no_breaks.replace('<', "&lt;").replace('>', "&gt;");
+    let collapsed = whitespace_re().replace_all(&escaped, " ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Atomically writes UTF-8 `content` to `path` using a same-directory temp file, `sync_all`,
+/// and `replace_fn`, cleaning up the temp file on any failure so existing files remain untouched.
+pub fn atomic_write_text_with_replacer<F>(
+    path: &Path,
+    content: &str,
+    mut replace_fn: F,
+) -> AppResult<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("transcript");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+
+    let write_res = (|| -> AppResult<()> {
+        let mut file = File::create(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_fn(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(err));
+    }
+
+    Ok(())
+}
+
+/// Atomically writes UTF-8 text to `path` via same-directory temp file + rename.
+pub fn atomic_write_text(path: &Path, content: &str) -> AppResult<()> {
+    atomic_write_text_with_replacer(path, content, |src, dst| fs::rename(src, dst))
+}
+
+/// Atomically writes pretty-printed JSON terminated with a single LF newline.
+pub fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> AppResult<()> {
+    let mut encoded = serde_json::to_string_pretty(data)?;
+    encoded.push('\n');
+    atomic_write_text(path, &encoded)
+}
+
+/// Distinguishes transient errors eligible for retry from deterministic/fatal errors.
+/// Non-retryable: `Cancelled`, `CookieDbLocked`, `Validation`, `ToolMissing`, `Internal`.
+pub fn is_retryable_error(err: &AppError) -> bool {
+    !matches!(
+        err,
+        AppError::Cancelled
+            | AppError::CookieDbLocked { .. }
+            | AppError::Validation(_)
+            | AppError::ToolMissing { .. }
+            | AppError::Internal(_)
+    )
+}
+
+/// Selects a 1-based indexed slice of videos according to `start_index`/`end_index` or `max_videos`.
+pub fn select_videos(
+    all_videos: &[RawVideoEntry],
+    max_videos: Option<usize>,
+    start_index: Option<usize>,
+    end_index: Option<usize>,
+) -> Vec<(usize, RawVideoEntry)> {
+    let total = all_videos.len();
+    if start_index.is_some() || end_index.is_some() {
+        let start = start_index.unwrap_or(1);
+        let end = end_index.unwrap_or(total);
+        if start == 0 || start > total || end < start {
+            return Vec::new();
+        }
+        let clamped_end = end.min(total);
+        return (start..=clamped_end)
+            .map(|idx| (idx, all_videos[idx - 1].clone()))
+            .collect();
+    }
+
+    if let Some(max) = max_videos {
+        let count = max.min(total);
+        return (1..=count)
+            .map(|idx| (idx, all_videos[idx - 1].clone()))
+            .collect();
+    }
+
+    (1..=total)
+        .map(|idx| (idx, all_videos[idx - 1].clone()))
+        .collect()
+}
+
+pub fn build_txt_content(transcript: &str) -> String {
+    format!("{}\n", transcript.trim())
+}
+
+pub fn build_md_content(
+    title: &str,
+    url: &str,
+    upload_date: &str,
+    channel: &str,
+    video_id: &str,
+    transcript: &str,
+    timestamps: bool,
+) -> String {
+    let mut lines = vec![
+        "---".to_string(),
+        format!("title: {}", yaml_str(title)),
+        format!("url: {}", yaml_str(url)),
+        format!("upload_date: {}", yaml_str(upload_date)),
+        format!("channel: {}", yaml_str(channel)),
+        format!("video_id: {}", yaml_str(video_id)),
+    ];
+    if timestamps {
+        lines.push("timestamps: true".to_string());
+    }
+    lines.push("---".to_string());
+    lines.push(String::new());
+    lines.push(format!("# {}", md_heading_text(title)));
+    lines.push(String::new());
+    lines.push(transcript.trim().to_string());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Normalizes a relative path string with `/` separators for cross-platform JSON/Markdown output.
+pub fn relative_path_string(path: &Path, base_dir: &Path) -> String {
+    let rel = path.strip_prefix(base_dir).unwrap_or(path);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Computes `txt_file` / `md_file` report fields for the selected `output_format`.
+pub fn transcript_file_fields(
+    output_format: TranscriptOutputFormat,
+    txt_path: &Path,
+    md_path: &Path,
+    base_dir: &Path,
+) -> (Option<String>, Option<String>) {
+    let txt_file = output_format
+        .includes_txt()
+        .then(|| relative_path_string(txt_path, base_dir));
+    let md_file = output_format
+        .includes_md()
+        .then(|| relative_path_string(md_path, base_dir));
+    (txt_file, md_file)
+}
+
+fn frontmatter_value_to_str(value: &Value) -> String {
+    match value {
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Splits YAML frontmatter and body from Markdown text, normalizing all frontmatter values to strings.
+pub fn split_md_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
+    let clean = content.trim_start_matches('\u{feff}');
+    if !clean.starts_with("---") {
+        return (BTreeMap::new(), clean.to_string());
+    }
+
+    let mut parts = clean.splitn(3, "---");
+    let _before = parts.next();
+    let Some(header) = parts.next() else {
+        return (BTreeMap::new(), clean.to_string());
+    };
+    let Some(body) = parts.next() else {
+        return (BTreeMap::new(), clean.to_string());
+    };
+
+    let mut fields = BTreeMap::new();
+    for line in header.lines() {
+        let Some((raw_key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = raw_value.trim();
+        let parsed = match serde_json::from_str::<Value>(value) {
+            Ok(val) => frontmatter_value_to_str(&val),
+            Err(_) => value.trim_matches('"').to_string(),
+        };
+        fields.insert(key.to_string(), parsed);
+    }
+
+    let trimmed_body = body.trim_start_matches(['\r', '\n']).to_string();
+    (fields, trimmed_body)
+}
+
+/// Parses YAML frontmatter from a Markdown file on disk into string key/value pairs.
+pub fn parse_md_frontmatter(md_path: &Path) -> BTreeMap<String, String> {
+    let Ok(bytes) = fs::read(md_path) else {
+        return BTreeMap::new();
+    };
+    let content = String::from_utf8_lossy(&bytes);
+    split_md_frontmatter(&content).0
+}
+
+pub fn build_metadata_videos_list(selected_videos: &[TranscriptVideo]) -> Vec<MetadataVideoRow> {
+    selected_videos
+        .iter()
+        .map(|video| MetadataVideoRow {
+            index: video.index,
+            video_id: video.video_id.clone(),
+            title: video.title.clone(),
+            url: video.url.clone(),
+            upload_date: format_upload_date(video.upload_date.as_deref()),
+        })
+        .collect()
+}
+
+/// JSON schema written to `videos.json` during `metadata_only` runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetadataPayload {
+    pub channel_url: String,
+    pub channel_name: String,
+    pub total_channel_videos: usize,
+    pub total_videos: usize,
+    pub selected_count: usize,
+    pub start_index: Option<usize>,
+    pub end_index: Option<usize>,
+    pub max_videos: Option<usize>,
+    pub generated_at: String,
+    pub videos: Vec<MetadataVideoRow>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_metadata_payload(
+    channel_url: &str,
+    channel_name: &str,
+    total_channel_videos: usize,
+    selected_count: usize,
+    start_index: Option<usize>,
+    end_index: Option<usize>,
+    max_videos: Option<usize>,
+    videos: Vec<MetadataVideoRow>,
+    generated_at: Option<String>,
+) -> MetadataPayload {
+    MetadataPayload {
+        channel_url: channel_url.to_string(),
+        channel_name: channel_name.to_string(),
+        total_channel_videos,
+        total_videos: total_channel_videos,
+        selected_count,
+        start_index,
+        end_index,
+        max_videos,
+        generated_at: generated_at.unwrap_or_else(utc_now),
+        videos,
+    }
+}
+
+pub fn write_videos_json(path: &Path, payload: &MetadataPayload) -> AppResult<()> {
+    atomic_write_json(path, payload)
+}
+
+/// Protects spreadsheet tools against CSV formula injection (`=`, `+`, `-`, `@`).
+pub fn safe_csv_cell(value: &str) -> String {
+    if value.starts_with(['=', '+', '-', '@']) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn escape_csv_field(value: &str) -> String {
+    let safe = safe_csv_cell(value);
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+/// Writes `videos.csv` atomically with strict LF (`\n`) line endings, RFC 4180 escaping,
+/// and CSV formula-injection hardening.
+pub fn write_videos_csv(path: &Path, videos: &[MetadataVideoRow]) -> AppResult<()> {
+    let mut out = String::from("index,id,title,url,upload_date\n");
+    for video in videos {
+        let index_str = video.index.to_string();
+        let row = [
+            escape_csv_field(&index_str),
+            escape_csv_field(&video.video_id),
+            escape_csv_field(&video.title),
+            escape_csv_field(&video.url),
+            escape_csv_field(&video.upload_date),
+        ]
+        .join(",");
+        out.push_str(&row);
+        out.push('\n');
+    }
+    atomic_write_text(path, &out)
+}
+
+/// Indexed existing transcript file pair discovered on disk for resume/repair decisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingTranscriptEntry {
+    pub video_id: String,
+    pub basename: String,
+    pub txt_path: PathBuf,
+    pub md_path: PathBuf,
+    pub index: usize,
+    pub title: String,
+}
+
+/// Indexes existing `.md` transcripts by `video_id` from YAML frontmatter.
+pub fn build_existing_files_index(
+    md_dir: &Path,
+    txt_dir: &Path,
+) -> HashMap<String, ExistingTranscriptEntry> {
+    let mut index = HashMap::new();
+    let Ok(entries) = fs::read_dir(md_dir) else {
+        return index;
+    };
+
+    let mut md_paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    md_paths.sort();
+
+    for md_path in md_paths {
+        let meta = parse_md_frontmatter(&md_path);
+        let Some(video_id) = meta.get("video_id").filter(|id| !id.is_empty()).cloned() else {
+            continue;
+        };
+
+        let Some(basename) = md_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        let txt_path = txt_dir.join(format!("{basename}.txt"));
+        let file_name = md_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let parsed_index = md_index_re()
+            .captures(file_name)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<usize>().ok())
+            .unwrap_or(0);
+        let title = meta
+            .get("title")
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .unwrap_or_else(|| basename.clone());
+
+        index.insert(
+            video_id.clone(),
+            ExistingTranscriptEntry {
+                video_id,
+                basename,
+                txt_path,
+                md_path,
+                index: parsed_index,
+                title,
+            },
+        );
+    }
+
+    index
+}
+
+/// Indexes existing `.txt` transcripts by numeric index prefix for `txt`-only resume.
+pub fn build_existing_txt_index(
+    md_dir: &Path,
+    txt_dir: &Path,
+) -> HashMap<usize, ExistingTranscriptEntry> {
+    let mut index = HashMap::new();
+    let Ok(entries) = fs::read_dir(txt_dir) else {
+        return index;
+    };
+
+    let mut txt_paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("txt"))
+        .collect();
+    txt_paths.sort();
+
+    for txt_path in txt_paths {
+        let file_name = txt_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let Some(caps) = txt_index_re().captures(file_name) else {
+            continue;
+        };
+        let Ok(file_index) = caps[1].parse::<usize>() else {
+            continue;
+        };
+        if index.contains_key(&file_index) {
+            continue;
+        }
+        let Some(basename) = txt_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string)
+        else {
+            continue;
+        };
+        let md_path = md_dir.join(format!("{basename}.md"));
+        index.insert(
+            file_index,
+            ExistingTranscriptEntry {
+                video_id: String::new(),
+                basename: basename.clone(),
+                txt_path,
+                md_path,
+                index: file_index,
+                title: basename,
+            },
+        );
+    }
+
+    index
+}
+
+/// Result of resolving format-aware resume/repair action for one video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVideoAction {
+    pub action: VideoAction,
+    pub txt_path: PathBuf,
+    pub md_path: PathBuf,
+    pub basename: String,
+    pub partial_repair: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_video_action(
+    video_id: &str,
+    proposed_basename: &str,
+    proposed_txt_path: &Path,
+    proposed_md_path: &Path,
+    existing_by_id: &HashMap<String, ExistingTranscriptEntry>,
+    force: bool,
+    output_format: TranscriptOutputFormat,
+    global_index: Option<usize>,
+    existing_by_index: Option<&HashMap<usize, ExistingTranscriptEntry>>,
+) -> ResolvedVideoAction {
+    let mut entry = existing_by_id.get(video_id);
+    if entry.is_none()
+        && output_format == TranscriptOutputFormat::Txt
+        && let (Some(by_idx), Some(g_idx)) = (existing_by_index, global_index)
+    {
+        entry = by_idx.get(&g_idx);
+    }
+
+    let (txt_path, md_path, basename) = match entry {
+        Some(existing) => (
+            existing.txt_path.clone(),
+            existing.md_path.clone(),
+            existing.basename.clone(),
+        ),
+        None => (
+            proposed_txt_path.to_path_buf(),
+            proposed_md_path.to_path_buf(),
+            proposed_basename.to_string(),
+        ),
+    };
+
+    let txt_exists = txt_path.exists();
+    let md_exists = md_path.exists();
+
+    match output_format {
+        TranscriptOutputFormat::Txt => {
+            let action = if !force && txt_exists {
+                VideoAction::Skip
+            } else {
+                VideoAction::Process
+            };
+            ResolvedVideoAction {
+                action,
+                txt_path,
+                md_path,
+                basename,
+                partial_repair: false,
+            }
+        }
+        TranscriptOutputFormat::Md => {
+            let action = if !force && md_exists {
+                VideoAction::Skip
+            } else {
+                VideoAction::Process
+            };
+            ResolvedVideoAction {
+                action,
+                txt_path,
+                md_path,
+                basename,
+                partial_repair: false,
+            }
+        }
+        TranscriptOutputFormat::Both => {
+            if !force && txt_exists && md_exists {
+                ResolvedVideoAction {
+                    action: VideoAction::Skip,
+                    txt_path,
+                    md_path,
+                    basename,
+                    partial_repair: false,
+                }
+            } else if !force && (txt_exists || md_exists) {
+                ResolvedVideoAction {
+                    action: VideoAction::Repair,
+                    txt_path,
+                    md_path,
+                    basename,
+                    partial_repair: true,
+                }
+            } else {
+                ResolvedVideoAction {
+                    action: VideoAction::Process,
+                    txt_path,
+                    md_path,
+                    basename,
+                    partial_repair: false,
+                }
+            }
+        }
+    }
+}
+
+pub fn run_report_filename(
+    start_index: Option<usize>,
+    end_index: Option<usize>,
+    max_videos: Option<usize>,
+    total_channel_videos: usize,
+) -> String {
+    if start_index.is_some() || end_index.is_some() {
+        let start = start_index.unwrap_or(1);
+        let end = end_index.unwrap_or(total_channel_videos);
+        return format!("report_{start:03}_{end:03}.json");
+    }
+    if let Some(max) = max_videos {
+        return format!("report_001_{max:03}.json");
+    }
+    format!("report_001_{total_channel_videos:03}.json")
+}
+
+/// One completed transcript entry discovered on disk for `cumulative_report.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompletedDiskItem {
+    pub index: usize,
+    #[serde(rename = "id")]
+    pub video_id: String,
+    pub title: String,
+    pub url: String,
+    pub upload_date: String,
+    pub basename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txt_file: Option<String>,
+}
+
+pub fn collect_completed_from_disk(
+    md_dir: &Path,
+    txt_dir: &Path,
+    output_format: TranscriptOutputFormat,
+) -> Vec<CompletedDiskItem> {
+    let base_dir = md_dir.parent().unwrap_or(md_dir);
+    let mut items = Vec::new();
+
+    if output_format == TranscriptOutputFormat::Txt {
+        let Ok(entries) = fs::read_dir(txt_dir) else {
+            return items;
+        };
+        for entry in entries.flatten() {
+            let txt_path = entry.path();
+            if !txt_path.is_file() {
+                continue;
+            }
+            let file_name = txt_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let Some(caps) = txt_index_re().captures(file_name) else {
+                continue;
+            };
+            let Ok(file_index) = caps[1].parse::<usize>() else {
+                continue;
+            };
+            let basename = txt_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            items.push(CompletedDiskItem {
+                index: file_index,
+                video_id: String::new(),
+                title: basename.clone(),
+                url: String::new(),
+                upload_date: String::new(),
+                basename,
+                md_file: None,
+                txt_file: Some(relative_path_string(&txt_path, base_dir)),
+            });
+        }
+        items.sort_by_key(|row| row.index);
+        return items;
+    }
+
+    let Ok(entries) = fs::read_dir(md_dir) else {
+        return items;
+    };
+    for entry in entries.flatten() {
+        let md_path = entry.path();
+        if !md_path.is_file() {
+            continue;
+        }
+        let file_name = md_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let Some(caps) = md_index_re().captures(file_name) else {
+            continue;
+        };
+        let Ok(file_index) = caps[1].parse::<usize>() else {
+            continue;
+        };
+        let basename = md_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let txt_path = txt_dir.join(format!("{basename}.txt"));
+        if output_format == TranscriptOutputFormat::Both && !txt_path.exists() {
+            continue;
+        }
+
+        let meta = parse_md_frontmatter(&md_path);
+        items.push(CompletedDiskItem {
+            index: file_index,
+            video_id: meta.get("video_id").cloned().unwrap_or_default(),
+            title: meta
+                .get("title")
+                .filter(|t| !t.is_empty())
+                .cloned()
+                .unwrap_or_else(|| basename.clone()),
+            url: meta.get("url").cloned().unwrap_or_default(),
+            upload_date: meta.get("upload_date").cloned().unwrap_or_default(),
+            basename,
+            md_file: Some(relative_path_string(&md_path, base_dir)),
+            txt_file: (output_format == TranscriptOutputFormat::Both)
+                .then(|| relative_path_string(&txt_path, base_dir)),
+        });
+    }
+
+    items.sort_by_key(|row| row.index);
+    items
+}
+
+/// Cumulative multi-run channel archive report written to `cumulative_report.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CumulativeReport {
+    pub channel_url: String,
+    pub channel_name: String,
+    pub total_channel_videos: usize,
+    pub total_videos: usize,
+    pub output_format: TranscriptOutputFormat,
+    pub timestamps: bool,
+    pub completed_count: usize,
+    pub skipped_count: usize,
+    pub partial_repaired_count: usize,
+    pub run_reports: Vec<String>,
+    pub completed: Vec<CompletedDiskItem>,
+    pub skipped: Vec<Value>,
+    pub last_updated_at: String,
+    pub output_path: String,
+    pub cumulative_report_path: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cumulative_report(
+    base_dir: &Path,
+    channel_url: &str,
+    channel_name: &str,
+    total_channel_videos: usize,
+    md_dir: &Path,
+    txt_dir: &Path,
+    reports_dir: &Path,
+    output_format: TranscriptOutputFormat,
+    timestamps: bool,
+) -> CumulativeReport {
+    let completed = collect_completed_from_disk(md_dir, txt_dir, output_format);
+    let completed_ids: HashSet<String> = completed
+        .iter()
+        .filter(|item| !item.video_id.is_empty())
+        .map(|item| item.video_id.clone())
+        .collect();
+
+    let mut skipped_by_id: HashMap<String, Value> = HashMap::new();
+    let mut partial_repaired_count = 0usize;
+    let mut run_report_files = Vec::new();
+
+    if let Ok(entries) = fs::read_dir(reports_dir) {
+        let mut report_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("report_") && n.ends_with(".json"))
+            })
+            .collect();
+        report_paths.sort();
+
+        for report_path in report_paths {
+            run_report_files.push(relative_path_string(&report_path, base_dir));
+            let Ok(raw) = fs::read_to_string(&report_path) else {
+                continue;
+            };
+            let Ok(run_report) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+
+            if let Some(processed_arr) = run_report.get("processed").and_then(Value::as_array) {
+                partial_repaired_count += processed_arr
+                    .iter()
+                    .filter(|item| {
+                        item.get("partial_repaired")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .count();
+            }
+
+            if let Some(skipped_arr) = run_report.get("skipped").and_then(Value::as_array) {
+                for item in skipped_arr {
+                    let Some(vid) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if completed_ids.contains(vid) {
+                        continue;
+                    }
+                    if item.get("reason").and_then(Value::as_str) == Some("already_exists") {
+                        continue;
+                    }
+                    skipped_by_id.insert(vid.to_string(), item.clone());
+                }
+            }
+        }
+    }
+
+    let mut cumulative_skipped: Vec<Value> = skipped_by_id.into_values().collect();
+    cumulative_skipped.sort_by_key(|row| row.get("index").and_then(Value::as_u64).unwrap_or(0));
+
+    CumulativeReport {
+        channel_url: channel_url.to_string(),
+        channel_name: channel_name.to_string(),
+        total_channel_videos,
+        total_videos: total_channel_videos,
+        output_format,
+        timestamps,
+        completed_count: completed.len(),
+        skipped_count: cumulative_skipped.len(),
+        partial_repaired_count,
+        run_reports: run_report_files,
+        completed,
+        skipped: cumulative_skipped,
+        last_updated_at: utc_now(),
+        output_path: base_dir.to_string_lossy().into_owned(),
+        cumulative_report_path: base_dir
+            .join("cumulative_report.json")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+/// One row collected from disk for `index.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDiskItem {
+    pub index: usize,
+    pub title: String,
+    pub upload_date: String,
+    pub basename: String,
+}
+
+pub fn collect_index_items_from_disk(
+    md_dir: &Path,
+    txt_dir: &Path,
+    output_format: TranscriptOutputFormat,
+) -> Vec<IndexDiskItem> {
+    let mut items = Vec::new();
+
+    if output_format == TranscriptOutputFormat::Txt {
+        let Ok(entries) = fs::read_dir(txt_dir) else {
+            return items;
+        };
+        for entry in entries.flatten() {
+            let txt_path = entry.path();
+            if !txt_path.is_file() {
+                continue;
+            }
+            let file_name = txt_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let Some(caps) = txt_index_re().captures(file_name) else {
+                continue;
+            };
+            let Ok(file_index) = caps[1].parse::<usize>() else {
+                continue;
+            };
+            let basename = txt_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            items.push(IndexDiskItem {
+                index: file_index,
+                title: basename.clone(),
+                upload_date: String::new(),
+                basename,
+            });
+        }
+        items.sort_by_key(|row| row.index);
+        return items;
+    }
+
+    let Ok(entries) = fs::read_dir(md_dir) else {
+        return items;
+    };
+    for entry in entries.flatten() {
+        let md_path = entry.path();
+        if !md_path.is_file() {
+            continue;
+        }
+        let file_name = md_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let Some(caps) = md_index_re().captures(file_name) else {
+            continue;
+        };
+        let Ok(file_index) = caps[1].parse::<usize>() else {
+            continue;
+        };
+        let basename = md_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let meta = parse_md_frontmatter(&md_path);
+        items.push(IndexDiskItem {
+            index: file_index,
+            title: meta
+                .get("title")
+                .filter(|t| !t.is_empty())
+                .cloned()
+                .unwrap_or_else(|| basename.clone()),
+            upload_date: meta.get("upload_date").cloned().unwrap_or_default(),
+            basename,
+        });
+    }
+
+    items.sort_by_key(|row| row.index);
+    items
+}
+
+pub fn write_index_md(
+    path: &Path,
+    channel: &str,
+    index_items: &[IndexDiskItem],
+    output_format: TranscriptOutputFormat,
+) -> AppResult<()> {
+    let (subdir, ext) = if output_format == TranscriptOutputFormat::Txt {
+        ("txt", "txt")
+    } else {
+        ("md", "md")
+    };
+
+    let mut lines = vec![
+        format!("# {} - Transcript Index", md_heading_text(channel)),
+        String::new(),
+        format!("Total transcripts: {}", index_items.len()),
+        String::new(),
+        "| # | Title | Date | File |".to_string(),
+        "|---|-------|------|------|".to_string(),
+    ];
+
+    for item in index_items {
+        let date_raw = if item.upload_date.is_empty() {
+            "-"
+        } else {
+            item.upload_date.as_str()
+        };
+        let date = md_table_cell(date_raw);
+        let title = md_table_cell(&item.title);
+        let file_label = md_table_cell(&format!("{}.{ext}", item.basename));
+        lines.push(format!(
+            "| {:03} | {title} | {date} | [{file_label}]({subdir}/{}.{ext}) |",
+            item.index, item.basename
+        ));
+    }
+    lines.push(String::new());
+    atomic_write_text(path, &lines.join("\n"))
+}
+
+/// Sanitizes a video ID for safe inclusion in a deduplicated filename suffix.
+pub fn sanitize_video_id_for_filename(video_id: &str) -> String {
+    let replaced = video_id_non_word_re().replace_all(video_id, "-");
+    let collapsed = multi_dash_re().replace_all(&replaced, "-");
+    let trimmed = collapsed.trim_matches('-');
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a unique `NNN_slug` basename, appending `_<sanitized_video_id>` on collision.
+pub fn make_basename(
+    index: usize,
+    title: &str,
+    video_id: &str,
+    used_basenames: &mut HashSet<String>,
+) -> String {
+    let mut basename = format!("{index:03}_{}", slugify(title, 80));
+    if used_basenames.contains(&basename) {
+        basename = format!("{basename}_{}", sanitize_video_id_for_filename(video_id));
+    }
+    used_basenames.insert(basename.clone());
+    basename
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkipReasonCounts {
+    pub existing_count: usize,
+    pub error_count: usize,
+    pub other_skipped_count: usize,
+}
+
+pub fn count_skip_reasons(skipped: &[TranscriptSkippedItem]) -> SkipReasonCounts {
+    let mut counts = SkipReasonCounts::default();
+    for item in skipped {
+        match item.reason.as_str() {
+            "already_exists" => counts.existing_count += 1,
+            "error" => counts.error_count += 1,
+            _ => counts.other_skipped_count += 1,
+        }
+    }
+    counts
+}
+
+pub fn count_partial_repaired(processed: &[TranscriptProcessedItem]) -> usize {
+    processed
+        .iter()
+        .filter(|item| item.partial_repaired)
+        .count()
+}
+
+pub fn should_write_progress(
+    position: usize,
+    progress_interval: u32,
+    is_last: bool,
+    on_error: bool,
+) -> bool {
+    if on_error || is_last || position == 1 {
+        return true;
+    }
+    let interval = usize::try_from(progress_interval.max(1)).unwrap_or(1);
+    position.is_multiple_of(interval)
+}
+
+/// Checkpoint payload written to `progress.json` during a run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProgressSnapshot {
+    pub channel_url: String,
+    pub channel_name: String,
+    pub total_channel_videos: usize,
+    pub total_videos: usize,
+    pub run_videos: usize,
+    pub start_index: Option<usize>,
+    pub end_index: Option<usize>,
+    pub max_videos: Option<usize>,
+    pub forced: bool,
+    pub manual_only: bool,
+    pub retries: u32,
+    pub run_started_at: String,
+    pub last_updated_at: String,
+    pub last_global_index: Option<usize>,
+    pub processed_count: usize,
+    pub skipped_count: usize,
+    pub existing_count: usize,
+    pub partial_repaired_count: usize,
+    pub error_count: usize,
+    pub other_skipped_count: usize,
+    pub processed: Vec<TranscriptProcessedItem>,
+    pub skipped: Vec<TranscriptSkippedItem>,
+    pub auto_fallback: bool,
+    pub languages: Vec<String>,
+    pub keep_cues: bool,
+    pub output_format: TranscriptOutputFormat,
+    pub timestamps: bool,
+    pub metadata_only: bool,
+    pub progress_interval: u32,
+}
+
+pub fn save_progress(progress_path: &Path, snapshot: &ProgressSnapshot) -> AppResult<()> {
+    atomic_write_json(progress_path, snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn normalize_channel_url_appends_videos_preserves_query_and_skips_watch_or_tabs() {
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/@foo?x=1"),
+            "https://www.youtube.com/@foo/videos?x=1"
+        );
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/@foo/"),
+            "https://www.youtube.com/@foo/videos"
+        );
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/channel/UC12345"),
+            "https://www.youtube.com/channel/UC12345/videos"
+        );
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/@foo/shorts"),
+            "https://www.youtube.com/@foo/shorts"
+        );
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/watch?v=abc123/"),
+            "https://www.youtube.com/watch?v=abc123"
+        );
+        assert_eq!(
+            normalize_channel_url("https://www.youtube.com/playlist?list=PL123/"),
+            "https://www.youtube.com/playlist?list=PL123"
+        );
+        assert_eq!(normalize_channel_url("   "), "");
+    }
+
+    #[test]
+    fn slugify_matches_nfkd_ascii_rules_and_fallback() {
+        assert_eq!(slugify("Phase 6 Channel", 80), "phase-6-channel");
+        assert_eq!(slugify("Café & Şehir Turu!", 80), "cafe-sehir-turu");
+        assert_eq!(slugify("   !!!   ", 80), "untitled");
+        assert_eq!(slugify("a---b   c", 80), "a-b-c");
+        assert_eq!(slugify("hello-world-extra", 11), "hello-world");
+    }
+
+    #[test]
+    fn format_upload_date_handles_valid_missing_and_non_ascii() {
+        assert_eq!(format_upload_date(Some("20260607")), "2026-06-07");
+        assert_eq!(format_upload_date(Some("2026")), "");
+        assert_eq!(format_upload_date(Some("ğüşı")), ""); // 8 UTF-8 bytes, non-ASCII
+        assert_eq!(format_upload_date(None), "");
+    }
+
+    #[test]
+    fn md_heading_and_frontmatter_and_table_escaping_match_legacy_parity() {
+        let content = build_md_content(
+            "Bad\nTitle <b>bold</b>",
+            "https://example.com",
+            "2026-06-07",
+            "Channel",
+            "vid1",
+            "Hello",
+            false,
+        );
+        let heading_lines: Vec<&str> = content.lines().filter(|l| l.starts_with("# ")).collect();
+        assert_eq!(heading_lines, vec!["# Bad Title &lt;b&gt;bold&lt;/b&gt;"]);
+        assert!(!content.contains("timestamps:"));
+
+        let ts_content = build_md_content(
+            "Normal",
+            "https://example.com",
+            "2026-06-07",
+            "Channel",
+            "vid1",
+            "[00:00:01] Hello",
+            true,
+        );
+        assert!(ts_content.contains("timestamps: true"));
+
+        assert_eq!(md_table_cell("Video | One\nLine2"), "Video \\| One Line2");
+
+        // Frontmatter string normalization (Phase 9 parity)
+        let dir = tempdir().expect("tempdir");
+        let md_path = dir.path().join("001_test.md");
+        fs::write(
+            &md_path,
+            "---\nvideo_id: abc123\ntimestamps: true\nyear: 2024\n---\n\n# Example\n",
+        )
+        .expect("write md");
+        let meta = parse_md_frontmatter(&md_path);
+        assert_eq!(meta.get("video_id").map(String::as_str), Some("abc123"));
+        assert_eq!(meta.get("timestamps").map(String::as_str), Some("true"));
+        assert_eq!(meta.get("year").map(String::as_str), Some("2024"));
+    }
+
+    #[test]
+    fn videos_csv_uses_lf_only_and_sanitizes_formulas() {
+        let dir = tempdir().expect("tempdir");
+        let csv_path = dir.path().join("videos.csv");
+        write_videos_csv(
+            &csv_path,
+            &[
+                MetadataVideoRow {
+                    index: 1,
+                    video_id: "=cmd".to_string(),
+                    title: r#"=HYPERLINK("http://evil.example","click")"#.to_string(),
+                    url: "https://www.youtube.com/watch?v=vid1".to_string(),
+                    upload_date: "2026-01-01".to_string(),
+                },
+                MetadataVideoRow {
+                    index: 2,
+                    video_id: "vid2".to_string(),
+                    title: "+title".to_string(),
+                    url: "https://example.com".to_string(),
+                    upload_date: "-neg".to_string(),
+                },
+            ],
+        )
+        .expect("write csv");
+
+        let raw = fs::read(&csv_path).expect("read bytes");
+        assert!(!raw.windows(2).any(|w| w == b"\r\n"));
+        assert_eq!(raw.iter().filter(|&&b| b == b'\n').count(), 3);
+
+        let text = String::from_utf8(raw).expect("utf8");
+        assert!(!text.ends_with("\n\n"));
+        assert!(text.contains(r#"1,'=cmd,"'=HYPERLINK(""http://evil.example"",""click"")",https://www.youtube.com/watch?v=vid1,2026-01-01"#));
+        assert!(text.contains("2,vid2,'+title,https://example.com,'-neg"));
+    }
+
+    #[test]
+    fn video_id_sanitization_and_duplicate_basename() {
+        assert_eq!(sanitize_video_id_for_filename("abc/def"), "abc-def");
+        assert_eq!(sanitize_video_id_for_filename("///"), "unknown");
+
+        let mut used = HashSet::from(["001_same-title".to_string()]);
+        let basename = make_basename(1, "Same Title", "abc/def", &mut used);
+        assert_eq!(basename, "001_same-title_abc-def");
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_file_and_cleans_temp_files() {
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("out.txt");
+        fs::write(&target, "original\n").expect("write original");
+
+        let before: HashSet<String> = fs::read_dir(dir.path())
+            .expect("readdir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+
+        let err = atomic_write_text_with_replacer(&target, "updated\n", |_src, _dst| {
+            Err(std::io::Error::other("simulated replace failure"))
+        })
+        .expect_err("replace failure must propagate");
+        assert_eq!(err.code(), "IO_ERROR");
+
+        let after: HashSet<String> = fs::read_dir(dir.path())
+            .expect("readdir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(fs::read_to_string(&target).expect("read"), "original\n");
+    }
+
+    #[test]
+    fn should_write_progress_interval_logic() {
+        assert!(should_write_progress(1, 10, false, false));
+        assert!(should_write_progress(10, 10, false, false));
+        assert!(!should_write_progress(5, 10, false, false));
+        assert!(should_write_progress(25, 10, true, false));
+        assert!(should_write_progress(5, 10, false, true));
+    }
+
+    #[test]
+    fn is_retryable_error_distinguishes_fatal_and_transient_errors() {
+        assert!(!is_retryable_error(&AppError::Cancelled));
+        assert!(!is_retryable_error(&AppError::CookieDbLocked {
+            browser: "chrome".into(),
+            detail: "locked".into()
+        }));
+        assert!(!is_retryable_error(&AppError::Validation("bad".into())));
+        assert!(!is_retryable_error(&AppError::ToolMissing {
+            tool: "yt-dlp".into(),
+            detail: "missing".into()
+        }));
+        assert!(!is_retryable_error(&AppError::Internal("bug".into())));
+
+        assert!(is_retryable_error(&AppError::Process("transient".into())));
+        assert!(is_retryable_error(&AppError::Network("timeout".into())));
+        assert!(is_retryable_error(&AppError::Io(std::io::Error::other(
+            "temp io"
+        ))));
+    }
+}

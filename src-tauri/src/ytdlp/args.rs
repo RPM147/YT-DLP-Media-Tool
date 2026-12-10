@@ -380,7 +380,7 @@ fn validate_playlist_items(raw: &str) -> AppResult<Option<String>> {
     Ok(Some(compact))
 }
 
-fn push_flag_value(args: &mut Vec<String>, flag: &str, value: String) {
+pub(crate) fn push_flag_value(args: &mut Vec<String>, flag: &str, value: String) {
     if value.starts_with('-') {
         args.push(format!("{flag}={value}"));
     } else {
@@ -389,7 +389,7 @@ fn push_flag_value(args: &mut Vec<String>, flag: &str, value: String) {
     }
 }
 
-fn append_runtime_args(args: &mut Vec<String>, runtime: &YtDlpRuntimePaths) {
+pub(crate) fn append_runtime_args(args: &mut Vec<String>, runtime: &YtDlpRuntimePaths) {
     if let Some(ffmpeg) = &runtime.ffmpeg_location {
         let s = ffmpeg.to_string_lossy();
         if !s.trim().is_empty() {
@@ -406,7 +406,10 @@ fn append_runtime_args(args: &mut Vec<String>, runtime: &YtDlpRuntimePaths) {
     }
 }
 
-fn append_cookie_args(args: &mut Vec<String>, cookie_source: &CookieSource) -> AppResult<()> {
+pub(crate) fn append_cookie_args(
+    args: &mut Vec<String>,
+    cookie_source: &CookieSource,
+) -> AppResult<()> {
     match cookie_source {
         CookieSource::None => Ok(()),
         CookieSource::Browser { browser, profile } => {

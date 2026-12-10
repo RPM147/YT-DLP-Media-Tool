@@ -5,6 +5,7 @@ pub mod process;
 pub mod queue;
 pub mod storage;
 pub mod tools;
+pub mod transcripts;
 pub mod tray;
 pub mod ytdlp;
 
@@ -27,6 +28,7 @@ use crate::tools::updater::{
     ToolInstallResult, build_http_client, install_or_update_official_tool,
 };
 use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools, require_tool};
+use crate::transcripts::TranscriptQueueManager;
 use crate::tray::{
     NoopOsSink, OsIntegrationSink, TauriOsSink, format_single_download_notification,
 };
@@ -68,6 +70,7 @@ pub struct AppState {
     os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     is_quitting: Arc<AtomicBool>,
     pub queue: Arc<QueueManager>,
+    pub transcript_queue: Arc<TranscriptQueueManager>,
 }
 
 impl AppState {
@@ -95,6 +98,12 @@ impl AppState {
             active_downloads.clone(),
             Arc::clone(&os_sink),
         );
+        let transcript_queue = TranscriptQueueManager::new(
+            db.clone(),
+            Arc::clone(&settings_shared),
+            managed_bin_dir.clone(),
+            Arc::clone(&os_sink),
+        );
 
         Ok(Self {
             data_dir,
@@ -107,6 +116,7 @@ impl AppState {
             os_sink,
             is_quitting: Arc::new(AtomicBool::new(false)),
             queue,
+            transcript_queue,
         })
     }
 
@@ -134,6 +144,7 @@ impl AppState {
 
     pub fn cancel_all_background_work(&self) {
         self.queue.cancel_all_nonblocking();
+        self.transcript_queue.cancel_all_nonblocking();
         let _ = self.active_downloads.cancel_all();
     }
 
@@ -403,6 +414,27 @@ pub fn run() {
             commands::queue::get_queue_schedule,
             commands::player::resolve_player_preview,
             commands::player::launch_ffplay,
+            commands::transcripts::run_transcript,
+            commands::transcripts::cancel_transcript_run,
+            commands::transcripts::list_transcript_queue,
+            commands::transcripts::get_transcript_queue_snapshot,
+            commands::transcripts::add_transcript_queue_item,
+            commands::transcripts::add_transcript_queue_items,
+            commands::transcripts::remove_transcript_queue_item,
+            commands::transcripts::clear_transcript_queue,
+            commands::transcripts::reorder_transcript_queue,
+            commands::transcripts::retry_transcript_queue_item,
+            commands::transcripts::retry_failed_transcript_queue_items,
+            commands::transcripts::start_transcript_queue,
+            commands::transcripts::stop_transcript_queue,
+            commands::transcripts::cancel_transcript_queue_item,
+            commands::transcripts::subscribe_transcript_events,
+            commands::transcripts::list_transcript_jobs,
+            commands::transcripts::delete_transcript_job,
+            commands::transcripts::clear_transcript_jobs,
+            commands::transcripts::list_transcript_files,
+            commands::transcripts::read_transcript_preview,
+            commands::transcripts::search_transcripts,
         ])
         .build(tauri::generate_context!())
         .expect("error while building RPM's Media Tool");
@@ -1593,5 +1625,390 @@ mod tests {
         let notifs = sink.notifications.lock().expect("lock");
         assert_eq!(notifs.len(), 1);
         assert_eq!(notifs[0].1, "İndirme tamamlandı: Notify Video");
+    }
+
+    #[test]
+    fn tauri_ipc_router_executes_all_phase4_transcript_commands_end_to_end() {
+        use crate::transcripts::{
+            TranscriptDirectorySearchResult, TranscriptJobRecord, TranscriptOutputFormat,
+            TranscriptPreviewFile, TranscriptPreviewResult, TranscriptQueueItem,
+            TranscriptQueueSnapshot, TranscriptQueueStatus, TranscriptQueueSummary,
+            TranscriptReport, TranscriptRequest,
+        };
+
+        let data = tempdir().expect("data dir");
+        let work = tempdir().expect("work dir");
+        let out_dir = work.path().join("transcripts");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        let list_payload = work.path().join("t_list.json");
+        fs::write(
+            &list_payload,
+            r#"{"channel":"IPC Transcript Channel","entries":[{"id":"tv1","title":"IPC Episode One","url":"tv1","upload_date":"20260701"}]}"#,
+        )
+        .expect("write list payload");
+
+        let meta_payload = work.path().join("t_meta.json");
+        fs::write(
+            &meta_payload,
+            r#"{"id":"tv1","title":"IPC Episode One","channel":"IPC Transcript Channel","upload_date":"20260701","subtitles":{"en":[{"ext":"vtt"}]},"automatic_captions":{}}"#,
+        )
+        .expect("write meta payload");
+
+        let vtt_payload = work.path().join("t_sub.vtt");
+        fs::write(
+            &vtt_payload,
+            "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nWelcome to IPC Rust archiving\n\n00:00:04.000 --> 00:00:06.000\nİstanbul searchable phrase\n",
+        )
+        .expect("write vtt payload");
+
+        #[cfg(windows)]
+        let stub_path = {
+            let p = work.path().join("stub_transcript_ipc.cmd");
+            let script = format!(
+                "@echo off\r\n\
+                 set MODE=meta\r\n\
+                 set OUTTMPL=\r\n\
+                 :loop\r\n\
+                 if \"%~1\"==\"\" goto run\r\n\
+                 if \"%~1\"==\"--flat-playlist\" set MODE=list\r\n\
+                 if \"%~1\"==\"--write-subs\" set MODE=sub\r\n\
+                 if \"%~1\"==\"--write-auto-subs\" set MODE=sub\r\n\
+                 if \"%~1\"==\"-o\" (\r\n\
+                   set \"OUTTMPL=%~2\"\r\n\
+                   shift\r\n\
+                 )\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :run\r\n\
+                 if \"%MODE%\"==\"list\" (type \"{}\" & exit /b 0)\r\n\
+                 if \"%MODE%\"==\"meta\" (type \"{}\" & exit /b 0)\r\n\
+                 for %%I in (\"%OUTTMPL%\") do set \"OUTDIR=%%~dpI\"\r\n\
+                 copy /y \"{}\" \"%OUTDIR%tv1.en.vtt\" >nul\r\n\
+                 exit /b 0\r\n",
+                list_payload.display(),
+                meta_payload.display(),
+                vtt_payload.display()
+            );
+            fs::write(&p, script).expect("write stub cmd");
+            p
+        };
+        #[cfg(unix)]
+        let stub_path = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = work.path().join("stub_transcript_ipc.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *--flat-playlist*) cat '{}' ; exit 0 ;;\n\
+                   *--write-subs*|*--write-auto-subs*)\n\
+                     outdir=\"\"\n\
+                     while [ $# -gt 0 ]; do\n\
+                       if [ \"$1\" = \"-o\" ]; then outdir=$(dirname \"$2\"); shift; fi\n\
+                       shift\n\
+                     done\n\
+                     cp '{}' \"$outdir/tv1.en.vtt\"\n\
+                     exit 0 ;;\n\
+                   *) cat '{}' ; exit 0 ;;\n\
+                 esac\n",
+                list_payload.display(),
+                vtt_payload.display(),
+                meta_payload.display()
+            );
+            fs::write(&p, script).expect("write stub sh");
+            let mut perms = fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).expect("chmod");
+            p
+        };
+
+        let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
+        let mut settings = state.get_settings().expect("get settings");
+        settings.transcript_output_path = out_dir.to_string_lossy().into_owned();
+        settings.transcript_delay = 0.0;
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, stub_path.to_string_lossy().into_owned());
+        state.save_settings(settings).expect("save settings");
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::transcripts::run_transcript,
+                commands::transcripts::cancel_transcript_run,
+                commands::transcripts::list_transcript_queue,
+                commands::transcripts::get_transcript_queue_snapshot,
+                commands::transcripts::add_transcript_queue_item,
+                commands::transcripts::add_transcript_queue_items,
+                commands::transcripts::remove_transcript_queue_item,
+                commands::transcripts::clear_transcript_queue,
+                commands::transcripts::reorder_transcript_queue,
+                commands::transcripts::retry_transcript_queue_item,
+                commands::transcripts::retry_failed_transcript_queue_items,
+                commands::transcripts::start_transcript_queue,
+                commands::transcripts::stop_transcript_queue,
+                commands::transcripts::cancel_transcript_queue_item,
+                commands::transcripts::subscribe_transcript_events,
+                commands::transcripts::list_transcript_jobs,
+                commands::transcripts::delete_transcript_job,
+                commands::transcripts::clear_transcript_jobs,
+                commands::transcripts::list_transcript_files,
+                commands::transcripts::read_transcript_preview,
+                commands::transcripts::search_transcripts,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock tauri app");
+
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        let invoke_cmd = |cmd: &str, body: serde_json::Value| {
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "http://tauri.localhost".parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+        };
+
+        // 1. cancel_transcript_run on unknown ID returns false
+        let cancelled: bool = invoke_cmd(
+            "cancel_transcript_run",
+            serde_json::json!({ "jobId": "missing" }),
+        )
+        .expect("cancel_transcript_run")
+        .deserialize()
+        .expect("bool");
+        assert!(!cancelled);
+
+        // 2. run_transcript standalone with timestamps=true
+        let single_req = TranscriptRequest {
+            url: "https://www.youtube.com/@ipcchannel".into(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            languages: vec!["en".into()],
+            output_format: TranscriptOutputFormat::Both,
+            timestamps: true,
+            delay: 0.0,
+            ..Default::default()
+        };
+        let single_report: TranscriptReport = invoke_cmd(
+            "run_transcript",
+            serde_json::json!({
+                "request": single_req,
+                "onEvent": "__CHANNEL__:71"
+            }),
+        )
+        .expect("run_transcript")
+        .deserialize()
+        .expect("TranscriptReport");
+        assert_eq!(single_report.processed_count, Some(1));
+        assert_eq!(single_report.channel_name, "IPC Transcript Channel");
+
+        // 3. list_transcript_files / read_transcript_preview / search_transcripts
+        let files: Vec<TranscriptPreviewFile> = invoke_cmd(
+            "list_transcript_files",
+            serde_json::json!({ "rootDir": out_dir.to_string_lossy().into_owned() }),
+        )
+        .expect("list_transcript_files")
+        .deserialize()
+        .expect("files");
+        assert_eq!(files.len(), 2); // md + txt
+
+        let md_entry = files.iter().find(|f| f.format == "md").expect("md entry");
+        let preview: TranscriptPreviewResult = invoke_cmd(
+            "read_transcript_preview",
+            serde_json::json!({
+                "filePath": md_entry.path,
+                "rootDir": out_dir.to_string_lossy().into_owned(),
+                "query": "istanbul",
+                "caseSensitive": false
+            }),
+        )
+        .expect("read_transcript_preview")
+        .deserialize()
+        .expect("preview");
+        assert_eq!(preview.total_matches, 1);
+        assert!(
+            preview
+                .body
+                .contains("[00:00:01] Welcome to IPC Rust archiving")
+        );
+
+        let search_res: TranscriptDirectorySearchResult = invoke_cmd(
+            "search_transcripts",
+            serde_json::json!({
+                "rootDir": out_dir.to_string_lossy().into_owned(),
+                "query": "rust archiving",
+                "formatFilter": "txt"
+            }),
+        )
+        .expect("search_transcripts")
+        .deserialize()
+        .expect("search res");
+        assert_eq!(search_res.files_scanned, 1);
+        assert_eq!(search_res.total_matches, 1);
+
+        // 4. subscribe_transcript_events + queue CRUD (add, batch add, reorder, cancel, retry, start, stop, clear)
+        let init_snap: TranscriptQueueSnapshot = invoke_cmd(
+            "subscribe_transcript_events",
+            serde_json::json!({ "onEvent": "__CHANNEL__:72" }),
+        )
+        .expect("subscribe_transcript_events")
+        .deserialize()
+        .expect("snapshot");
+        assert_eq!(init_snap.recent_jobs.len(), 1);
+
+        let q1: TranscriptQueueItem = invoke_cmd(
+            "add_transcript_queue_item",
+            serde_json::json!({ "request": { "url": "https://www.youtube.com/@q1" } }),
+        )
+        .expect("add_transcript_queue_item")
+        .deserialize()
+        .expect("q1");
+
+        let q_batch: Vec<TranscriptQueueItem> = invoke_cmd(
+            "add_transcript_queue_items",
+            serde_json::json!({
+                "requests": [
+                    { "url": "https://www.youtube.com/@q2" },
+                    { "url": "https://www.youtube.com/@q3" }
+                ]
+            }),
+        )
+        .expect("add_transcript_queue_items")
+        .deserialize()
+        .expect("q_batch");
+        assert_eq!(q_batch.len(), 2);
+
+        let listed: Vec<TranscriptQueueItem> =
+            invoke_cmd("list_transcript_queue", serde_json::json!({}))
+                .expect("list_transcript_queue")
+                .deserialize()
+                .expect("listed");
+        assert_eq!(listed.len(), 3);
+
+        // Reorder puts q3 first
+        let reordered: Vec<TranscriptQueueItem> = invoke_cmd(
+            "reorder_transcript_queue",
+            serde_json::json!({ "orderedIds": [q_batch[1].id, q1.id, q_batch[0].id] }),
+        )
+        .expect("reorder_transcript_queue")
+        .deserialize()
+        .expect("reordered");
+        assert_eq!(reordered[0].id, q_batch[1].id);
+
+        // Cancel q1 while queued, then retry it back to queued; cancel q2 then retry_failed
+        let c1: bool = invoke_cmd(
+            "cancel_transcript_queue_item",
+            serde_json::json!({ "itemId": q1.id }),
+        )
+        .expect("cancel_transcript_queue_item")
+        .deserialize()
+        .expect("bool");
+        assert!(c1);
+
+        let retried_q1: TranscriptQueueItem = invoke_cmd(
+            "retry_transcript_queue_item",
+            serde_json::json!({ "itemId": q1.id }),
+        )
+        .expect("retry_transcript_queue_item")
+        .deserialize()
+        .expect("retried");
+        assert_eq!(retried_q1.status, TranscriptQueueStatus::Queued);
+
+        let _: bool = invoke_cmd(
+            "cancel_transcript_queue_item",
+            serde_json::json!({ "itemId": q_batch[0].id }),
+        )
+        .expect("cancel q2")
+        .deserialize()
+        .expect("bool");
+        let reset_count: usize =
+            invoke_cmd("retry_failed_transcript_queue_items", serde_json::json!({}))
+                .expect("retry_failed")
+                .deserialize()
+                .expect("usize");
+        assert_eq!(reset_count, 1);
+
+        // Remove q3 so 2 items remain, then start_transcript_queue and wait for completion
+        let removed: bool = invoke_cmd(
+            "remove_transcript_queue_item",
+            serde_json::json!({ "itemId": q_batch[1].id }),
+        )
+        .expect("remove_transcript_queue_item")
+        .deserialize()
+        .expect("bool");
+        assert!(removed);
+
+        let start_summary: TranscriptQueueSummary =
+            invoke_cmd("start_transcript_queue", serde_json::json!({}))
+                .expect("start_transcript_queue")
+                .deserialize()
+                .expect("summary");
+        assert_eq!(start_summary.total, 2);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let snap: TranscriptQueueSnapshot =
+                invoke_cmd("get_transcript_queue_snapshot", serde_json::json!({}))
+                    .expect("get_transcript_queue_snapshot")
+                    .deserialize()
+                    .expect("snap");
+            if !snap.summary.running && snap.summary.done == 2 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "transcript queue did not finish in time: {snap:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let stopped: usize = invoke_cmd("stop_transcript_queue", serde_json::json!({}))
+            .expect("stop_transcript_queue")
+            .deserialize()
+            .expect("usize");
+        assert_eq!(stopped, 0);
+
+        let cleared_q: usize = invoke_cmd(
+            "clear_transcript_queue",
+            serde_json::json!({ "onlyFinished": true }),
+        )
+        .expect("clear_transcript_queue")
+        .deserialize()
+        .expect("usize");
+        assert_eq!(cleared_q, 2);
+
+        // 5. list_transcript_jobs / delete_transcript_job / clear_transcript_jobs
+        let jobs: Vec<TranscriptJobRecord> = invoke_cmd(
+            "list_transcript_jobs",
+            serde_json::json!({ "query": "IPC Transcript", "limit": 20 }),
+        )
+        .expect("list_transcript_jobs")
+        .deserialize()
+        .expect("jobs");
+        assert_eq!(jobs.len(), 3); // 1 single + 2 queued
+
+        let del_job: bool = invoke_cmd(
+            "delete_transcript_job",
+            serde_json::json!({ "jobId": jobs[0].id }),
+        )
+        .expect("delete_transcript_job")
+        .deserialize()
+        .expect("bool");
+        assert!(del_job);
+
+        let cleared_jobs: usize = invoke_cmd("clear_transcript_jobs", serde_json::json!({}))
+            .expect("clear_transcript_jobs")
+            .deserialize()
+            .expect("usize");
+        assert_eq!(cleared_jobs, 2);
     }
 }

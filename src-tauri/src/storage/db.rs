@@ -810,28 +810,309 @@ impl Database {
         })
     }
 
+    pub fn append_transcript_queue_item(
+        &self,
+        url: &str,
+        request_json: &str,
+        status: &str,
+    ) -> AppResult<TranscriptQueueRecord> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sort_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM transcript_queue",
+            [],
+            |row| row.get(0),
+        )?;
+        let id = Uuid::new_v4().to_string();
+        let now = now_utc_iso();
+        tx.execute(
+            "INSERT INTO transcript_queue
+                (id, url, request_json, status, error_msg, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
+            params![id, url, request_json, status, sort_order, now, now],
+        )?;
+        tx.commit()?;
+        Ok(TranscriptQueueRecord {
+            id,
+            url: url.to_string(),
+            request_json: request_json.to_string(),
+            status: status.to_string(),
+            error_msg: None,
+            sort_order,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_transcript_queue_item(&self, id: &str) -> AppResult<Option<TranscriptQueueRecord>> {
+        let conn = self.lock_conn()?;
+        let item = conn
+            .query_row(
+                "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
+                 FROM transcript_queue
+                 WHERE id = ?1",
+                params![id],
+                map_transcript_queue_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
     pub fn list_transcript_queue_items(&self) -> AppResult<Vec<TranscriptQueueRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
              FROM transcript_queue
-             ORDER BY sort_order ASC, created_at ASC",
+             ORDER BY sort_order ASC, created_at ASC, rowid ASC",
         )?;
         let items = stmt
-            .query_map([], |row| {
-                Ok(TranscriptQueueRecord {
-                    id: row.get(0)?,
-                    url: row.get(1)?,
-                    request_json: row.get(2)?,
-                    status: row.get(3)?,
-                    error_msg: row.get(4)?,
-                    sort_order: row.get(5)?,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                })
-            })?
+            .query_map([], map_transcript_queue_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
+    }
+
+    pub fn has_queued_transcript_items(&self) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM transcript_queue WHERE status = 'queued')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn claim_next_queued_transcript_item(&self) -> AppResult<Option<TranscriptQueueRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = tx
+            .query_row(
+                "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
+                 FROM transcript_queue
+                 WHERE status = 'queued'
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC
+                 LIMIT 1",
+                [],
+                map_transcript_queue_row,
+            )
+            .optional()?;
+
+        let Some(mut item) = next else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let now = now_utc_iso();
+        tx.execute(
+            "UPDATE transcript_queue
+             SET status = 'running', error_msg = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![item.id, now],
+        )?;
+        tx.commit()?;
+
+        item.status = "running".to_string();
+        item.error_msg = None;
+        item.updated_at = now;
+        Ok(Some(item))
+    }
+
+    pub fn update_transcript_queue_item_status(
+        &self,
+        id: &str,
+        status: &str,
+        error_msg: Option<&str>,
+    ) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let now = now_utc_iso();
+        let changed = conn.execute(
+            "UPDATE transcript_queue
+             SET status = ?2, error_msg = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, status, error_msg, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn cancel_queued_transcript_item_if_queued(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let now = now_utc_iso();
+        let changed = conn.execute(
+            "UPDATE transcript_queue
+             SET status = 'cancelled', error_msg = NULL, updated_at = ?2
+             WHERE id = ?1 AND status = 'queued'",
+            params![id, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn retry_transcript_queue_item_atomic(&self, id: &str) -> AppResult<TranscriptQueueRecord> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
+                 FROM transcript_queue
+                 WHERE id = ?1",
+                params![id],
+                map_transcript_queue_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                AppError::Validation(format!("Transcript queue item not found: '{id}'"))
+            })?;
+
+        let status_lower = existing.status.trim().to_ascii_lowercase();
+        if status_lower == "running" {
+            return Err(AppError::Validation(
+                "Cannot retry a transcript queue item that is currently running".to_string(),
+            ));
+        }
+
+        let now = now_utc_iso();
+        tx.execute(
+            "UPDATE transcript_queue
+             SET status = 'queued', error_msg = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        tx.commit()?;
+
+        Ok(TranscriptQueueRecord {
+            status: "queued".to_string(),
+            error_msg: None,
+            updated_at: now,
+            ..existing
+        })
+    }
+
+    pub fn reset_failed_transcript_queue_items(&self) -> AppResult<Vec<TranscriptQueueRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<TranscriptQueueRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
+                 FROM transcript_queue
+                 WHERE status IN ('error', 'cancelled')
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], map_transcript_queue_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let now = now_utc_iso();
+        if !targets.is_empty() {
+            tx.execute(
+                "UPDATE transcript_queue
+                 SET status = 'queued', error_msg = NULL, updated_at = ?1
+                 WHERE status IN ('error', 'cancelled')",
+                params![now],
+            )?;
+        }
+        tx.commit()?;
+
+        let updated = targets
+            .into_iter()
+            .map(|mut rec| {
+                rec.status = "queued".to_string();
+                rec.error_msg = None;
+                rec.updated_at = now.clone();
+                rec
+            })
+            .collect();
+        Ok(updated)
+    }
+
+    pub fn delete_transcript_queue_item(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute("DELETE FROM transcript_queue WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_transcript_queue_items_returning_ids(
+        &self,
+        only_finished: bool,
+    ) -> AppResult<Vec<String>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed_ids: Vec<String> = if only_finished {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM transcript_queue WHERE status IN ('done', 'error', 'cancelled')",
+            )?;
+            let mapped = stmt.query_map([], |row| row.get(0))?;
+            mapped.collect::<Result<Vec<String>, _>>()?
+        } else {
+            let mut stmt = tx.prepare("SELECT id FROM transcript_queue")?;
+            let mapped = stmt.query_map([], |row| row.get(0))?;
+            mapped.collect::<Result<Vec<String>, _>>()?
+        };
+
+        if !removed_ids.is_empty() {
+            if only_finished {
+                tx.execute(
+                    "DELETE FROM transcript_queue WHERE status IN ('done', 'error', 'cancelled')",
+                    [],
+                )?;
+            } else {
+                tx.execute("DELETE FROM transcript_queue", [])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed_ids)
+    }
+
+    pub fn reorder_transcript_queue_items(
+        &self,
+        ordered_ids: &[String],
+    ) -> AppResult<Vec<TranscriptQueueRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Vec<TranscriptQueueRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
+                 FROM transcript_queue
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], map_transcript_queue_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let existing_set: std::collections::HashSet<&str> =
+            existing.iter().map(|item| item.id.as_str()).collect();
+        let mut final_order: Vec<String> = Vec::with_capacity(existing.len());
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+        for id in ordered_ids {
+            if existing_set.contains(id.as_str()) && seen.insert(id.as_str()) {
+                final_order.push(id.clone());
+            }
+        }
+        for item in &existing {
+            if seen.insert(item.id.as_str()) {
+                final_order.push(item.id.clone());
+            }
+        }
+
+        let now = now_utc_iso();
+        for (idx, id) in final_order.iter().enumerate() {
+            tx.execute(
+                "UPDATE transcript_queue SET sort_order = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, idx as i64, now],
+            )?;
+        }
+
+        let reordered: Vec<TranscriptQueueRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
+                 FROM transcript_queue
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], map_transcript_queue_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.commit()?;
+        Ok(reordered)
     }
 
     pub fn recover_interrupted_transcript_queue(&self) -> AppResult<usize> {
@@ -839,7 +1120,7 @@ impl Database {
         let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE transcript_queue
-             SET status = 'queued', updated_at = ?1
+             SET status = 'queued', error_msg = NULL, updated_at = ?1
              WHERE status = 'running'",
             params![now],
         )?;
@@ -874,36 +1155,58 @@ impl Database {
     }
 
     pub fn list_transcript_jobs(&self, limit: Option<u32>) -> AppResult<Vec<TranscriptJobRecord>> {
+        self.list_transcript_jobs_filtered(None, limit)
+    }
+
+    pub fn list_transcript_jobs_filtered(
+        &self,
+        query: Option<&str>,
+        limit: Option<u32>,
+    ) -> AppResult<Vec<TranscriptJobRecord>> {
         let conn = self.lock_conn()?;
         let effective_limit = i64::from(limit.unwrap_or(100).clamp(1, 5_000));
-        let mut stmt = conn.prepare(
-            "SELECT id, channel_name, url, output_dir, output_format, processed_count, skipped_count,
-                    status, report_path, index_path, videos_json_path, videos_csv_path, created_at, finished_at
-             FROM transcript_jobs
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?1",
-        )?;
-        let jobs = stmt
-            .query_map(params![effective_limit], |row| {
-                Ok(TranscriptJobRecord {
-                    id: row.get(0)?,
-                    channel_name: row.get(1)?,
-                    url: row.get(2)?,
-                    output_dir: row.get(3)?,
-                    output_format: row.get(4)?,
-                    processed_count: row.get(5)?,
-                    skipped_count: row.get(6)?,
-                    status: row.get(7)?,
-                    report_path: row.get(8)?,
-                    index_path: row.get(9)?,
-                    videos_json_path: row.get(10)?,
-                    videos_csv_path: row.get(11)?,
-                    created_at: row.get(12)?,
-                    finished_at: row.get(13)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let trimmed_query = query.map(str::trim).filter(|q| !q.is_empty());
+
+        let jobs = if let Some(q) = trimmed_query {
+            let folded = unicode_fold(q);
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_name, url, output_dir, output_format, processed_count, skipped_count,
+                        status, report_path, index_path, videos_json_path, videos_csv_path, created_at, finished_at
+                 FROM transcript_jobs
+                 WHERE unicode_contains(channel_name, ?1)
+                    OR unicode_contains(url, ?1)
+                    OR unicode_contains(output_dir, ?1)
+                    OR unicode_contains(status, ?1)
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let mapped =
+                stmt.query_map(params![folded, effective_limit], map_transcript_job_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, channel_name, url, output_dir, output_format, processed_count, skipped_count,
+                        status, report_path, index_path, videos_json_path, videos_csv_path, created_at, finished_at
+                 FROM transcript_jobs
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1",
+            )?;
+            let mapped = stmt.query_map(params![effective_limit], map_transcript_job_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
         Ok(jobs)
+    }
+
+    pub fn delete_transcript_job(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute("DELETE FROM transcript_jobs WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_transcript_jobs(&self) -> AppResult<usize> {
+        let conn = self.lock_conn()?;
+        let removed = conn.execute("DELETE FROM transcript_jobs", [])?;
+        Ok(removed)
     }
 }
 
@@ -1029,6 +1332,38 @@ fn map_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItemRecord> {
         sort_order: row.get(7)?,
         created_at: row.get(8)?,
         updated_at: row.get(9)?,
+    })
+}
+
+fn map_transcript_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptQueueRecord> {
+    Ok(TranscriptQueueRecord {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        request_json: row.get(2)?,
+        status: row.get(3)?,
+        error_msg: row.get(4)?,
+        sort_order: row.get(5)?,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+    })
+}
+
+fn map_transcript_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TranscriptJobRecord> {
+    Ok(TranscriptJobRecord {
+        id: row.get(0)?,
+        channel_name: row.get(1)?,
+        url: row.get(2)?,
+        output_dir: row.get(3)?,
+        output_format: row.get(4)?,
+        processed_count: row.get(5)?,
+        skipped_count: row.get(6)?,
+        status: row.get(7)?,
+        report_path: row.get(8)?,
+        index_path: row.get(9)?,
+        videos_json_path: row.get(10)?,
+        videos_csv_path: row.get(11)?,
+        created_at: row.get(12)?,
+        finished_at: row.get(13)?,
     })
 }
 

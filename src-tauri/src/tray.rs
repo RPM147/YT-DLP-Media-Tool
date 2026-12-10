@@ -210,6 +210,70 @@ pub fn format_single_download_notification(
     (title, body)
 }
 
+/// Formats localized desktop notification text for a standalone transcript archiving run.
+pub fn format_transcript_completion_notification(
+    language: AppLanguage,
+    channel_name: &str,
+    processed_count: usize,
+    skipped_count: usize,
+    error_message: Option<&str>,
+) -> (String, String) {
+    let title = APP_NAME.to_string();
+    let clean_name = channel_name.trim();
+    let display_name = if clean_name.is_empty() {
+        match language {
+            AppLanguage::En => "Transcript",
+            AppLanguage::Tr => "Transkript",
+        }
+    } else {
+        clean_name
+    };
+
+    let body = match (language, error_message) {
+        (AppLanguage::En, None) => format!(
+            "Transcript archiving complete ({display_name}): {processed_count} saved, {skipped_count} skipped."
+        ),
+        (AppLanguage::En, Some(err)) => format!("Transcript archiving failed: {err}"),
+        (AppLanguage::Tr, None) => format!(
+            "Transkript arşivleme tamamlandı ({display_name}): {processed_count} kaydedildi, {skipped_count} atlandı."
+        ),
+        (AppLanguage::Tr, Some(err)) => format!("Transkript arşivleme başarısız: {err}"),
+    };
+    (title, body)
+}
+
+/// Formats localized desktop notification text when a transcript queue run completes.
+pub fn format_transcript_queue_notification(
+    language: AppLanguage,
+    completed_count: usize,
+    failed_count: usize,
+) -> (String, String) {
+    let title = APP_NAME.to_string();
+    let body = match (language, failed_count > 0) {
+        (AppLanguage::En, false) => {
+            if completed_count == 1 {
+                "Transcript queue completed: 1 job finished.".to_string()
+            } else {
+                format!("Transcript queue completed: {completed_count} jobs finished.")
+            }
+        }
+        (AppLanguage::En, true) => {
+            format!(
+                "Transcript queue finished with errors: {completed_count} completed, {failed_count} failed."
+            )
+        }
+        (AppLanguage::Tr, false) => {
+            format!("Transkript kuyruğu tamamlandı: {completed_count} iş bitti.")
+        }
+        (AppLanguage::Tr, true) => {
+            format!(
+                "Transkript kuyruğu hatalarla bitti: {completed_count} tamamlandı, {failed_count} başarısız."
+            )
+        }
+    };
+    (title, body)
+}
+
 /// Abstraction over OS-level desktop integration (taskbar progress, notifications,
 /// and system tray menu label synchronization) so backend queue logic can be tested
 /// deterministically without a live desktop shell.

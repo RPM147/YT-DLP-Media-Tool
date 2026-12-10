@@ -1,5 +1,6 @@
 pub mod player;
 pub mod queue;
+pub mod transcripts;
 pub mod ytdlp;
 
 pub use player::{launch_ffplay, resolve_player_preview};
@@ -8,6 +9,15 @@ pub use queue::{
     get_queue_schedule, get_queue_snapshot, import_queue_batch_file, import_queue_batch_text,
     import_queue_drop, list_queue, remove_queue_item, reorder_queue, retry_failed_queue_items,
     retry_queue_item, schedule_queue, start_queue, stop_queue, subscribe_queue_events,
+};
+pub use transcripts::{
+    add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,
+    cancel_transcript_run, clear_transcript_jobs, clear_transcript_queue, delete_transcript_job,
+    get_transcript_queue_snapshot, list_transcript_files, list_transcript_jobs,
+    list_transcript_queue, read_transcript_preview, remove_transcript_queue_item,
+    reorder_transcript_queue, retry_failed_transcript_queue_items, retry_transcript_queue_item,
+    run_transcript, search_transcripts, start_transcript_queue, stop_transcript_queue,
+    subscribe_transcript_events,
 };
 pub use ytdlp::{
     cancel_download, detect_browser_profiles, download_media, get_info, get_playlist_entries,
