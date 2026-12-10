@@ -1,5 +1,14 @@
+pub mod player;
+pub mod queue;
 pub mod ytdlp;
 
+pub use player::{launch_ffplay, resolve_player_preview};
+pub use queue::{
+    add_queue_item, add_queue_items, cancel_queue_item, cancel_queue_schedule, clear_queue,
+    get_queue_schedule, get_queue_snapshot, import_queue_batch_file, import_queue_batch_text,
+    import_queue_drop, list_queue, remove_queue_item, reorder_queue, retry_failed_queue_items,
+    retry_queue_item, schedule_queue, start_queue, stop_queue, subscribe_queue_events,
+};
 pub use ytdlp::{
     cancel_download, detect_browser_profiles, download_media, get_info, get_playlist_entries,
     search_youtube,

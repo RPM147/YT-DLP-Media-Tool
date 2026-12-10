@@ -346,6 +346,48 @@ pub async fn run_command_capture(
     run_command_streaming(spec, cancel, |_| {}).await
 }
 
+/// Spawns an independent direct executable without invoking a shell (e.g., an external
+/// `ffplay` player window). The process is NOT bound to a kill-on-drop guard, and a
+/// lightweight background reaper awaits exit so OS process handles are never leaked.
+pub fn spawn_detached(spec: &ProcessSpec) -> AppResult<Option<u32>> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
+
+    ProcessGuard::configure_command(&mut cmd, spec.no_window);
+
+    let mut child = cmd.spawn().map_err(|err| {
+        AppError::Process(format!(
+            "Failed to spawn '{}': {err}",
+            spec.program.display()
+        ))
+    })?;
+
+    let pid = child.id();
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = child.wait().await;
+        });
+    } else {
+        std::thread::spawn(move || {
+            let _ = child.try_wait();
+        });
+    }
+
+    Ok(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +707,42 @@ wait
                 .stdout
                 .iter()
                 .any(|line| line.starts_with('a') && line.ends_with('b'))
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_detached_launches_executable_and_rejects_missing_binary() {
+        let missing = ProcessSpec::new("definitely_missing_detached_binary_rpm_3_0");
+        let err = spawn_detached(&missing).expect_err("missing detached binary must fail");
+        assert_eq!(err.code(), "PROCESS_ERROR");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("detached_ok.txt");
+
+        #[cfg(windows)]
+        let spec = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("Set-Content -Path '{}' -Value 'ok'", marker.display()),
+        ]);
+        #[cfg(unix)]
+        let spec =
+            ProcessSpec::new("sh").args(["-c", &format!("printf ok > '{}'", marker.display())]);
+
+        let pid = spawn_detached(&spec).expect("spawn detached succeeds");
+        assert!(pid.is_some_and(|p| p > 0));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if marker.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            marker.is_file(),
+            "detached process should run to completion"
         );
     }
 }

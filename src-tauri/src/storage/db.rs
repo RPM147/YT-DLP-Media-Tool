@@ -432,30 +432,114 @@ impl Database {
         })
     }
 
+    pub fn append_queue_item(
+        &self,
+        url: &str,
+        title: &str,
+        options_json: &str,
+        status: &str,
+    ) -> AppResult<QueueItemRecord> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sort_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM queue_items",
+            [],
+            |row| row.get(0),
+        )?;
+        let id = Uuid::new_v4().to_string();
+        let now = now_utc_iso();
+        tx.execute(
+            "INSERT INTO queue_items
+                (id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0.0, NULL, ?6, ?7, ?8)",
+            params![id, url, title, options_json, status, sort_order, now, now],
+        )?;
+        tx.commit()?;
+        Ok(QueueItemRecord {
+            id,
+            url: url.to_string(),
+            title: title.to_string(),
+            options_json: options_json.to_string(),
+            status: status.to_string(),
+            progress_pct: 0.0,
+            error_msg: None,
+            sort_order,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_queue_item(&self, id: &str) -> AppResult<Option<QueueItemRecord>> {
+        let conn = self.lock_conn()?;
+        let item = conn
+            .query_row(
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
+                 FROM queue_items
+                 WHERE id = ?1",
+                params![id],
+                map_queue_row,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
     pub fn list_queue_items(&self) -> AppResult<Vec<QueueItemRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
              FROM queue_items
-             ORDER BY sort_order ASC, created_at ASC",
+             ORDER BY sort_order ASC, created_at ASC, rowid ASC",
         )?;
         let items = stmt
-            .query_map([], |row| {
-                Ok(QueueItemRecord {
-                    id: row.get(0)?,
-                    url: row.get(1)?,
-                    title: row.get(2)?,
-                    options_json: row.get(3)?,
-                    status: row.get(4)?,
-                    progress_pct: row.get(5)?,
-                    error_msg: row.get(6)?,
-                    sort_order: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            })?
+            .query_map([], map_queue_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
+    }
+
+    pub fn has_queued_items(&self) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    pub fn claim_next_queued_item(&self) -> AppResult<Option<QueueItemRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = tx
+            .query_row(
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
+                 FROM queue_items
+                 WHERE status = 'queued'
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC
+                 LIMIT 1",
+                [],
+                map_queue_row,
+            )
+            .optional()?;
+
+        let Some(mut item) = next else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let now = now_utc_iso();
+        tx.execute(
+            "UPDATE queue_items
+             SET status = 'downloading', progress_pct = 0.0, error_msg = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![item.id, now],
+        )?;
+        tx.commit()?;
+
+        item.status = "downloading".to_string();
+        item.progress_pct = 0.0;
+        item.error_msg = None;
+        item.updated_at = now;
+        Ok(Some(item))
     }
 
     pub fn update_queue_item_status(
@@ -477,12 +561,146 @@ impl Database {
         Ok(changed > 0)
     }
 
+    pub fn update_queue_item_progress(&self, id: &str, progress_pct: f64) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let now = now_utc_iso();
+        let progress_pct = sanitize_progress_pct(progress_pct);
+        let changed = conn.execute(
+            "UPDATE queue_items
+             SET progress_pct = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'downloading'",
+            params![id, progress_pct, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_queue_item_title(&self, id: &str, title: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let now = now_utc_iso();
+        let changed = conn.execute(
+            "UPDATE queue_items
+             SET title = ?2, updated_at = ?3
+             WHERE id = ?1",
+            params![id, title, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_queue_item(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute("DELETE FROM queue_items WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_queue_items(&self, only_finished: bool) -> AppResult<usize> {
+        let conn = self.lock_conn()?;
+        let removed = if only_finished {
+            conn.execute(
+                "DELETE FROM queue_items WHERE status IN ('done', 'error', 'cancelled')",
+                [],
+            )?
+        } else {
+            conn.execute("DELETE FROM queue_items", [])?
+        };
+        Ok(removed)
+    }
+
+    pub fn reorder_queue_items(&self, ordered_ids: &[String]) -> AppResult<Vec<QueueItemRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Vec<QueueItemRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
+                 FROM queue_items
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], map_queue_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let existing_set: std::collections::HashSet<&str> =
+            existing.iter().map(|item| item.id.as_str()).collect();
+        let mut final_order: Vec<String> = Vec::with_capacity(existing.len());
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+        for id in ordered_ids {
+            if existing_set.contains(id.as_str()) && seen.insert(id.as_str()) {
+                final_order.push(id.clone());
+            }
+        }
+        for item in &existing {
+            if seen.insert(item.id.as_str()) {
+                final_order.push(item.id.clone());
+            }
+        }
+
+        let now = now_utc_iso();
+        for (idx, id) in final_order.iter().enumerate() {
+            tx.execute(
+                "UPDATE queue_items SET sort_order = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, idx as i64, now],
+            )?;
+        }
+
+        let reordered: Vec<QueueItemRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
+                 FROM queue_items
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], map_queue_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.commit()?;
+        Ok(reordered)
+    }
+
+    pub fn reset_failed_queue_items(&self) -> AppResult<Vec<QueueItemRecord>> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let targets: Vec<QueueItemRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
+                 FROM queue_items
+                 WHERE status IN ('error', 'cancelled')
+                 ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+            )?;
+            let mapped = stmt.query_map([], map_queue_row)?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let now = now_utc_iso();
+        if !targets.is_empty() {
+            tx.execute(
+                "UPDATE queue_items
+                 SET status = 'queued', progress_pct = 0.0, error_msg = NULL, updated_at = ?1
+                 WHERE status IN ('error', 'cancelled')",
+                params![now],
+            )?;
+        }
+        tx.commit()?;
+
+        let updated = targets
+            .into_iter()
+            .map(|mut rec| {
+                rec.status = "queued".to_string();
+                rec.progress_pct = 0.0;
+                rec.error_msg = None;
+                rec.updated_at = now.clone();
+                rec
+            })
+            .collect();
+        Ok(updated)
+    }
+
     pub fn recover_interrupted_queue_items(&self) -> AppResult<usize> {
         let conn = self.lock_conn()?;
         let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE queue_items
-             SET status = 'queued', updated_at = ?1
+             SET status = 'queued', progress_pct = 0.0, error_msg = NULL, updated_at = ?1
              WHERE status IN ('downloading', 'running')",
             params![now],
         )?;
@@ -721,6 +939,21 @@ fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
         output_dir: row.get(5)?,
         file_path: row.get(6)?,
         created_at: row.get(7)?,
+    })
+}
+
+fn map_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItemRecord> {
+    Ok(QueueItemRecord {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        title: row.get(2)?,
+        options_json: row.get(3)?,
+        status: row.get(4)?,
+        progress_pct: row.get(5)?,
+        error_msg: row.get(6)?,
+        sort_order: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
     })
 }
 
@@ -1152,5 +1385,90 @@ mod tests {
             db.list_queue_items().expect("list q")[0].progress_pct,
             100.0
         );
+    }
+
+    #[test]
+    fn queue_crud_claim_reorder_retry_and_clear_operations_work_atomically() {
+        let db = Database::open_in_memory().expect("open db");
+
+        let a = db
+            .append_queue_item("https://e/a", "A", "{}", "queued")
+            .expect("append A");
+        let b = db
+            .append_queue_item("https://e/b", "B", "{}", "queued")
+            .expect("append B");
+        let c = db
+            .append_queue_item("https://e/c", "C", "{}", "queued")
+            .expect("append C");
+
+        assert_eq!(a.sort_order, 0);
+        assert_eq!(b.sort_order, 1);
+        assert_eq!(c.sort_order, 2);
+        assert!(db.has_queued_items().expect("has queued"));
+
+        // Reorder: put C first, ignore unknown & duplicate IDs, keep A then B after C.
+        let reordered = db
+            .reorder_queue_items(&[c.id.clone(), "missing".into(), c.id.clone(), b.id.clone()])
+            .expect("reorder");
+        assert_eq!(
+            reordered
+                .iter()
+                .map(|r| r.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["C", "B", "A"]
+        );
+
+        // Claim respects new sort_order -> C claimed first.
+        let claimed = db
+            .claim_next_queued_item()
+            .expect("claim")
+            .expect("some item");
+        assert_eq!(claimed.id, c.id);
+        assert_eq!(claimed.status, "downloading");
+
+        // Progress updates only while downloading.
+        assert!(
+            db.update_queue_item_progress(&c.id, 42.5)
+                .expect("update progress")
+        );
+        assert!(
+            !db.update_queue_item_progress(&b.id, 50.0)
+                .expect("queued progress ignored")
+        );
+        assert_eq!(
+            db.get_queue_item(&c.id)
+                .expect("get c")
+                .expect("exists")
+                .progress_pct,
+            42.5
+        );
+
+        // Mark C error, B cancelled, A done.
+        db.update_queue_item_status(&c.id, "error", 42.5, Some("boom"))
+            .expect("err c");
+        db.update_queue_item_status(&b.id, "cancelled", 0.0, None)
+            .expect("cancel b");
+        db.update_queue_item_status(&a.id, "done", 100.0, None)
+            .expect("done a");
+        assert!(!db.has_queued_items().expect("none queued"));
+
+        // Reset failed & cancelled back to queued.
+        let reset = db.reset_failed_queue_items().expect("reset failed");
+        assert_eq!(reset.len(), 2);
+        assert!(
+            reset
+                .iter()
+                .all(|r| r.status == "queued" && r.progress_pct == 0.0 && r.error_msg.is_none())
+        );
+
+        // Clear only finished deletes A (done) while preserving B and C (queued).
+        assert_eq!(db.clear_queue_items(true).expect("clear finished"), 1);
+        assert_eq!(db.list_queue_items().expect("remaining").len(), 2);
+
+        // Delete single item & clear all.
+        assert!(db.delete_queue_item(&b.id).expect("delete b"));
+        assert!(!db.delete_queue_item(&b.id).expect("delete b again"));
+        assert_eq!(db.clear_queue_items(false).expect("clear all"), 1);
+        assert!(db.list_queue_items().expect("empty").is_empty());
     }
 }

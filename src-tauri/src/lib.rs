@@ -1,26 +1,35 @@
 pub mod commands;
 pub mod error;
+pub mod player;
 pub mod process;
+pub mod queue;
 pub mod storage;
 pub mod tools;
+pub mod tray;
 pub mod ytdlp;
 
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 use tauri::Manager;
 
 use crate::error::{AppError, AppResult};
+use crate::player::{FfplayLaunchResult, PlayerPreviewResolution, resolve_html5_preview};
+use crate::queue::QueueManager;
 use crate::storage::db::{Database, HistoryEntry};
 use crate::storage::{
-    AppSettings, DATABASE_FILENAME, LEGACY_HISTORY_FILENAME, SETTINGS_FILENAME,
+    AppLanguage, AppSettings, DATABASE_FILENAME, LEGACY_HISTORY_FILENAME, SETTINGS_FILENAME,
     default_app_data_dir, default_home_dir, load_or_init_settings, save_settings_to_path,
 };
 use crate::tools::updater::{
     ToolInstallResult, build_http_client, install_or_update_official_tool,
 };
-use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools};
+use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools, require_tool};
+use crate::tray::{
+    NoopOsSink, OsIntegrationSink, TauriOsSink, format_single_download_notification,
+};
 use crate::ytdlp::models::{
     CookieSource, DownloadOptions, DownloadProgressEvent, DownloadResult, PlaylistEntry,
     SearchResult, VideoInfo,
@@ -51,16 +60,19 @@ pub fn build_app_info() -> AppInfo {
 pub struct AppState {
     pub data_dir: PathBuf,
     pub managed_bin_dir: PathBuf,
-    settings: RwLock<AppSettings>,
+    settings: Arc<RwLock<AppSettings>>,
     pub db: Database,
     pub http_client: reqwest::Client,
     tool_install_lock: tokio::sync::Mutex<()>,
     pub active_downloads: ActiveDownloads,
+    os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
+    is_quitting: Arc<AtomicBool>,
+    pub queue: Arc<QueueManager>,
 }
 
 impl AppState {
     /// Initializes persistent settings, SQLite database (with legacy import),
-    /// and shared HTTP client rooted at `data_dir`.
+    /// shared HTTP client, and persistent parallel download queue rooted at `data_dir`.
     pub fn initialize(data_dir: PathBuf, legacy_home: Option<&Path>) -> AppResult<Self> {
         let settings = load_or_init_settings(&data_dir, legacy_home)?;
         let db = Database::open(&data_dir.join(DATABASE_FILENAME))?;
@@ -72,16 +84,62 @@ impl AppState {
 
         let http_client = build_http_client()?;
         let managed_bin_dir = data_dir.join("bin");
+        let settings_shared = Arc::new(RwLock::new(settings));
+        let active_downloads = ActiveDownloads::default();
+        let os_sink_dyn: Arc<dyn OsIntegrationSink> = Arc::new(NoopOsSink);
+        let os_sink = Arc::new(RwLock::new(os_sink_dyn));
+        let queue = QueueManager::new(
+            db.clone(),
+            Arc::clone(&settings_shared),
+            managed_bin_dir.clone(),
+            active_downloads.clone(),
+            Arc::clone(&os_sink),
+        );
 
         Ok(Self {
             data_dir,
             managed_bin_dir,
-            settings: RwLock::new(settings),
+            settings: settings_shared,
             db,
             http_client,
             tool_install_lock: tokio::sync::Mutex::new(()),
-            active_downloads: ActiveDownloads::default(),
+            active_downloads,
+            os_sink,
+            is_quitting: Arc::new(AtomicBool::new(false)),
+            queue,
         })
+    }
+
+    /// Attaches a concrete OS integration sink (system tray, taskbar progress, notifications).
+    pub fn attach_os_sink(&self, sink: Arc<dyn OsIntegrationSink>) {
+        if let Ok(mut guard) = self.os_sink.write() {
+            *guard = sink;
+        }
+    }
+
+    fn current_os_sink(&self) -> Arc<dyn OsIntegrationSink> {
+        self.os_sink
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .unwrap_or_else(|_| Arc::new(NoopOsSink))
+    }
+
+    pub fn mark_quitting(&self) {
+        self.is_quitting.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.is_quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel_all_background_work(&self) {
+        self.queue.cancel_all_nonblocking();
+        let _ = self.active_downloads.cancel_all();
+    }
+
+    pub fn sync_window_visibility(&self, visible: bool, language: AppLanguage) {
+        self.current_os_sink()
+            .sync_window_visibility(visible, self.queue.is_running(), language);
     }
 
     /// Initializes production application state under `%APPDATA%/RPMsMediaTool`.
@@ -103,12 +161,17 @@ impl AppState {
     }
 
     pub fn save_settings(&self, incoming: AppSettings) -> AppResult<AppSettings> {
-        let mut guard = self
-            .settings
-            .write()
-            .map_err(|_| AppError::Internal("Settings lock poisoned".to_string()))?;
-        let saved = save_settings_to_path(&self.settings_path(), &incoming)?;
-        *guard = saved.clone();
+        let saved = {
+            let mut guard = self
+                .settings
+                .write()
+                .map_err(|_| AppError::Internal("Settings lock poisoned".to_string()))?;
+            let saved = save_settings_to_path(&self.settings_path(), &incoming)?;
+            *guard = saved.clone();
+            saved
+        };
+        self.current_os_sink()
+            .sync_tray_state(self.queue.is_running(), saved.language);
         Ok(saved)
     }
 
@@ -187,26 +250,94 @@ impl AppState {
         F: FnMut(DownloadProgressEvent) + Send,
     {
         let runtime = self.resolve_ytdlp_runtime()?;
-        let max_history = self.get_settings()?.max_history;
-        ytdlp::run_download(
+        let settings = self.get_settings()?;
+        let result = ytdlp::run_download(
             &options,
             &runtime,
             &self.db,
-            max_history,
+            settings.max_history,
             &self.active_downloads,
             on_event,
         )
-        .await
+        .await;
+
+        if settings.notify_on_complete {
+            match &result {
+                Ok(dl) => {
+                    let media_title = dl
+                        .items
+                        .first()
+                        .map(|item| item.title.as_str())
+                        .unwrap_or(options.url.as_str());
+                    let (title, body) =
+                        format_single_download_notification(settings.language, media_title, None);
+                    self.current_os_sink().notify(&title, &body);
+                }
+                Err(AppError::Cancelled) => {}
+                Err(err) => {
+                    let err_text = err.to_string();
+                    let (title, body) = format_single_download_notification(
+                        settings.language,
+                        &options.url,
+                        Some(&err_text),
+                    );
+                    self.current_os_sink().notify(&title, &body);
+                }
+            }
+        }
+
+        result
     }
 
     pub fn cancel_download(&self, download_id: &str) -> AppResult<bool> {
         self.active_downloads.cancel(download_id)
     }
+
+    pub async fn resolve_player_preview(
+        &self,
+        url: &str,
+        cookie_source: Option<CookieSource>,
+    ) -> AppResult<PlayerPreviewResolution> {
+        let cookies = cookie_source.unwrap_or_default();
+        let info = self.get_info(url, Some(cookies.clone())).await?;
+        Ok(resolve_html5_preview(&info, &cookies))
+    }
+
+    pub async fn launch_ffplay(
+        &self,
+        target: &str,
+        window_title: Option<&str>,
+        cookie_source: Option<CookieSource>,
+        is_direct_stream: bool,
+    ) -> AppResult<FfplayLaunchResult> {
+        let trimmed = target.trim();
+        let config = self.tool_search_config()?;
+        let ffplay_path = require_tool(ToolKind::Ffplay, &config)?;
+
+        if is_direct_stream || (!trimmed.is_empty() && Path::new(trimmed).is_file()) {
+            return player::launch_ffplay(&ffplay_path, trimmed, window_title);
+        }
+
+        let preview = self.resolve_player_preview(trimmed, cookie_source).await?;
+        let stream_url = preview.ffplay_stream_url.ok_or_else(|| {
+            AppError::Validation(
+                preview
+                    .warning_message
+                    .unwrap_or_else(|| "No playable stream URL found for ffplay".to_string()),
+            )
+        })?;
+        let effective_title = window_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(Some(preview.title.as_str()));
+
+        player::launch_ffplay(&ffplay_path, &stream_url, effective_title)
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -214,7 +345,24 @@ pub fn run() {
             let state = AppState::initialize_default()
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
             app.manage(state);
+
+            let tray_handles = match tray::setup_tray(app) {
+                Ok(handles) => Some(handles),
+                Err(err) => {
+                    eprintln!("Warning: failed to initialize system tray: {err}");
+                    None
+                }
+            };
+
+            let state = app.state::<AppState>();
+            state.attach_os_sink(Arc::new(TauriOsSink::new(
+                app.handle().clone(),
+                tray_handles,
+            )));
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            tray::handle_window_event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
@@ -230,9 +378,39 @@ pub fn run() {
             commands::ytdlp::download_media,
             commands::ytdlp::cancel_download,
             commands::ytdlp::detect_browser_profiles,
+            commands::queue::list_queue,
+            commands::queue::get_queue_snapshot,
+            commands::queue::add_queue_item,
+            commands::queue::add_queue_items,
+            commands::queue::import_queue_batch_text,
+            commands::queue::import_queue_batch_file,
+            commands::queue::import_queue_drop,
+            commands::queue::remove_queue_item,
+            commands::queue::clear_queue,
+            commands::queue::reorder_queue,
+            commands::queue::retry_queue_item,
+            commands::queue::retry_failed_queue_items,
+            commands::queue::start_queue,
+            commands::queue::stop_queue,
+            commands::queue::cancel_queue_item,
+            commands::queue::subscribe_queue_events,
+            commands::queue::schedule_queue,
+            commands::queue::cancel_queue_schedule,
+            commands::queue::get_queue_schedule,
+            commands::player::resolve_player_preview,
+            commands::player::launch_ffplay,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RPM's Media Tool");
+        .build(tauri::generate_context!())
+        .expect("error while building RPM's Media Tool");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event
+            && let Some(state) = app_handle.try_state::<AppState>()
+        {
+            state.mark_quitting();
+            state.cancel_all_background_work();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -779,5 +957,637 @@ mod tests {
             events.last(),
             Some(DownloadProgressEvent::Completed { download_id, .. }) if download_id == "chan-dl-1"
         ));
+    }
+
+    #[test]
+    fn tauri_ipc_router_executes_all_phase3_queue_scheduler_and_player_commands() {
+        use crate::player::{FfplayLaunchResult, PlayerPreviewResolution, PreviewStreamKind};
+        use crate::queue::scheduler::ScheduleStatus;
+        use crate::queue::{
+            BatchImportResponse, QueueAddRequest, QueueItem, QueueItemStatus, QueueSnapshot,
+            QueueSummary,
+        };
+        use crate::tray::{TaskbarProgressUpdate, apply_taskbar_progress};
+
+        let data = tempdir().expect("data dir");
+        let work = tempdir().expect("work dir");
+        let out_dir = work.path().join("downloads");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+
+        let media_file = out_dir.join("Queue IPC.mp4");
+        fs::write(&media_file, vec![0u8; 256 * 1024]).expect("write media");
+
+        let prog_info_path = work.path().join("prog_info.json");
+        fs::write(
+            &prog_info_path,
+            r#"{
+                "id": "prog1",
+                "title": "Progressive Preview",
+                "webpage_url": "https://example.com/watch?v=prog1",
+                "duration": 42,
+                "formats": [
+                    {
+                        "format_id": "22",
+                        "ext": "mp4",
+                        "height": 720,
+                        "vcodec": "avc1.64001F",
+                        "acodec": "mp4a.40.2",
+                        "protocol": "https",
+                        "url": "https://cdn.example/prog_720.mp4"
+                    }
+                ]
+            }"#,
+        )
+        .expect("write prog info");
+
+        let split_info_path = work.path().join("split_info.json");
+        fs::write(
+            &split_info_path,
+            r#"{
+                "id": "split1",
+                "title": "DASH Split Only",
+                "webpage_url": "https://example.com/watch?v=split1",
+                "duration": 90,
+                "formats": [
+                    {
+                        "format_id": "137",
+                        "ext": "mp4",
+                        "height": 1080,
+                        "vcodec": "avc1.640028",
+                        "acodec": "none",
+                        "protocol": "https",
+                        "url": "https://cdn.example/split_1080.mp4"
+                    },
+                    {
+                        "format_id": "140",
+                        "ext": "m4a",
+                        "vcodec": "none",
+                        "acodec": "mp4a.40.2",
+                        "protocol": "https",
+                        "url": "https://cdn.example/split_audio.m4a"
+                    }
+                ]
+            }"#,
+        )
+        .expect("write split info");
+
+        let done_payload = work.path().join("q_done.txt");
+        let done_json = serde_json::json!({
+            "title": "Queue IPC",
+            "ext": "mp4",
+            "webpage_url": "https://example.com/watch?v=q1",
+            "filepath": media_file.to_string_lossy().into_owned(),
+        });
+        fs::write(&done_payload, format!("RPM_DONE:{done_json}\n")).expect("write done");
+
+        let ffplay_log = work.path().join("ffplay_ipc_log.txt");
+
+        #[cfg(windows)]
+        let (ytdlp_stub, ffplay_stub) = {
+            let ytdlp = work.path().join("p3_ytdlp.cmd");
+            let ytdlp_script = format!(
+                "@echo off\r\n\
+                 set MODE=download\r\n\
+                 set TARGET=\r\n\
+                 :loop\r\n\
+                 if \"%~1\"==\"\" goto run\r\n\
+                 if \"%~1\"==\"--dump-single-json\" set MODE=info\r\n\
+                 if \"%~1\"==\"--\" (\r\n\
+                   set \"TARGET=%~2\"\r\n\
+                   goto run\r\n\
+                 )\r\n\
+                 shift\r\n\
+                 goto loop\r\n\
+                 :run\r\n\
+                 if \"%MODE%\"==\"info\" (\r\n\
+                   echo %TARGET% | findstr /C:\"split1\" >nul && (type \"{}\" & exit /b 0)\r\n\
+                   type \"{}\" & exit /b 0\r\n\
+                 )\r\n\
+                 echo RPM_DL^|downloading^|131072^|262144^|NA^|50.0%%^|131072.0^|128.00KiB/s^|1^|00:01^|1^|2^|Queue IPC.mp4 1>&2\r\n\
+                 type \"{}\"\r\n\
+                 exit /b 0\r\n",
+                split_info_path.display(),
+                prog_info_path.display(),
+                done_payload.display(),
+            );
+            fs::write(&ytdlp, ytdlp_script).expect("write ytdlp stub");
+
+            let ffplay = work.path().join("p3_ffplay.cmd");
+            fs::write(
+                &ffplay,
+                format!("@echo off\r\necho %* > \"{}\"\r\n", ffplay_log.display()),
+            )
+            .expect("write ffplay stub");
+            (ytdlp, ffplay)
+        };
+
+        #[cfg(unix)]
+        let (ytdlp_stub, ffplay_stub) = {
+            use std::os::unix::fs::PermissionsExt;
+            let ytdlp = work.path().join("p3_ytdlp.sh");
+            let ytdlp_script = format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   *--dump-single-json*split1*) cat '{}' ; exit 0 ;;\n\
+                   *--dump-single-json*) cat '{}' ; exit 0 ;;\n\
+                 esac\n\
+                 echo 'RPM_DL|downloading|131072|262144|NA|50.0%|131072.0|128.00KiB/s|1|00:01|1|2|Queue IPC.mp4' >&2\n\
+                 cat '{}'\n",
+                split_info_path.display(),
+                prog_info_path.display(),
+                done_payload.display(),
+            );
+            fs::write(&ytdlp, ytdlp_script).expect("write ytdlp sh");
+            let mut perms = fs::metadata(&ytdlp).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&ytdlp, perms).expect("chmod");
+
+            let ffplay = work.path().join("p3_ffplay.sh");
+            fs::write(
+                &ffplay,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                    ffplay_log.display()
+                ),
+            )
+            .expect("write ffplay sh");
+            let mut perms = fs::metadata(&ffplay).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&ffplay, perms).expect("chmod");
+            (ytdlp, ffplay)
+        };
+
+        let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
+        let mut settings = state.get_settings().expect("get settings");
+        settings.download_path = out_dir.to_string_lossy().into_owned();
+        settings.max_concurrent_downloads = 2;
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, ytdlp_stub.to_string_lossy().into_owned());
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::Ffplay, ffplay_stub.to_string_lossy().into_owned());
+        state.save_settings(settings).expect("save settings");
+
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::list_history,
+                commands::queue::list_queue,
+                commands::queue::get_queue_snapshot,
+                commands::queue::add_queue_item,
+                commands::queue::add_queue_items,
+                commands::queue::import_queue_batch_text,
+                commands::queue::import_queue_batch_file,
+                commands::queue::import_queue_drop,
+                commands::queue::remove_queue_item,
+                commands::queue::clear_queue,
+                commands::queue::reorder_queue,
+                commands::queue::retry_queue_item,
+                commands::queue::retry_failed_queue_items,
+                commands::queue::start_queue,
+                commands::queue::stop_queue,
+                commands::queue::cancel_queue_item,
+                commands::queue::subscribe_queue_events,
+                commands::queue::schedule_queue,
+                commands::queue::cancel_queue_schedule,
+                commands::queue::get_queue_schedule,
+                commands::player::resolve_player_preview,
+                commands::player::launch_ffplay,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock tauri app");
+
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // Verify taskbar helper runs safely against mock webview without panicking.
+        apply_taskbar_progress(app.handle(), TaskbarProgressUpdate::normal(40));
+        apply_taskbar_progress(app.handle(), TaskbarProgressUpdate::none());
+
+        let invoke_cmd = |cmd: &str, body: serde_json::Value| {
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "http://tauri.localhost".parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+        };
+
+        // 1. add_queue_item validation error + valid add
+        let bad_add = invoke_cmd(
+            "add_queue_item",
+            serde_json::json!({ "request": { "url": "--exec calc.exe" } }),
+        )
+        .expect_err("malicious URL must fail");
+        assert_eq!(bad_add["code"], "VALIDATION_ERROR");
+
+        let item1: QueueItem = invoke_cmd(
+            "add_queue_item",
+            serde_json::json!({
+                "request": QueueAddRequest {
+                    url: "https://example.com/watch?v=q1".into(),
+                    title: Some("First Item".into()),
+                    options: None,
+                }
+            }),
+        )
+        .expect("add_queue_item")
+        .deserialize()
+        .expect("deserialize QueueItem");
+        assert_eq!(item1.status, QueueItemStatus::Queued);
+
+        // 2. add_queue_items
+        let bulk: Vec<QueueItem> = invoke_cmd(
+            "add_queue_items",
+            serde_json::json!({
+                "requests": [
+                    { "url": "https://example.com/watch?v=q2", "title": "Second Item" }
+                ]
+            }),
+        )
+        .expect("add_queue_items")
+        .deserialize()
+        .expect("deserialize bulk");
+        assert_eq!(bulk.len(), 1);
+        let item2 = bulk[0].clone();
+
+        // 3. import_queue_batch_text, import_queue_batch_file, import_queue_drop
+        let text_imp: BatchImportResponse = invoke_cmd(
+            "import_queue_batch_text",
+            serde_json::json!({
+                "text": "https://example.com/watch?v=q3\nhttps://example.com/watch?v=q3"
+            }),
+        )
+        .expect("import_queue_batch_text")
+        .deserialize()
+        .expect("deserialize batch text");
+        assert_eq!(text_imp.added_items.len(), 1);
+        assert_eq!(text_imp.duplicate_count, 1);
+        let item3 = text_imp.added_items[0].clone();
+
+        let txt_file = work.path().join("urls.txt");
+        fs::write(&txt_file, "# comment\nhttps://example.com/watch?v=q4\n").expect("write txt");
+        let file_imp: BatchImportResponse = invoke_cmd(
+            "import_queue_batch_file",
+            serde_json::json!({ "path": txt_file.to_string_lossy() }),
+        )
+        .expect("import_queue_batch_file")
+        .deserialize()
+        .expect("deserialize batch file");
+        assert_eq!(file_imp.added_items.len(), 1);
+        let item4 = file_imp.added_items[0].clone();
+
+        let drop_imp: BatchImportResponse = invoke_cmd(
+            "import_queue_drop",
+            serde_json::json!({
+                "paths": [work.path().join("ignored.mp4").to_string_lossy()],
+                "text": "https://example.com/watch?v=q5"
+            }),
+        )
+        .expect("import_queue_drop")
+        .deserialize()
+        .expect("deserialize drop");
+        assert_eq!(drop_imp.added_items.len(), 1);
+        assert_eq!(drop_imp.skipped_count, 1);
+        let item5 = drop_imp.added_items[0].clone();
+
+        // 4. reorder_queue, remove_queue_item, cancel_queue_item, retry_queue_item, retry_failed_queue_items
+        let reordered: Vec<QueueItem> = invoke_cmd(
+            "reorder_queue",
+            serde_json::json!({ "orderedIds": [item2.id, item1.id] }),
+        )
+        .expect("reorder_queue")
+        .deserialize()
+        .expect("deserialize reorder");
+        assert_eq!(reordered[0].id, item2.id);
+        assert_eq!(reordered[1].id, item1.id);
+
+        assert!(
+            invoke_cmd(
+                "remove_queue_item",
+                serde_json::json!({ "itemId": item5.id })
+            )
+            .expect("remove")
+            .deserialize::<bool>()
+            .expect("bool")
+        );
+        assert!(
+            invoke_cmd(
+                "cancel_queue_item",
+                serde_json::json!({ "itemId": item4.id })
+            )
+            .expect("cancel queued")
+            .deserialize::<bool>()
+            .expect("bool")
+        );
+        let retried: QueueItem = invoke_cmd(
+            "retry_queue_item",
+            serde_json::json!({ "itemId": item4.id }),
+        )
+        .expect("retry_queue_item")
+        .deserialize()
+        .expect("deserialize retry");
+        assert_eq!(retried.status, QueueItemStatus::Queued);
+
+        assert!(
+            invoke_cmd(
+                "cancel_queue_item",
+                serde_json::json!({ "itemId": item3.id })
+            )
+            .expect("cancel q3")
+            .deserialize::<bool>()
+            .expect("bool")
+        );
+        let retried_count: usize = invoke_cmd("retry_failed_queue_items", serde_json::json!({}))
+            .expect("retry_failed")
+            .deserialize()
+            .expect("usize");
+        assert_eq!(retried_count, 1);
+
+        // 5. subscribe_queue_events via Channel + get_queue_snapshot
+        let sub_snap: QueueSnapshot = invoke_cmd(
+            "subscribe_queue_events",
+            serde_json::json!({ "onEvent": "__CHANNEL__:77" }),
+        )
+        .expect("subscribe_queue_events")
+        .deserialize()
+        .expect("deserialize snapshot");
+        assert_eq!(sub_snap.items.len(), 4);
+
+        let snap: QueueSnapshot = invoke_cmd("get_queue_snapshot", serde_json::json!({}))
+            .expect("get_queue_snapshot")
+            .deserialize()
+            .expect("deserialize snap");
+        assert_eq!(snap.summary.queued, 4);
+
+        // 6. schedule_queue / get_queue_schedule / cancel_queue_schedule
+        let bad_sched = invoke_cmd(
+            "schedule_queue",
+            serde_json::json!({ "timeInput": "25:99" }),
+        )
+        .expect_err("invalid schedule");
+        assert_eq!(bad_sched["code"], "VALIDATION_ERROR");
+
+        let sched: ScheduleStatus = invoke_cmd(
+            "schedule_queue",
+            serde_json::json!({ "timeInput": "23:59" }),
+        )
+        .expect("schedule_queue")
+        .deserialize()
+        .expect("deserialize ScheduleStatus");
+        assert!(sched.active);
+
+        let got_sched: ScheduleStatus = invoke_cmd("get_queue_schedule", serde_json::json!({}))
+            .expect("get_queue_schedule")
+            .deserialize()
+            .expect("deserialize");
+        assert!(got_sched.active);
+
+        let cancelled_sched: bool = invoke_cmd("cancel_queue_schedule", serde_json::json!({}))
+            .expect("cancel_queue_schedule")
+            .deserialize()
+            .expect("bool");
+        assert!(cancelled_sched);
+
+        // 7. start_queue -> executes all 4 queued items in parallel -> stop_queue -> clear_queue
+        let start_summary: QueueSummary = invoke_cmd("start_queue", serde_json::json!({}))
+            .expect("start_queue")
+            .deserialize()
+            .expect("deserialize QueueSummary");
+        assert_eq!(start_summary.max_concurrent, 2);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let cur: QueueSnapshot = invoke_cmd("get_queue_snapshot", serde_json::json!({}))
+                .expect("poll snapshot")
+                .deserialize()
+                .expect("deserialize");
+            if !cur.summary.running && cur.summary.done == 4 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "IPC queue did not complete in time: {cur:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let stopped: usize = invoke_cmd("stop_queue", serde_json::json!({}))
+            .expect("stop_queue")
+            .deserialize()
+            .expect("usize");
+        assert_eq!(stopped, 0);
+
+        let history: Vec<HistoryEntry> = invoke_cmd("list_history", serde_json::json!({}))
+            .expect("list_history")
+            .deserialize()
+            .expect("history");
+        assert_eq!(history.len(), 4);
+
+        let cleared: usize = invoke_cmd("clear_queue", serde_json::json!({ "onlyFinished": true }))
+            .expect("clear_queue")
+            .deserialize()
+            .expect("usize");
+        assert_eq!(cleared, 4);
+
+        let after_clear: Vec<QueueItem> = invoke_cmd("list_queue", serde_json::json!({}))
+            .expect("list_queue")
+            .deserialize()
+            .expect("list");
+        assert!(after_clear.is_empty());
+
+        // 8. resolve_player_preview (HTML5 compatible progressive + incompatible split DASH)
+        let prog_preview: PlayerPreviewResolution = invoke_cmd(
+            "resolve_player_preview",
+            serde_json::json!({ "url": "https://example.com/watch?v=prog1" }),
+        )
+        .expect("resolve progressive")
+        .deserialize()
+        .expect("deserialize preview");
+        assert!(prog_preview.html5_compatible);
+        assert!(!prog_preview.recommend_ffplay);
+        assert_eq!(
+            prog_preview.preview_stream.as_ref().expect("stream").kind,
+            PreviewStreamKind::Progressive
+        );
+
+        let split_preview: PlayerPreviewResolution = invoke_cmd(
+            "resolve_player_preview",
+            serde_json::json!({ "url": "https://example.com/watch?v=split1" }),
+        )
+        .expect("resolve split")
+        .deserialize()
+        .expect("deserialize split");
+        assert!(!split_preview.html5_compatible);
+        assert!(split_preview.recommend_ffplay);
+        assert_eq!(
+            split_preview.warning_code.as_deref(),
+            Some("SPLIT_STREAMS_ONLY")
+        );
+
+        // 9. launch_ffplay (resolving webpage URL -> stream URL -> spawning ffplay stub)
+        let launched: FfplayLaunchResult = invoke_cmd(
+            "launch_ffplay",
+            serde_json::json!({
+                "target": "https://example.com/watch?v=prog1",
+                "isDirectStream": false
+            }),
+        )
+        .expect("launch_ffplay")
+        .deserialize()
+        .expect("deserialize FfplayLaunchResult");
+        assert_eq!(launched.target, "https://cdn.example/prog_720.mp4");
+        assert_eq!(launched.window_title, "Progressive Preview");
+
+        let ffplay_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ffplay_log.is_file() && std::time::Instant::now() < ffplay_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let logged = fs::read_to_string(&ffplay_log).expect("read ffplay log");
+        assert!(logged.contains("https://cdn.example/prog_720.mp4"));
+        assert!(logged.contains("-autoexit"));
+    }
+
+    #[tokio::test]
+    async fn app_state_reopen_recovers_queue_and_notifies_on_single_download_completion() {
+        use crate::queue::{QueueAddRequest, QueueItemStatus};
+        use crate::tray::{OsIntegrationSink, TaskbarProgressUpdate};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct TestSink {
+            notifications: Mutex<Vec<(String, String)>>,
+            tray_syncs: Mutex<Vec<(bool, AppLanguage)>>,
+        }
+        impl OsIntegrationSink for TestSink {
+            fn set_taskbar_progress(&self, _update: TaskbarProgressUpdate) {}
+            fn notify(&self, title: &str, body: &str) {
+                self.notifications
+                    .lock()
+                    .expect("lock")
+                    .push((title.to_string(), body.to_string()));
+            }
+            fn sync_tray_state(&self, queue_running: bool, language: AppLanguage) {
+                self.tray_syncs
+                    .lock()
+                    .expect("lock")
+                    .push((queue_running, language));
+            }
+            fn sync_window_visibility(
+                &self,
+                _visible: bool,
+                _queue_running: bool,
+                _language: AppLanguage,
+            ) {
+            }
+        }
+
+        let data = tempdir().expect("data dir");
+        let work = tempdir().expect("work dir");
+        let out_dir = work.path().join("dl");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let media = out_dir.join("Notify Video.mp4");
+        fs::write(&media, vec![0u8; 64 * 1024]).expect("write media");
+        let done_file = work.path().join("notify_done.txt");
+        fs::write(
+            &done_file,
+            format!(
+                "RPM_DONE:{}\n",
+                serde_json::json!({
+                    "title": "Notify Video",
+                    "ext": "mp4",
+                    "webpage_url": "https://example.com/watch?v=notify1",
+                    "filepath": media.to_string_lossy().into_owned(),
+                })
+            ),
+        )
+        .expect("write done");
+
+        #[cfg(windows)]
+        let stub = {
+            let p = work.path().join("notify_ytdlp.cmd");
+            fs::write(
+                &p,
+                format!(
+                    "@echo off\r\ntype \"{}\"\r\nexit /b 0\r\n",
+                    done_file.display()
+                ),
+            )
+            .expect("write cmd");
+            p
+        };
+        #[cfg(unix)]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = work.path().join("notify_ytdlp.sh");
+            fs::write(&p, format!("#!/bin/sh\ncat '{}'\n", done_file.display())).expect("write sh");
+            let mut perms = fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).expect("chmod");
+            p
+        };
+
+        // Session 1: persist a queue item and force its DB status to `downloading` (crash simulation).
+        let crashed_id = {
+            let s1 = AppState::initialize(data.path().to_path_buf(), None).expect("init s1");
+            let item = s1
+                .queue
+                .add_item(QueueAddRequest {
+                    url: "https://example.com/watch?v=crashed".into(),
+                    title: Some("Crashed Item".into()),
+                    options: None,
+                })
+                .expect("add item");
+            s1.db
+                .update_queue_item_status(&item.id, "downloading", 55.0, None)
+                .expect("mark downloading");
+            item.id
+        };
+
+        // Session 2: reopen AppState -> crashed item automatically recovered to `queued`.
+        let s2 = AppState::initialize(data.path().to_path_buf(), None).expect("init s2");
+        let items = s2.queue.list_items().expect("list recovered");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, crashed_id);
+        assert_eq!(items[0].status, QueueItemStatus::Queued);
+        assert_eq!(items[0].progress_pct, 0.0);
+
+        // Attach test OS sink and verify language tray sync + single download notification.
+        let sink = Arc::new(TestSink::default());
+        s2.attach_os_sink(sink.clone());
+
+        let mut settings = s2.get_settings().expect("settings");
+        settings.language = AppLanguage::Tr;
+        settings.notify_on_complete = true;
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, stub.to_string_lossy().into_owned());
+        s2.save_settings(settings).expect("save settings");
+
+        assert_eq!(
+            sink.tray_syncs.lock().expect("lock").as_slice(),
+            &[(false, AppLanguage::Tr)]
+        );
+
+        let dl_opts = DownloadOptions {
+            url: "https://example.com/watch?v=notify1".into(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        s2.download_media(dl_opts, |_| {})
+            .await
+            .expect("download succeeds");
+
+        let notifs = sink.notifications.lock().expect("lock");
+        assert_eq!(notifs.len(), 1);
+        assert_eq!(notifs[0].1, "İndirme tamamlandı: Notify Video");
     }
 }

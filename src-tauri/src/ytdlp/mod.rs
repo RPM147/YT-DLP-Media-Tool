@@ -85,6 +85,16 @@ impl ActiveDownloads {
         &self,
         download_id: String,
     ) -> AppResult<(CancellationToken, ActiveDownloadGuard)> {
+        let token = CancellationToken::new();
+        let guard = self.register_with_token(download_id, token.clone())?;
+        Ok((token, guard))
+    }
+
+    pub fn register_with_token(
+        &self,
+        download_id: String,
+        token: CancellationToken,
+    ) -> AppResult<ActiveDownloadGuard> {
         let mut map = self
             .tokens
             .lock()
@@ -96,13 +106,11 @@ impl ActiveDownloads {
             )));
         }
 
-        let token = CancellationToken::new();
-        map.insert(download_id.clone(), token.clone());
-        let guard = ActiveDownloadGuard {
+        map.insert(download_id.clone(), token);
+        Ok(ActiveDownloadGuard {
             id: download_id,
             tokens: Arc::clone(&self.tokens),
-        };
-        Ok((token, guard))
+        })
     }
 
     /// Cancels an active download by ID. Returns `true` if a matching active download was found.
@@ -676,6 +684,32 @@ pub async fn run_download<F>(
     db: &Database,
     max_history: u32,
     active_downloads: &ActiveDownloads,
+    on_event: F,
+) -> AppResult<DownloadResult>
+where
+    F: FnMut(DownloadProgressEvent) + Send,
+{
+    run_download_with_token(
+        options,
+        runtime,
+        db,
+        max_history,
+        active_downloads,
+        CancellationToken::new(),
+        on_event,
+    )
+    .await
+}
+
+/// Runs a download bound to an externally managed `CancellationToken` (e.g., per-item child
+/// token from `QueueManager`), while also registering it in `ActiveDownloads`.
+pub async fn run_download_with_token<F>(
+    options: &DownloadOptions,
+    runtime: &ResolvedYtDlpRuntime,
+    db: &Database,
+    max_history: u32,
+    active_downloads: &ActiveDownloads,
+    cancel_token: CancellationToken,
     mut on_event: F,
 ) -> AppResult<DownloadResult>
 where
@@ -695,7 +729,8 @@ where
         .map(ToString::to_string)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let (cancel_token, _active_guard) = active_downloads.register(download_id.clone())?;
+    let _active_guard =
+        active_downloads.register_with_token(download_id.clone(), cancel_token.clone())?;
 
     on_event(DownloadProgressEvent::Started {
         download_id: download_id.clone(),
