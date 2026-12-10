@@ -36,6 +36,24 @@
 
   let domDragDepth = 0;
 
+  function resetDomDrag() {
+    domDragDepth = 0;
+    uiStore.dragActive = false;
+  }
+
+  function hasImportableDragData(e: DragEvent): boolean {
+    const types = e.dataTransfer?.types;
+    if (!types || types.length === 0) {
+      return true;
+    }
+    const list = Array.from(types);
+    return (
+      list.includes("Files") ||
+      list.includes("text/uri-list") ||
+      list.includes("text/plain")
+    );
+  }
+
   async function handleDroppedContent(paths: string[], text: string | null) {
     const cleanPaths = paths.map((p) => p.trim()).filter(Boolean);
     const cleanText = text?.trim() || null;
@@ -73,12 +91,14 @@
   }
 
   function onWindowDragEnter(e: DragEvent) {
+    if (!hasImportableDragData(e)) return;
     e.preventDefault();
     domDragDepth += 1;
     uiStore.dragActive = true;
   }
 
   function onWindowDragOver(e: DragEvent) {
+    if (!hasImportableDragData(e)) return;
     e.preventDefault();
     if (e.dataTransfer) {
       e.dataTransfer.dropEffect = "copy";
@@ -86,6 +106,7 @@
   }
 
   function onWindowDragLeave(e: DragEvent) {
+    if (!uiStore.dragActive) return;
     e.preventDefault();
     domDragDepth = Math.max(0, domDragDepth - 1);
     if (domDragDepth === 0) {
@@ -154,7 +175,7 @@
         ]);
 
         try {
-          unlistenNativeDrop = await listenNativeFileDrop((event) => {
+          const unlisten = await listenNativeFileDrop((event) => {
             if (event.type === "enter") {
               uiStore.dragActive = true;
             } else if (event.type === "leave") {
@@ -164,6 +185,11 @@
               void handleDroppedContent(event.paths, null);
             }
           });
+          if (disposed) {
+            unlisten();
+          } else {
+            unlistenNativeDrop = unlisten;
+          }
         } catch (err) {
           logsStore.append("app", "warn", `File drop listener unavailable: ${parseAppError(err).message}`);
         }
@@ -185,6 +211,8 @@
   ondragenter={onWindowDragEnter}
   ondragover={onWindowDragOver}
   ondragleave={onWindowDragLeave}
+  ondragend={resetDomDrag}
+  onblur={resetDomDrag}
   ondrop={(e) => void onWindowDrop(e)}
   onkeydown={onWindowKeyDown}
 />

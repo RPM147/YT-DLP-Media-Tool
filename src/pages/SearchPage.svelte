@@ -167,6 +167,7 @@
                 src={thumb}
                 alt={item.title}
                 loading="lazy"
+                draggable="false"
                 class="h-full w-full object-cover"
               />
             {:else}

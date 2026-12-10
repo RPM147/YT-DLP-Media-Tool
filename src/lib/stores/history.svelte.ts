@@ -15,6 +15,7 @@ class HistoryStore {
   searchQuery = $state<string>("");
   extFilter = $state<string>("all");
   error = $state<string | null>(null);
+  private reqSeq = 0;
 
   get availableExtensions(): string[] {
     const set = new Set<string>();
@@ -38,19 +39,27 @@ class HistoryStore {
     if (!isTauriRuntime()) {
       return this.entries;
     }
+    const seq = ++this.reqSeq;
     this.loading = true;
     this.error = null;
     try {
       const rows = await listHistory(this.searchQuery.trim() || null, 500);
+      if (seq !== this.reqSeq) {
+        return this.entries;
+      }
       this.entries = rows;
       return rows;
     } catch (err) {
-      const parsed = parseAppError(err);
-      this.error = parsed.message;
-      logsStore.append("app", "error", `Failed to load history: ${parsed.message}`);
+      if (seq === this.reqSeq) {
+        const parsed = parseAppError(err);
+        this.error = parsed.message;
+        logsStore.append("app", "error", `Failed to load history: ${parsed.message}`);
+      }
       return this.entries;
     } finally {
-      this.loading = false;
+      if (seq === this.reqSeq) {
+        this.loading = false;
+      }
     }
   }
 
@@ -80,6 +89,7 @@ class HistoryStore {
     this.searchQuery = "";
     this.extFilter = "all";
     this.error = null;
+    this.reqSeq = 0;
   }
 }
 

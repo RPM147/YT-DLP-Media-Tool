@@ -15,6 +15,7 @@ import {
   type VideoInfo,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { supportsThumbnailEmbed } from "../utils/format";
 import { historyStore } from "./history.svelte";
 import { logsStore } from "./logs.svelte";
 import { settingsStore } from "./settings.svelte";
@@ -53,6 +54,7 @@ class DownloadsStore {
   status = $state<DownloadLifecycleStatus>("idle");
   activeDownloadId = $state<string | null>(null);
   cancelling = $state<boolean>(false);
+  private pendingCancelRequested = false;
 
   percent = $state<number>(0);
   downloadedBytes = $state<number>(0);
@@ -80,6 +82,7 @@ class DownloadsStore {
   }
 
   applySettingsDefaults(settings: AppSettings): void {
+    if (this.isActive) return;
     this.options = {
       ...this.options,
       quality: settings.default_quality,
@@ -107,11 +110,16 @@ class DownloadsStore {
   }
 
   buildCurrentOptions(urlOverride?: string): DownloadOptions {
+    const cleanSubtitleLangs = this.options.subtitle_langs
+      .map((l) => l.trim())
+      .filter(Boolean);
     return {
       ...this.options,
       url: (urlOverride ?? this.options.url).trim(),
       output_dir: this.options.output_dir.trim() || settingsStore.data.download_path,
-      subtitle_langs: [...this.options.subtitle_langs],
+      subtitle_langs: cleanSubtitleLangs.length > 0 ? cleanSubtitleLangs : ["en"],
+      embed_thumbnail:
+        this.options.embed_thumbnail && supportsThumbnailEmbed(this.options.format),
       cookie_source: uiStore.cookieSource,
       playlist_items: this.options.playlist_items?.trim() || null,
       start_time: this.options.start_time?.trim() || null,
@@ -240,6 +248,7 @@ class DownloadsStore {
     this.activeDownloadId = downloadId;
     this.status = "starting";
     this.cancelling = false;
+    this.pendingCancelRequested = false;
     this.percent = 0;
     this.downloadedBytes = 0;
     this.totalBytes = null;
@@ -258,14 +267,9 @@ class DownloadsStore {
 
     logsStore.append("download", "info", `Starting download (${requestOptions.format} / ${requestOptions.quality}): ${url}`);
 
-    let handledCookieLock = false;
-
     try {
       const result = await downloadMedia(requestOptions, (event) => {
         this.handleEvent(event);
-        if (event.event === "error" && event.code === "COOKIE_DB_LOCKED") {
-          handledCookieLock = true;
-        }
       });
 
       this.status = "completed";
@@ -273,6 +277,8 @@ class DownloadsStore {
       this.postProcessStage = "finished";
       this.lastResult = result;
       this.activeDownloadId = null;
+      this.cancelling = false;
+      this.pendingCancelRequested = false;
 
       const title = result.items[0]?.title || this.videoInfo?.title || url;
       toastStore.success(t("download.completedToast", { title }));
@@ -282,6 +288,7 @@ class DownloadsStore {
     } catch (err) {
       this.activeDownloadId = null;
       this.cancelling = false;
+      this.pendingCancelRequested = false;
 
       if (isCancelledError(err)) {
         this.status = "cancelled";
@@ -295,24 +302,22 @@ class DownloadsStore {
       this.errorMessage = parsed.message;
 
       if (isCookieDbLockedError(err)) {
-        if (!handledCookieLock) {
-          const browser =
-            typeof parsed.details?.browser === "string"
-              ? parsed.details.browser
-              : uiStore.cookieSource.kind === "browser"
-                ? uiStore.cookieSource.browser
-                : "browser";
-          uiStore.openCookieLocked({
-            browser,
-            detail:
-              typeof parsed.details?.detail === "string"
-                ? parsed.details.detail
-                : parsed.message,
-            onRetry: async () => {
-              await this.startDownload();
-            },
-          });
-        }
+        const browser =
+          typeof parsed.details?.browser === "string"
+            ? parsed.details.browser
+            : uiStore.cookieSource.kind === "browser"
+              ? uiStore.cookieSource.browser
+              : "browser";
+        uiStore.openCookieLocked({
+          browser,
+          detail:
+            typeof parsed.details?.detail === "string"
+              ? parsed.details.detail
+              : parsed.message,
+          onRetry: async () => {
+            await this.startDownload();
+          },
+        });
       } else {
         toastStore.error(parsed.message);
       }
@@ -327,13 +332,20 @@ class DownloadsStore {
     try {
       const cancelled = await cancelDownload(this.activeDownloadId);
       if (cancelled) {
+        this.pendingCancelRequested = false;
         logsStore.append("download", "warn", `Cancel requested for ${this.activeDownloadId}`);
+      } else {
+        // Process may still be in early startup before active_downloads registration;
+        // arm deferred cancel on `started` and keep button usable for retry.
+        this.pendingCancelRequested = this.status === "starting";
+        this.cancelling = false;
       }
       return cancelled;
     } catch (err) {
       const parsed = parseAppError(err);
       toastStore.error(parsed.message);
       this.cancelling = false;
+      this.pendingCancelRequested = false;
       return false;
     }
   }
@@ -343,6 +355,10 @@ class DownloadsStore {
       case "started":
         this.activeDownloadId = event.download_id;
         this.status = "downloading";
+        if (this.pendingCancelRequested) {
+          this.pendingCancelRequested = false;
+          void this.cancelActiveDownload();
+        }
         break;
       case "progress": {
         this.status = "downloading";
@@ -398,19 +414,6 @@ class DownloadsStore {
       case "error":
         this.status = "error";
         this.errorMessage = event.message;
-        if (event.code === "COOKIE_DB_LOCKED") {
-          const browser =
-            uiStore.cookieSource.kind === "browser"
-              ? uiStore.cookieSource.browser
-              : "browser";
-          uiStore.openCookieLocked({
-            browser,
-            detail: event.message,
-            onRetry: async () => {
-              await this.startDownload();
-            },
-          });
-        }
         break;
     }
   }
@@ -419,6 +422,7 @@ class DownloadsStore {
     this.status = "idle";
     this.activeDownloadId = null;
     this.cancelling = false;
+    this.pendingCancelRequested = false;
     this.percent = 0;
     this.downloadedBytes = 0;
     this.totalBytes = null;

@@ -1,13 +1,18 @@
 import {
   detectBrowserProfiles,
   isTauriRuntime,
+  openExternalUrl,
+  openLocalPath,
   parseAppError,
+  revealInFolder,
   type AppInfo,
   type BrowserProfileStatus,
   type CookieSource,
   type PlaylistEntry,
 } from "../api";
+import { t } from "../i18n/index.svelte";
 import { logsStore } from "./logs.svelte";
+import { toastStore } from "./toast.svelte";
 
 export type PageId =
   | "download"
@@ -164,6 +169,48 @@ class UiStore {
     this.pendingPlayerUrl = null;
     this.pendingPlayerAutoResolve = false;
     return payload;
+  }
+
+  async openPath(path: string): Promise<boolean> {
+    const trimmed = path.trim();
+    if (!trimmed) return false;
+    try {
+      await openLocalPath(trimmed);
+      return true;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      toastStore.error(t("common.openPathFailed", { error: parsed.message }));
+      logsStore.append("app", "error", `Failed to open path "${trimmed}": ${parsed.message}`);
+      return false;
+    }
+  }
+
+  async revealPath(path: string): Promise<boolean> {
+    const trimmed = path.trim();
+    if (!trimmed) return false;
+    try {
+      await revealInFolder(trimmed);
+      return true;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      toastStore.error(t("common.openPathFailed", { error: parsed.message }));
+      logsStore.append("app", "error", `Failed to reveal path "${trimmed}": ${parsed.message}`);
+      return false;
+    }
+  }
+
+  async openUrl(url: string): Promise<boolean> {
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    try {
+      await openExternalUrl(trimmed);
+      return true;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      toastStore.error(t("common.openPathFailed", { error: parsed.message }));
+      logsStore.append("app", "error", `Failed to open URL "${trimmed}": ${parsed.message}`);
+      return false;
+    }
   }
 
   async refreshBrowserProfiles(): Promise<BrowserProfileStatus[]> {

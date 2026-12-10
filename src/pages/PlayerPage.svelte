@@ -2,7 +2,6 @@
   import {
     isCookieDbLockedError,
     launchFfplay,
-    openExternalUrl,
     parseAppError,
     resolvePlayerPreview,
     type PlayerPreviewResolution,
@@ -19,11 +18,22 @@
   import { formatDuration } from "../lib/utils/format";
 
   let url = $state<string>("");
+  let resolvedForUrl = $state<string>("");
   let resolving = $state<boolean>(false);
   let launchingFfplay = $state<boolean>(false);
   let resolution = $state<PlayerPreviewResolution | null>(null);
   let errorMsg = $state<string | null>(null);
   let html5PlaybackFailed = $state<boolean>(false);
+
+  function resolutionMatchesInput(): boolean {
+    if (!resolution) return false;
+    const trimmed = url.trim();
+    return (
+      !trimmed ||
+      trimmed === resolvedForUrl ||
+      trimmed === resolution.webpage_url
+    );
+  }
 
   $effect(() => {
     const incoming = uiStore.consumePendingPlayerUrl();
@@ -57,6 +67,7 @@
     try {
       const res = await resolvePlayerPreview(target, uiStore.cookieSource);
       resolution = res;
+      resolvedForUrl = target;
       logsStore.append(
         "player",
         res.html5_compatible ? "success" : "warn",
@@ -91,8 +102,9 @@
     }
   }
 
-  async function openExternalFfplay() {
-    const directStream = resolution?.ffplay_stream_url ?? null;
+  async function openExternalFfplay(forceResolved = false) {
+    const useResolved = forceResolved || resolutionMatchesInput();
+    const directStream = useResolved ? (resolution?.ffplay_stream_url ?? null) : null;
     const target = directStream || url.trim();
     if (!target) return;
 
@@ -100,7 +112,7 @@
     try {
       const launched = await launchFfplay({
         target,
-        windowTitle: resolution?.title ?? null,
+        windowTitle: useResolved ? (resolution?.title ?? null) : null,
         cookieSource: uiStore.cookieSource,
         isDirectStream: Boolean(directStream),
       });
@@ -128,7 +140,7 @@
               ? parsed.details.detail
               : parsed.message,
           onRetry: async () => {
-            await openExternalFfplay();
+            await openExternalFfplay(forceResolved);
           },
         });
       } else {
@@ -140,13 +152,14 @@
     }
   }
 
-  async function enqueueCurrent() {
-    const target = resolution?.webpage_url || url.trim();
+  async function enqueueCurrent(forceResolved = false) {
+    const useResolved = forceResolved || resolutionMatchesInput();
+    const target = (useResolved ? resolution?.webpage_url : null) || url.trim();
     if (!target) return;
     const opts = downloadsStore.buildCurrentOptions(target);
     await queueStore.addItem({
       url: target,
-      title: resolution?.title ?? null,
+      title: useResolved ? (resolution?.title ?? null) : null,
       options: opts,
     });
   }
@@ -241,7 +254,7 @@
             <button
               type="button"
               disabled={launchingFfplay}
-              onclick={() => void openExternalFfplay()}
+              onclick={() => void openExternalFfplay(true)}
               class="btn-primary flex shrink-0 items-center gap-1.5 px-3.5 py-1.5 text-xs"
             >
               <Icon name="external" size={13} />
@@ -304,7 +317,7 @@
             <button
               type="button"
               disabled={launchingFfplay}
-              onclick={() => void openExternalFfplay()}
+              onclick={() => void openExternalFfplay(true)}
               class="btn-primary flex items-center gap-1.5 px-4 py-2 text-xs"
             >
               <Icon name="external" size={14} />
@@ -352,7 +365,7 @@
         <div class="flex items-center gap-2">
           <button
             type="button"
-            onclick={() => void openExternalUrl(resolution!.webpage_url)}
+            onclick={() => void uiStore.openUrl(resolution!.webpage_url)}
             class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
           >
             <Icon name="external" size={13} />
@@ -360,7 +373,7 @@
           </button>
           <button
             type="button"
-            onclick={() => void enqueueCurrent()}
+            onclick={() => void enqueueCurrent(true)}
             class="btn-primary flex items-center gap-1.5 px-3.5 py-1.5 text-xs"
           >
             <Icon name="plus" size={13} />

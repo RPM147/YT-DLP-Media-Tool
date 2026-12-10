@@ -1,9 +1,5 @@
 <script lang="ts">
-  import {
-    openLocalPath,
-    readClipboardText,
-    revealInFolder,
-  } from "../lib/api";
+  import { readClipboardText } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
   import OptionsCard from "../lib/components/OptionsCard.svelte";
   import SpeedGraph from "../lib/components/SpeedGraph.svelte";
@@ -201,7 +197,12 @@
         style="background-color: var(--bg-crust);"
       >
         {#if info.thumbnail}
-          <img src={info.thumbnail} alt={info.title} class="h-full w-full object-cover" />
+          <img
+            src={info.thumbnail}
+            alt={info.title}
+            draggable="false"
+            class="h-full w-full object-cover"
+          />
         {:else}
           <div class="flex h-full w-full items-center justify-center" style="color: var(--text-muted);">
             <Icon name="play" size={28} />
@@ -384,7 +385,7 @@
               {#if file.file_path}
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(file.file_path!)}
+                  onclick={() => void uiStore.openPath(file.file_path!)}
                   class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
                 >
                   <Icon name="external" size={12} />
@@ -392,7 +393,7 @@
                 </button>
                 <button
                   type="button"
-                  onclick={() => void revealInFolder(file.file_path!)}
+                  onclick={() => void uiStore.revealPath(file.file_path!)}
                   class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
                 >
                   <Icon name="folder-open" size={12} />
@@ -401,7 +402,7 @@
               {:else if file.output_dir}
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(file.output_dir)}
+                  onclick={() => void uiStore.openPath(file.output_dir)}
                   class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
                 >
                   <Icon name="folder-open" size={12} />

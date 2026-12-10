@@ -361,10 +361,12 @@ describe("Svelte 5 Runes stores", () => {
           ] as T;
         }
         if (cmd === "run_transcript") {
+          const req = args?.request as { job_id?: string | null };
           const ch = args?.onEvent as EventChannelLike<TranscriptEvent>;
+          // Match real Rust TranscriptQueueManager::run_single, which ALWAYS tags events with Some(job_id).
           ch.onmessage?.({
             event: "item_progress",
-            item_id: null,
+            item_id: req.job_id ?? "tr-job",
             progress: {
               index: 1,
               total: 2,
@@ -374,6 +376,11 @@ describe("Svelte 5 Runes stores", () => {
               action: "process",
               message: "Saved",
             },
+          });
+          ch.onmessage?.({
+            event: "item_log",
+            item_id: req.job_id ?? "tr-job",
+            line: "[1/2] #1 Episode 1: Saved",
           });
           return {
             channel_url: "https://youtube.com/@c1",
@@ -443,6 +450,8 @@ describe("Svelte 5 Runes stores", () => {
     const report = await transcriptsStore.runSingle();
     expect(report?.channel_name).toBe("C1");
     expect(transcriptsStore.singleProgress?.video_id).toBe("v1");
+    expect(transcriptsStore.recentLines).toEqual(["[1/2] #1 Episode 1: Saved"]);
+    expect(Object.keys(transcriptsStore.queueProgress)).toHaveLength(0);
 
     await transcriptsStore.addBatchUrlsToQueue("# comment\nhttps://youtube.com/@c1\n\nhttps://youtube.com/@c2");
     expect(batchSubmitted).toHaveLength(2);
@@ -475,5 +484,184 @@ describe("Svelte 5 Runes stores", () => {
     }
     expect(toastStore.items).toHaveLength(5);
     expect(toastStore.items[0].message).toBe("Toast 3");
+  });
+
+  it("transcriptsStore.runSingle opens CookieLockedModal when Rust emits item_failed with job_id + COOKIE_DB_LOCKED", async () => {
+    let attempts = 0;
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "list_transcript_jobs") return [] as T;
+        if (cmd === "run_transcript") {
+          attempts += 1;
+          const req = args?.request as { job_id?: string | null };
+          const ch = args?.onEvent as EventChannelLike<TranscriptEvent>;
+          if (attempts === 1) {
+            ch.onmessage?.({
+              event: "item_failed",
+              item_id: req.job_id ?? "job-1",
+              error_code: "COOKIE_DB_LOCKED",
+              error_msg: "COOKIE_DB_LOCKED: chrome (database is locked)",
+            });
+            throw {
+              code: "COOKIE_DB_LOCKED",
+              message: "COOKIE_DB_LOCKED: chrome (database is locked)",
+              details: { browser: "chrome", detail: "database is locked" },
+            };
+          }
+          return {
+            channel_url: "https://youtube.com/@c1",
+            channel_name: "RecoveredChannel",
+            total_channel_videos: 1,
+            total_videos: 1,
+            start_index: null,
+            end_index: null,
+            max_videos: null,
+            languages: ["en"],
+            manual_only: false,
+            auto_fallback: true,
+            keep_cues: false,
+            dry_run: false,
+            forced: false,
+            retries: 3,
+            output_format: "both",
+            timestamps: false,
+            metadata_only: false,
+            progress_interval: 10,
+            output_path: "C:/Transcripts/c1",
+            processed_count: 1,
+            skipped_count: 0,
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    uiStore.setCookieSource({ kind: "browser", browser: "chrome" });
+    transcriptsStore.request.output_dir = "C:/Transcripts";
+    transcriptsStore.request.url = "https://youtube.com/@c1";
+
+    const first = await transcriptsStore.runSingle();
+    expect(first).toBeNull();
+    expect(uiStore.cookieLocked).not.toBeNull();
+    expect(uiStore.cookieLocked?.browser).toBe("chrome");
+
+    await uiStore.cookieLocked?.onRetry?.();
+    expect(attempts).toBe(2);
+    expect(transcriptsStore.lastReport?.channel_name).toBe("RecoveredChannel");
+  });
+
+  it("downloadsStore does not lock Cancel button when cancel_download returns false during startup and retries on started", async () => {
+    const cancelCalls: string[] = [];
+    let emitEvent: ((e: DownloadProgressEvent) => void) | null = null;
+    let rejectDownload!: (err: unknown) => void;
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "download_media") {
+          const ch = args?.onEvent as EventChannelLike<DownloadProgressEvent>;
+          emitEvent = ch.onmessage;
+          return new Promise<T>((_resolve, reject) => {
+            rejectDownload = reject;
+          });
+        }
+        if (cmd === "cancel_download") {
+          cancelCalls.push(String(args?.downloadId));
+          return (cancelCalls.length > 1) as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    downloadsStore.setUrl("https://example.com/v1");
+    const dlPromise = downloadsStore.startDownload();
+    expect(downloadsStore.status).toBe("starting");
+
+    // First cancel arrives before active_downloads registration -> returns false, must NOT lock cancelling=true
+    const firstCancel = await downloadsStore.cancelActiveDownload();
+    expect(firstCancel).toBe(false);
+    expect(downloadsStore.cancelling).toBe(false);
+
+    // When started arrives, deferred cancel triggers automatically
+    (emitEvent as ((e: DownloadProgressEvent) => void) | null)?.({
+      event: "started",
+      download_id: downloadsStore.activeDownloadId ?? "dl-1",
+      url: "https://example.com/v1",
+    });
+
+    await vi.waitFor(() => {
+      expect(cancelCalls.length).toBe(2);
+    });
+
+    rejectDownload({ code: "CANCELLED", message: "Operation cancelled" });
+    await dlPromise;
+    expect(downloadsStore.status).toBe("cancelled");
+    expect(downloadsStore.cancelling).toBe(false);
+  });
+
+  it("historyStore discards stale out-of-order search responses", async () => {
+    let resolveSlow!: (rows: unknown) => void;
+    let resolveFast!: (rows: unknown) => void;
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "list_history") {
+          if (args?.query === "a") {
+            return new Promise<T>((resolve) => {
+              resolveSlow = resolve as (rows: unknown) => void;
+            });
+          }
+          return new Promise<T>((resolve) => {
+            resolveFast = resolve as (rows: unknown) => void;
+          });
+        }
+        return [] as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    const slowReq = historyStore.refresh("a");
+    const fastReq = historyStore.refresh("abc");
+
+    resolveFast([
+      {
+        id: "new",
+        title: "ABC Result",
+        url: "https://example.com/abc",
+        ext: "mp4",
+        size_mb: 1,
+        output_dir: "C:/DL",
+        file_path: null,
+        created_at: "2026-07-01T00:00:00Z",
+      },
+    ]);
+    await fastReq;
+    expect(historyStore.entries.map((e) => e.id)).toEqual(["new"]);
+
+    // Older slow response resolves later -> must NOT clobber newer results
+    resolveSlow([
+      {
+        id: "old",
+        title: "Stale A Result",
+        url: "https://example.com/a",
+        ext: "mp4",
+        size_mb: 1,
+        output_dir: "C:/DL",
+        file_path: null,
+        created_at: "2026-07-01T00:00:00Z",
+      },
+    ]);
+    await slowReq;
+    expect(historyStore.entries.map((e) => e.id)).toEqual(["new"]);
   });
 });

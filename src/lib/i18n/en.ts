@@ -53,6 +53,7 @@ export const en = {
   "common.no": "No",
   "common.status": "Status",
   "common.error": "Error",
+  "common.openPathFailed": "Could not open path: {error}",
 
   // Global drag & drop
   "drop.overlayTitle": "Drop URLs or .txt Batch Files",
@@ -103,6 +104,9 @@ export const en = {
   "options.configureCookies": "Configure",
   "options.videoFormats": "Video Formats",
   "options.audioFormats": "Audio Formats",
+  "options.qualityBest": "Best Quality",
+  "options.qualityAudioOnly": "Audio Only",
+  "options.audioBest": "Best",
 
   // Speed Graph
   "speedGraph.title": "Live Transfer Speed",
@@ -157,6 +161,7 @@ export const en = {
   "queue.clearFinished": "Clear Finished",
   "queue.clearAll": "Clear All",
   "queue.parallelWorkers": "Parallel: {count}",
+  "queue.parallelWorkersLabel": "Parallel workers",
   "queue.overallProgress": "Overall Queue Progress",
   "queue.statTotal": "Total",
   "queue.statQueued": "Queued",
@@ -274,6 +279,16 @@ export const en = {
   "transcripts.previewSelectPrompt": "Select a transcript file on the left or run a folder search.",
   "transcripts.previewInFileSearch": "Search inside file...",
   "transcripts.previewCaseSensitive": "Aa",
+  "transcripts.previewCaseSensitiveTitle": "Case sensitive",
+  "transcripts.badgeDryRun": "DRY RUN",
+  "transcripts.badgeMetadataOnly": "METADATA ONLY",
+  "transcripts.status.queued": "Queued",
+  "transcripts.status.running": "Running",
+  "transcripts.status.done": "Done",
+  "transcripts.status.completed": "Completed",
+  "transcripts.status.error": "Error",
+  "transcripts.status.failed": "Failed",
+  "transcripts.status.cancelled": "Cancelled",
   "transcripts.previewDirSearchPlaceholder": "Search across all transcripts in folder...",
   "transcripts.previewDirSearchBtn": "Search Folder",
   "transcripts.previewMatches": "{count} match(es)",
@@ -349,6 +364,7 @@ export const en = {
   "logs.source.transcript": "Transcript",
   "logs.source.player": "Player",
   "logs.source.tools": "Tools",
+  "logs.filterBySource": "Filter by source",
 
   // Playlist Modal
   "playlist.title": "Select Playlist Items",
@@ -362,6 +378,7 @@ export const en = {
   "playlist.applyToDownload": "Use for Download ({count})",
   "playlist.addSelectedToQueue": "Add Selected to Queue ({count})",
   "playlist.noSelection": "Select at least one playlist entry",
+  "playlist.invalidRange": "Enter a valid range matching playlist entries (e.g. 1-5,8)",
 
   // Cookie Modal
   "cookies.title": "Cookie & Authentication Settings",

@@ -63,30 +63,38 @@
   }
 
   function applyRange() {
-    if (!modal) return;
-    const maxIdx = modal.entries.length;
+    if (!modal || modal.entries.length === 0) return;
+    const validIndices = new Set(modal.entries.map((entry) => entry.index));
+    const maxIdx = modal.entries.reduce((m, entry) => Math.max(m, entry.index), 0);
     const next = new Set<number>();
     for (const rawPart of rangeInput.split(",")) {
       const part = rawPart.trim();
       if (!part) continue;
       if (part.includes("-")) {
-        const [a, b] = part.split("-").map((s) => Number.parseInt(s.trim(), 10));
+        const segments = part.split("-");
+        if (segments.length !== 2) continue;
+        const a = Number.parseInt(segments[0].trim(), 10);
+        const b = Number.parseInt(segments[1].trim(), 10);
         if (Number.isInteger(a) && Number.isInteger(b)) {
           const start = Math.max(1, Math.min(a, b));
           const end = Math.min(maxIdx, Math.max(a, b));
           for (let i = start; i <= end; i += 1) {
-            next.add(i);
+            if (validIndices.has(i)) {
+              next.add(i);
+            }
           }
         }
       } else {
         const n = Number.parseInt(part, 10);
-        if (Number.isInteger(n) && n >= 1 && n <= maxIdx) {
+        if (Number.isInteger(n) && validIndices.has(n)) {
           next.add(n);
         }
       }
     }
     if (next.size > 0) {
       selectedIndices = next;
+    } else {
+      toastStore.warning(t("playlist.invalidRange"));
     }
   }
 

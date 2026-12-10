@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from "../i18n/index.svelte";
-  import type { SpeedSample } from "../stores";
+  import { settingsStore, type SpeedSample } from "../stores";
   import { formatSpeed } from "../utils/format";
 
   interface Props {
@@ -46,6 +46,10 @@
     const w = width;
     const h = height;
     const isActive = active;
+    // Track reactive language, theme mode, and accent synchronously so canvas redraws immediately on switch.
+    const waitingLabel = t("speedGraph.waiting");
+    void settingsStore.data.theme_mode;
+    void settingsStore.data.theme_accent;
     if (!canvas) return;
 
     let frameId = 0;
@@ -91,7 +95,7 @@
         ctx.font = "12px 'Segoe UI', system-ui, sans-serif";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(t("speedGraph.waiting"), w / 2, h / 2);
+        ctx.fillText(waitingLabel, w / 2, h / 2);
         return;
       }
 

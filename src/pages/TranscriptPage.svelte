@@ -2,19 +2,32 @@
   import {
     TRANSCRIPT_OUTPUT_FORMATS,
     copyToClipboard,
-    openLocalPath,
     pickDirectory,
-    revealInFolder,
     type TranscriptQueueStatus,
     type TranscriptSearchMatch,
   } from "../lib/api";
   import Icon, { type IconName } from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
-  import { toastStore, transcriptsStore, type TranscriptSubTab } from "../lib/stores";
+  import {
+    toastStore,
+    transcriptsStore,
+    uiStore,
+    type TranscriptSubTab,
+  } from "../lib/stores";
   import { formatBytes, formatIsoTimestamp } from "../lib/utils/format";
 
   let queueBatchText = $state<string>("");
   let confirmClearJobs = $state<boolean>(false);
+  let confirmClearQueue = $state<boolean>(false);
+  let clearJobsTimer: ReturnType<typeof setTimeout> | null = null;
+  let clearQueueTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    return () => {
+      if (clearJobsTimer) clearTimeout(clearJobsTimer);
+      if (clearQueueTimer) clearTimeout(clearQueueTimer);
+    };
+  });
 
   const subTabs: { id: TranscriptSubTab; labelKey: TranslationKey; icon: IconName }[] = [
     { id: "archive", labelKey: "transcripts.tabArchive", icon: "transcripts" },
@@ -70,13 +83,50 @@
   async function handleClearJobs() {
     if (!confirmClearJobs) {
       confirmClearJobs = true;
-      setTimeout(() => {
+      if (clearJobsTimer) clearTimeout(clearJobsTimer);
+      clearJobsTimer = setTimeout(() => {
         confirmClearJobs = false;
+        clearJobsTimer = null;
       }, 3000);
       return;
     }
+    if (clearJobsTimer) {
+      clearTimeout(clearJobsTimer);
+      clearJobsTimer = null;
+    }
     confirmClearJobs = false;
     await transcriptsStore.clearJobs();
+  }
+
+  async function handleClearQueueAll() {
+    if (!confirmClearQueue) {
+      confirmClearQueue = true;
+      if (clearQueueTimer) clearTimeout(clearQueueTimer);
+      clearQueueTimer = setTimeout(() => {
+        confirmClearQueue = false;
+        clearQueueTimer = null;
+      }, 3000);
+      return;
+    }
+    if (clearQueueTimer) {
+      clearTimeout(clearQueueTimer);
+      clearQueueTimer = null;
+    }
+    confirmClearQueue = false;
+    await transcriptsStore.clearQueue(false);
+  }
+
+  function statusLabel(rawStatus: string): string {
+    const key = `transcripts.status.${rawStatus.toLowerCase()}` as TranslationKey;
+    const translated = t(key);
+    return translated === key ? rawStatus : translated;
+  }
+
+  function toggleCaseSensitive() {
+    transcriptsStore.previewCaseSensitive = !transcriptsStore.previewCaseSensitive;
+    if (transcriptsStore.previewResult && transcriptsStore.previewQuery.trim()) {
+      void transcriptsStore.openPreviewFile(transcriptsStore.previewResult.file.path);
+    }
   }
 
   function queueStatusBadge(status: TranscriptQueueStatus): string {
@@ -227,11 +277,16 @@
         {#if transcriptsStore.runningSingle}
           <button
             type="button"
+            disabled={transcriptsStore.cancellingSingle}
             onclick={() => void transcriptsStore.cancelSingle()}
             class="btn-danger flex items-center gap-1.5 px-4 py-2 text-xs"
           >
             <Icon name="stop" size={14} />
-            <span>{t("transcripts.cancelRun")}</span>
+            <span>
+              {transcriptsStore.cancellingSingle
+                ? t("download.cancelling")
+                : t("transcripts.cancelRun")}
+            </span>
           </button>
         {:else}
           <button
@@ -565,10 +620,10 @@
           <div class="flex flex-wrap gap-1.5 text-xs">
             <span class="badge-muted rounded-full px-2.5 py-0.5 uppercase">{rep.output_format}</span>
             {#if rep.dry_run}
-              <span class="badge-yellow rounded-full px-2.5 py-0.5">DRY RUN</span>
+              <span class="badge-yellow rounded-full px-2.5 py-0.5">{t("transcripts.badgeDryRun")}</span>
             {/if}
             {#if rep.metadata_only}
-              <span class="badge-sapphire rounded-full px-2.5 py-0.5">METADATA ONLY</span>
+              <span class="badge-sapphire rounded-full px-2.5 py-0.5">{t("transcripts.badgeMetadataOnly")}</span>
             {/if}
             {#if rep.timestamps}
               <span class="badge-accent rounded-full px-2.5 py-0.5">[HH:MM:SS]</span>
@@ -641,7 +696,7 @@
           {#if rep.output_path}
             <button
               type="button"
-              onclick={() => void openLocalPath(rep.output_path)}
+              onclick={() => void uiStore.openPath(rep.output_path)}
               class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
             >
               <Icon name="folder-open" size={13} />
@@ -659,7 +714,7 @@
           {#if rep.report_path}
             <button
               type="button"
-              onclick={() => void openLocalPath(rep.report_path!)}
+              onclick={() => void uiStore.openPath(rep.report_path!)}
               class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
             >
               <Icon name="file" size={13} />
@@ -669,7 +724,7 @@
           {#if rep.index_path}
             <button
               type="button"
-              onclick={() => void openLocalPath(rep.index_path!)}
+              onclick={() => void uiStore.openPath(rep.index_path!)}
               class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
             >
               <Icon name="file" size={13} />
@@ -679,7 +734,7 @@
           {#if rep.videos_json_path}
             <button
               type="button"
-              onclick={() => void openLocalPath(rep.videos_json_path!)}
+              onclick={() => void uiStore.openPath(rep.videos_json_path!)}
               class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
             >
               <Icon name="file" size={13} />
@@ -689,7 +744,7 @@
           {#if rep.videos_csv_path}
             <button
               type="button"
-              onclick={() => void openLocalPath(rep.videos_csv_path!)}
+              onclick={() => void uiStore.openPath(rep.videos_csv_path!)}
               class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
             >
               <Icon name="file" size={13} />
@@ -755,10 +810,10 @@
           <button
             type="button"
             disabled={transcriptsStore.queueItems.length === 0}
-            onclick={() => void transcriptsStore.clearQueue(false)}
-            class="btn-ghost px-3 py-1.5 text-xs"
+            onclick={() => void handleClearQueueAll()}
+            class={confirmClearQueue ? "btn-danger px-3 py-1.5 text-xs" : "btn-ghost px-3 py-1.5 text-xs"}
           >
-            {t("queue.clearAll")}
+            {confirmClearQueue ? t("common.confirmClear") : t("queue.clearAll")}
           </button>
         </div>
       </div>
@@ -803,7 +858,7 @@
               <div class="min-w-0 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${queueStatusBadge(item.status)}`}>
-                    {item.status}
+                    {statusLabel(item.status)}
                   </span>
                   <span class="badge-muted rounded px-1.5 py-0.5 text-[10px] uppercase">
                     {item.request.output_format}
@@ -812,7 +867,9 @@
                     <span class="badge-muted rounded px-1.5 py-0.5 text-[10px]">[HH:MM:SS]</span>
                   {/if}
                   {#if item.request.metadata_only}
-                    <span class="badge-sapphire rounded px-1.5 py-0.5 text-[10px]">metadata</span>
+                    <span class="badge-sapphire rounded px-1.5 py-0.5 text-[10px]">
+                      {t("transcripts.badgeMetadataOnly")}
+                    </span>
                   {/if}
                   <span class="truncate text-sm font-semibold" style="color: var(--text-primary);">
                     {item.url}
@@ -951,7 +1008,7 @@
                     class:badge-yellow={job.status === "cancelled"}
                     class:badge-muted={job.status !== "completed" && job.status !== "error" && job.status !== "failed" && job.status !== "cancelled"}
                   >
-                    {job.status}
+                    {statusLabel(job.status)}
                   </span>
                   <span class="badge-muted rounded px-1.5 py-0.5 text-[10px] uppercase">
                     {job.output_format}
@@ -984,7 +1041,7 @@
             <div class="flex flex-wrap gap-1.5">
               <button
                 type="button"
-                onclick={() => void openLocalPath(job.output_dir)}
+                onclick={() => void uiStore.openPath(job.output_dir)}
                 class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
               >
                 <Icon name="folder-open" size={12} />
@@ -1001,7 +1058,7 @@
               {#if job.report_path}
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(job.report_path!)}
+                  onclick={() => void uiStore.openPath(job.report_path!)}
                   class="btn-secondary px-2.5 py-1 text-xs"
                 >
                   {t("transcripts.openReport")}
@@ -1010,7 +1067,7 @@
               {#if job.index_path}
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(job.index_path!)}
+                  onclick={() => void uiStore.openPath(job.index_path!)}
                   class="btn-secondary px-2.5 py-1 text-xs"
                 >
                   {t("transcripts.openIndex")}
@@ -1019,7 +1076,7 @@
               {#if job.videos_json_path}
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(job.videos_json_path!)}
+                  onclick={() => void uiStore.openPath(job.videos_json_path!)}
                   class="btn-secondary px-2.5 py-1 text-xs"
                 >
                   {t("transcripts.openVideosJson")}
@@ -1028,7 +1085,7 @@
               {#if job.videos_csv_path}
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(job.videos_csv_path!)}
+                  onclick={() => void uiStore.openPath(job.videos_csv_path!)}
                   class="btn-secondary px-2.5 py-1 text-xs"
                 >
                   {t("transcripts.openVideosCsv")}
@@ -1096,13 +1153,12 @@
 
         <button
           type="button"
-          onclick={() => {
-            transcriptsStore.previewCaseSensitive = !transcriptsStore.previewCaseSensitive;
-          }}
+          onclick={toggleCaseSensitive}
           class={transcriptsStore.previewCaseSensitive
             ? "badge-accent cursor-pointer rounded-lg px-2.5 py-1.5 font-mono text-xs font-bold"
             : "btn-secondary px-2.5 py-1.5 font-mono text-xs"}
-          title="Case sensitive"
+          title={t("transcripts.previewCaseSensitiveTitle")}
+          aria-pressed={transcriptsStore.previewCaseSensitive}
         >
           {t("transcripts.previewCaseSensitive")}
         </button>
@@ -1262,7 +1318,7 @@
                 </button>
                 <button
                   type="button"
-                  onclick={() => void openLocalPath(preview.file.path)}
+                  onclick={() => void uiStore.openPath(preview.file.path)}
                   class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
                 >
                   <Icon name="external" size={12} />
@@ -1270,7 +1326,7 @@
                 </button>
                 <button
                   type="button"
-                  onclick={() => void revealInFolder(preview.file.path)}
+                  onclick={() => void uiStore.revealPath(preview.file.path)}
                   class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
                 >
                   <Icon name="folder-open" size={12} />
@@ -1304,6 +1360,17 @@
                 placeholder={t("transcripts.previewInFileSearch")}
                 bind:value={transcriptsStore.previewQuery}
               />
+              <button
+                type="button"
+                onclick={toggleCaseSensitive}
+                class={transcriptsStore.previewCaseSensitive
+                  ? "badge-accent cursor-pointer rounded-lg px-2 py-1.5 font-mono text-xs font-bold"
+                  : "btn-secondary px-2 py-1.5 font-mono text-xs"}
+                title={t("transcripts.previewCaseSensitiveTitle")}
+                aria-pressed={transcriptsStore.previewCaseSensitive}
+              >
+                {t("transcripts.previewCaseSensitive")}
+              </button>
               <button
                 type="submit"
                 class="btn-secondary px-3 py-1.5 text-xs"

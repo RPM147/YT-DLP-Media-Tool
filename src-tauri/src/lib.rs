@@ -2011,4 +2011,96 @@ mod tests {
             .expect("usize");
         assert_eq!(cleared_jobs, 2);
     }
+
+    #[test]
+    fn opener_capability_scope_allows_real_local_files_and_folders() {
+        let cap_raw = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities/default.json"),
+        )
+        .expect("read default.json");
+        let cap_json: serde_json::Value =
+            serde_json::from_str(&cap_raw).expect("parse default.json");
+        let perms = cap_json["permissions"]
+            .as_array()
+            .expect("permissions array");
+        let allow_paths: Vec<PathBuf> = perms
+            .iter()
+            .filter_map(|p| {
+                let obj = p.as_object()?;
+                if obj.get("identifier")?.as_str()? == "opener:allow-open-path" {
+                    Some(
+                        obj.get("allow")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|e| e.get("path")?.as_str().map(PathBuf::from))
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                }
+            })
+            .flatten()
+            .collect();
+        assert!(
+            !allow_paths.is_empty(),
+            "opener:allow-open-path must declare allowed paths"
+        );
+
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock tauri app");
+        let scope = tauri::fs::Scope::new(
+            &app,
+            &tauri::utils::config::FsScope::Scope {
+                allow: allow_paths,
+                deny: Vec::new(),
+                require_literal_leading_dot: None,
+            },
+        )
+        .expect("construct fs scope");
+
+        let work = tempdir().expect("tempdir");
+        let unicode_dir = work.path().join("Özel Klasör Space");
+        fs::create_dir_all(&unicode_dir).expect("mkdir unicode");
+        let media_file = unicode_dir.join("İstanbul_şarkı.mp4");
+        fs::write(&media_file, b"demo").expect("write media");
+        let report_file = unicode_dir.join("report.json");
+        fs::write(&report_file, b"{}").expect("write report");
+
+        assert!(
+            scope.is_allowed(work.path()),
+            "output directory {:?} must be allowed by opener:allow-open-path scope",
+            work.path()
+        );
+        assert!(
+            scope.is_allowed(&unicode_dir),
+            "unicode directory {:?} must be allowed by opener:allow-open-path scope",
+            unicode_dir
+        );
+        assert!(
+            scope.is_allowed(&media_file),
+            "media file {:?} must be allowed by opener:allow-open-path scope",
+            media_file
+        );
+        assert!(
+            scope.is_allowed(&report_file),
+            "report file {:?} must be allowed by opener:allow-open-path scope",
+            report_file
+        );
+
+        #[cfg(windows)]
+        {
+            for sample in [
+                r"C:\Users\example\Downloads\My Video.mp4",
+                r"D:\Archive\Özel Klasör\001_İstanbul.md",
+                r"E:\Transcripts\report.json",
+                r"C:\",
+            ] {
+                assert!(
+                    scope.is_allowed(sample),
+                    "Windows path {sample:?} must be allowed by opener:allow-open-path scope"
+                );
+            }
+        }
+    }
 }

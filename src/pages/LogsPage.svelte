@@ -117,7 +117,7 @@
     />
 
     <select
-      aria-label="Filter by source"
+      aria-label={t("logs.filterBySource")}
       class="input-field px-2.5 py-1.5 text-xs"
       bind:value={logsStore.sourceFilter}
     >

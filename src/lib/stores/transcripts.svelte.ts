@@ -119,6 +119,7 @@ class TranscriptsStore {
 
   // Standalone execution state
   runningSingle = $state<boolean>(false);
+  cancellingSingle = $state<boolean>(false);
   activeSingleJobId = $state<string | null>(null);
   singleProgress = $state<TranscriptProgress | null>(null);
   lastReport = $state<TranscriptReport | null>(null);
@@ -153,6 +154,9 @@ class TranscriptsStore {
   previewError = $state<string | null>(null);
 
   private unsubscribeListener: (() => void) | null = null;
+  private jobsReqSeq = 0;
+  private previewReqSeq = 0;
+  private dirSearchReqSeq = 0;
 
   get pendingQueueCount(): number {
     return this.summary.queued + this.summary.running_count;
@@ -171,6 +175,7 @@ class TranscriptsStore {
   }
 
   applySettingsDefaults(settings: AppSettings): void {
+    if (this.runningSingle) return;
     const seeded = createDefaultTranscriptRequest(settings, uiStore.cookieSource);
     this.request = {
       ...seeded,
@@ -261,9 +266,34 @@ class TranscriptsStore {
     if (!this.jobSearchQuery.trim()) {
       this.jobs = snapshot.recent_jobs;
     }
+
+    const runningIds = new Set(
+      snapshot.items.filter((i) => i.status === "running").map((i) => i.id)
+    );
+    const nextProgress: Record<string, TranscriptProgress> = {};
+    for (const [id, prog] of Object.entries(this.queueProgress)) {
+      if (runningIds.has(id)) {
+        nextProgress[id] = prog;
+      }
+    }
+    this.queueProgress = nextProgress;
   }
 
-  handleEvent(event: TranscriptEvent): void {
+  private removeQueueProgress(itemId: string): void {
+    if (!(itemId in this.queueProgress)) return;
+    const next = { ...this.queueProgress };
+    delete next[itemId];
+    this.queueProgress = next;
+  }
+
+  handleEvent(event: TranscriptEvent, source: "queue" | "single" = "queue"): void {
+    const isSingle =
+      source === "single" ||
+      !event ||
+      ("item_id" in event &&
+        (!event.item_id ||
+          (this.activeSingleJobId !== null && event.item_id === this.activeSingleJobId)));
+
     switch (event.event) {
       case "snapshot":
         this.applySnapshot({
@@ -318,6 +348,7 @@ class TranscriptsStore {
         const nextItems = this.queueItems.filter((i) => i.id !== event.item_id);
         this.queueItems = nextItems;
         this.summary = recomputeSummary(this.summary, nextItems);
+        this.removeQueueProgress(event.item_id);
         break;
       }
 
@@ -356,6 +387,10 @@ class TranscriptsStore {
         this.queueItems = nextItems;
         this.summary = recomputeSummary(this.summary, nextItems);
 
+        if (event.status !== "running") {
+          this.removeQueueProgress(event.item_id);
+        }
+
         if (event.status === "error" && event.error_code === "COOKIE_DB_LOCKED") {
           const target = nextItems.find((i) => i.id === event.item_id);
           const browser =
@@ -369,15 +404,20 @@ class TranscriptsStore {
             detail: event.error_msg || "Cookie database locked",
             onRetry: async (retryOpts) => {
               if (retryOpts?.withoutCookies && target) {
-                await this.removeQueueItem(event.item_id);
-                await addTranscriptQueueItem({
-                  url: target.url,
-                  request: {
-                    ...target.request,
-                    cookie_source: { kind: "none" },
-                  },
-                });
-                await this.refreshSnapshot();
+                try {
+                  await this.removeQueueItem(event.item_id);
+                  await addTranscriptQueueItem({
+                    url: target.url,
+                    request: {
+                      ...target.request,
+                      cookie_source: { kind: "none" },
+                    },
+                  });
+                  await this.refreshSnapshot();
+                } catch (err) {
+                  toastStore.error(parseAppError(err).message);
+                  return;
+                }
               } else {
                 await this.retryQueueItem(event.item_id);
               }
@@ -389,19 +429,19 @@ class TranscriptsStore {
       }
 
       case "item_progress":
-        if (event.item_id) {
+        if (isSingle || !event.item_id) {
+          this.singleProgress = event.progress;
+        } else {
           this.queueProgress = {
             ...this.queueProgress,
             [event.item_id]: event.progress,
           };
-        } else {
-          this.singleProgress = event.progress;
         }
         break;
 
       case "item_log":
         logsStore.append("transcript", "info", event.line);
-        if (!event.item_id) {
+        if (isSingle || !event.item_id) {
           const next = [...this.recentLines, event.line];
           if (next.length > 80) next.splice(0, next.length - 80);
           this.recentLines = next;
@@ -410,6 +450,9 @@ class TranscriptsStore {
 
       case "item_completed":
         this.lastReport = event.report;
+        if (event.item_id && !isSingle) {
+          this.removeQueueProgress(event.item_id);
+        }
         if (event.job) {
           const exists = this.jobs.some((j) => j.id === event.job?.id);
           this.jobs = exists
@@ -424,23 +467,16 @@ class TranscriptsStore {
         break;
 
       case "item_failed":
-        logsStore.append("transcript", "error", event.error_msg);
-        if (!event.item_id && event.error_code === "COOKIE_DB_LOCKED") {
-          const browser =
-            uiStore.cookieSource.kind === "browser"
-              ? uiStore.cookieSource.browser
-              : "browser";
-          uiStore.openCookieLocked({
-            browser,
-            detail: event.error_msg,
-            onRetry: async () => {
-              await this.runSingle();
-            },
-          });
+        if (event.item_id && !isSingle) {
+          this.removeQueueProgress(event.item_id);
         }
+        logsStore.append("transcript", "error", event.error_msg);
         break;
 
       case "item_cancelled":
+        if (event.item_id && !isSingle) {
+          this.removeQueueProgress(event.item_id);
+        }
         logsStore.append("transcript", "warn", "Transcript item cancelled");
         break;
     }
@@ -458,20 +494,16 @@ class TranscriptsStore {
     req.job_id = jobId;
 
     this.runningSingle = true;
+    this.cancellingSingle = false;
     this.activeSingleJobId = jobId;
     this.singleProgress = null;
     this.singleError = null;
     this.recentLines = [];
     logsStore.append("transcript", "info", `Starting transcript archive: ${req.url}`);
 
-    let handledCookieLock = false;
-
     try {
       const report = await runTranscript(req, (event) => {
-        if (event.event === "item_failed" && event.error_code === "COOKIE_DB_LOCKED") {
-          handledCookieLock = true;
-        }
-        this.handleEvent(event);
+        this.handleEvent(event, "single");
       });
       this.lastReport = report;
       toastStore.success(
@@ -487,24 +519,22 @@ class TranscriptsStore {
       const parsed = parseAppError(err);
       this.singleError = parsed.message;
       if (isCookieDbLockedError(err)) {
-        if (!handledCookieLock) {
-          const browser =
-            typeof parsed.details?.browser === "string"
-              ? parsed.details.browser
-              : uiStore.cookieSource.kind === "browser"
-                ? uiStore.cookieSource.browser
-                : "browser";
-          uiStore.openCookieLocked({
-            browser,
-            detail:
-              typeof parsed.details?.detail === "string"
-                ? parsed.details.detail
-                : parsed.message,
-            onRetry: async () => {
-              await this.runSingle();
-            },
-          });
-        }
+        const browser =
+          typeof parsed.details?.browser === "string"
+            ? parsed.details.browser
+            : uiStore.cookieSource.kind === "browser"
+              ? uiStore.cookieSource.browser
+              : "browser";
+        uiStore.openCookieLocked({
+          browser,
+          detail:
+            typeof parsed.details?.detail === "string"
+              ? parsed.details.detail
+              : parsed.message,
+          onRetry: async () => {
+            await this.runSingle();
+          },
+        });
       } else {
         toastStore.error(parsed.message);
       }
@@ -512,15 +542,22 @@ class TranscriptsStore {
       return null;
     } finally {
       this.runningSingle = false;
+      this.cancellingSingle = false;
       this.activeSingleJobId = null;
     }
   }
 
   async cancelSingle(): Promise<boolean> {
-    if (!this.activeSingleJobId) return false;
+    if (!this.activeSingleJobId || this.cancellingSingle) return false;
+    this.cancellingSingle = true;
     try {
-      return await cancelTranscriptRun(this.activeSingleJobId);
+      const cancelled = await cancelTranscriptRun(this.activeSingleJobId);
+      if (!cancelled) {
+        this.cancellingSingle = false;
+      }
+      return cancelled;
     } catch (err) {
+      this.cancellingSingle = false;
       toastStore.error(parseAppError(err).message);
       return false;
     }
@@ -671,16 +708,24 @@ class TranscriptsStore {
       this.jobSearchQuery = query;
     }
     if (!isTauriRuntime()) return this.jobs;
+    const reqSeq = ++this.jobsReqSeq;
     this.loadingJobs = true;
     try {
       const rows = await listTranscriptJobs(this.jobSearchQuery.trim() || null, 200);
+      if (reqSeq !== this.jobsReqSeq) {
+        return this.jobs;
+      }
       this.jobs = rows;
       return rows;
     } catch (err) {
-      toastStore.error(parseAppError(err).message);
+      if (reqSeq === this.jobsReqSeq) {
+        toastStore.error(parseAppError(err).message);
+      }
       return this.jobs;
     } finally {
-      this.loadingJobs = false;
+      if (reqSeq === this.jobsReqSeq) {
+        this.loadingJobs = false;
+      }
     }
   }
 
@@ -742,6 +787,7 @@ class TranscriptsStore {
     if (queryOverride !== undefined) {
       this.previewQuery = queryOverride ?? "";
     }
+    const reqSeq = ++this.previewReqSeq;
     this.loadingPreview = true;
     this.previewError = null;
     try {
@@ -751,15 +797,22 @@ class TranscriptsStore {
         query: this.previewQuery.trim() || null,
         caseSensitive: this.previewCaseSensitive,
       });
+      if (reqSeq !== this.previewReqSeq) {
+        return this.previewResult;
+      }
       this.previewResult = res;
       return res;
     } catch (err) {
-      const parsed = parseAppError(err);
-      this.previewError = parsed.message;
-      toastStore.error(parsed.message);
+      if (reqSeq === this.previewReqSeq) {
+        const parsed = parseAppError(err);
+        this.previewError = parsed.message;
+        toastStore.error(parsed.message);
+      }
       return null;
     } finally {
-      this.loadingPreview = false;
+      if (reqSeq === this.previewReqSeq) {
+        this.loadingPreview = false;
+      }
     }
   }
 
@@ -771,6 +824,7 @@ class TranscriptsStore {
       return null;
     }
 
+    const reqSeq = ++this.dirSearchReqSeq;
     this.searchingDir = true;
     this.previewError = null;
     try {
@@ -781,15 +835,22 @@ class TranscriptsStore {
         formatFilter:
           this.dirSearchFormatFilter === "all" ? null : this.dirSearchFormatFilter,
       });
+      if (reqSeq !== this.dirSearchReqSeq) {
+        return this.dirSearchResult;
+      }
       this.dirSearchResult = result;
       return result;
     } catch (err) {
-      const parsed = parseAppError(err);
-      this.previewError = parsed.message;
-      toastStore.error(parsed.message);
+      if (reqSeq === this.dirSearchReqSeq) {
+        const parsed = parseAppError(err);
+        this.previewError = parsed.message;
+        toastStore.error(parsed.message);
+      }
       return null;
     } finally {
-      this.searchingDir = false;
+      if (reqSeq === this.dirSearchReqSeq) {
+        this.searchingDir = false;
+      }
     }
   }
 
@@ -809,7 +870,11 @@ class TranscriptsStore {
     this.request = createDefaultTranscriptRequest();
     this.languagesCsv = "en,en-US,en-GB,en-orig";
     this.runningSingle = false;
+    this.cancellingSingle = false;
     this.activeSingleJobId = null;
+    this.jobsReqSeq = 0;
+    this.previewReqSeq = 0;
+    this.dirSearchReqSeq = 0;
     this.singleProgress = null;
     this.lastReport = null;
     this.recentLines = [];

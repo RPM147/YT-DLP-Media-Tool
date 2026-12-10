@@ -55,6 +55,7 @@ export const tr: Record<TranslationKey, string> = {
   "common.no": "Hayır",
   "common.status": "Durum",
   "common.error": "Hata",
+  "common.openPathFailed": "Yol açılamadı: {error}",
 
   // Global drag & drop
   "drop.overlayTitle": "URL veya .txt Toplu Dosya Bırakın",
@@ -105,6 +106,9 @@ export const tr: Record<TranslationKey, string> = {
   "options.configureCookies": "Yapılandır",
   "options.videoFormats": "Video Formatları",
   "options.audioFormats": "Ses Formatları",
+  "options.qualityBest": "En İyi Kalite",
+  "options.qualityAudioOnly": "Sadece Ses",
+  "options.audioBest": "En İyi",
 
   // Speed Graph
   "speedGraph.title": "Canlı İndirme Hızı",
@@ -159,6 +163,7 @@ export const tr: Record<TranslationKey, string> = {
   "queue.clearFinished": "Bitenleri Temizle",
   "queue.clearAll": "Tümünü Temizle",
   "queue.parallelWorkers": "Paralel: {count}",
+  "queue.parallelWorkersLabel": "Paralel işçi sayısı",
   "queue.overallProgress": "Genel Kuyruk İlerlemesi",
   "queue.statTotal": "Toplam",
   "queue.statQueued": "Sırada",
@@ -278,6 +283,16 @@ export const tr: Record<TranslationKey, string> = {
   "transcripts.previewSelectPrompt": "Soldan bir transkript dosyası seçin veya klasörde arama yapın.",
   "transcripts.previewInFileSearch": "Dosya içinde ara...",
   "transcripts.previewCaseSensitive": "Aa",
+  "transcripts.previewCaseSensitiveTitle": "Büyük/küçük harf duyarlı",
+  "transcripts.badgeDryRun": "DENEME",
+  "transcripts.badgeMetadataOnly": "SADECE METADATA",
+  "transcripts.status.queued": "Sırada",
+  "transcripts.status.running": "Çalışıyor",
+  "transcripts.status.done": "Tamamlandı",
+  "transcripts.status.completed": "Tamamlandı",
+  "transcripts.status.error": "Hata",
+  "transcripts.status.failed": "Başarısız",
+  "transcripts.status.cancelled": "İptal",
   "transcripts.previewDirSearchPlaceholder": "Klasördeki tüm transkriptlerde ara...",
   "transcripts.previewDirSearchBtn": "Klasörde Ara",
   "transcripts.previewMatches": "{count} eşleşme",
@@ -353,6 +368,7 @@ export const tr: Record<TranslationKey, string> = {
   "logs.source.transcript": "Transkript",
   "logs.source.player": "Oynatıcı",
   "logs.source.tools": "Araçlar",
+  "logs.filterBySource": "Kaynağa göre filtrele",
 
   // Playlist Modal
   "playlist.title": "Oynatma Listesi Öğelerini Seç",
@@ -366,6 +382,7 @@ export const tr: Record<TranslationKey, string> = {
   "playlist.applyToDownload": "İndirme İçin Kullan ({count})",
   "playlist.addSelectedToQueue": "Seçilenleri Kuyruğa Ekle ({count})",
   "playlist.noSelection": "En az bir oynatma listesi öğesi seçin",
+  "playlist.invalidRange": "Oynatma listesi öğeleriyle eşleşen geçerli bir aralık girin (örn. 1-5,8)",
 
   // Cookie Modal
   "cookies.title": "Çerez & Kimlik Doğrulama Ayarları",

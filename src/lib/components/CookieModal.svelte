@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     SUPPORTED_BROWSERS,
     pickFile,
@@ -13,21 +14,44 @@
   let selectedBrowser = $state<string>("chrome");
   let selectedProfile = $state<string>("");
   let cookieFilePath = $state<string>("");
+  let initializedForOpen = false;
+  let userPickedBrowser = false;
 
   $effect(() => {
     if (uiStore.cookieModalOpen) {
-      const current = uiStore.cookieSource;
-      mode = current.kind;
-      if (current.kind === "browser") {
-        selectedBrowser = current.browser;
-        selectedProfile = current.profile ?? "";
-      } else if (current.kind === "file") {
-        cookieFilePath = current.path;
-      } else {
-        const firstDetected = uiStore.browserProfiles.find((b) => b.detected);
-        if (firstDetected) {
-          selectedBrowser = firstDetected.browser;
+      if (!initializedForOpen) {
+        const current = untrack(() => uiStore.cookieSource);
+        const profiles = untrack(() => uiStore.browserProfiles);
+        mode = current.kind;
+        userPickedBrowser = false;
+        if (current.kind === "browser") {
+          selectedBrowser = current.browser;
+          selectedProfile = current.profile ?? "";
+          userPickedBrowser = true;
+        } else if (current.kind === "file") {
+          cookieFilePath = current.path;
+        } else {
+          selectedProfile = "";
+          const firstDetected = profiles.find((b) => b.detected);
+          if (firstDetected) {
+            selectedBrowser = firstDetected.browser;
+          }
         }
+        initializedForOpen = true;
+      }
+    } else {
+      initializedForOpen = false;
+      userPickedBrowser = false;
+    }
+  });
+
+  // If browser scan finishes after modal opened and user hasn't picked a browser yet,
+  // default selectedBrowser to the first detected browser without touching `mode` or form inputs.
+  $effect(() => {
+    if (uiStore.cookieModalOpen && !userPickedBrowser) {
+      const firstDetected = uiStore.browserProfiles.find((b) => b.detected);
+      if (firstDetected) {
+        selectedBrowser = firstDetected.browser;
       }
     }
   });
@@ -175,6 +199,7 @@
                   onclick={() => {
                     selectedBrowser = browser;
                     selectedProfile = "";
+                    userPickedBrowser = true;
                   }}
                   class="flex cursor-pointer flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors"
                   style={isSelected

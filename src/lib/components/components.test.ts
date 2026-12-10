@@ -23,6 +23,7 @@ import {
   uiStore,
 } from "../stores";
 import CookieLockedModal from "./CookieLockedModal.svelte";
+import CookieModal from "./CookieModal.svelte";
 import OptionsCard from "./OptionsCard.svelte";
 import PlaylistModal from "./PlaylistModal.svelte";
 import SettingsModal from "./SettingsModal.svelte";
@@ -136,15 +137,81 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const checkboxes = target.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
     // checkboxes: embed_metadata, embed_thumbnail, subtitles, write_description
     expect(checkboxes[1].disabled).toBe(true);
+    expect(checkboxes[1].checked).toBe(false);
+
+    // Clearing subtitle languages input must not snap "en" back mid-keystroke; defaults on blur
+    checkboxes[2].click();
+    flushSync();
+    const subLangInput = target.querySelector<HTMLInputElement>('input[placeholder="en,tr"]');
+    expect(subLangInput).not.toBeNull();
+    if (subLangInput) {
+      subLangInput.value = "";
+      subLangInput.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+      expect(subLangInput.value).toBe("");
+
+      subLangInput.dispatchEvent(new Event("blur", { bubbles: true }));
+      flushSync();
+      expect(subLangInput.value).toBe("en");
+    }
 
     unmount(comp);
   });
 
-  it("SpeedGraph renders current, peak, and average transfer readouts", () => {
+  it("SpeedGraph renders metrics and redraws canvas reactively on language/theme switch", () => {
+    const fillTexts: string[] = [];
+    const mockCtx = {
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      setLineDash: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      arc: vi.fn(),
+      createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      fillText: vi.fn((txt: string) => {
+        fillTexts.push(txt);
+      }),
+    };
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        cb(0);
+        return 1;
+      });
+
     const target = document.createElement("div");
     document.body.appendChild(target);
     const comp = mount(SpeedGraph, {
       target,
+      props: {
+        active: false,
+        samples: [],
+      },
+    });
+    flushSync();
+    expect(fillTexts).toContain("Waiting for transfer telemetry...");
+
+    // Switching language to TR must redraw the canvas with Turkish waiting string
+    setLanguage("tr");
+    flushSync();
+    expect(fillTexts).toContain("Aktarım verisi bekleniyor...");
+
+    unmount(comp);
+
+    // Also verify numeric telemetry readouts with samples
+    setLanguage("en");
+    const target2 = document.createElement("div");
+    document.body.appendChild(target2);
+    const comp2 = mount(SpeedGraph, {
+      target: target2,
       props: {
         active: true,
         samples: [
@@ -154,13 +221,13 @@ describe("Svelte 5 component rendering and user interactions", () => {
       },
     });
     flushSync();
+    expect(target2.textContent).toContain("Live Transfer Speed");
+    expect(target2.textContent).toContain("3.00 MiB/s");
+    expect(target2.textContent).toContain("2.00 MiB/s");
 
-    expect(target.textContent).toContain("Live Transfer Speed");
-    expect(target.textContent).toContain("3.00 MiB/s");
-    expect(target.textContent).toContain("2.00 MiB/s");
-    expect(target.querySelector("canvas")).not.toBeNull();
-
-    unmount(comp);
+    unmount(comp2);
+    getCtxSpy.mockRestore();
+    rafSpy.mockRestore();
   });
 
   it("CookieLockedModal triggers Retry Now and Retry Without Cookies callbacks", async () => {
@@ -203,7 +270,8 @@ describe("Svelte 5 component rendering and user interactions", () => {
       entries: [
         { index: 1, id: "v1", title: "Part 1", url: "https://youtube.com/watch?v=v1", duration: 60 },
         { index: 2, id: "v2", title: "Part 2", url: "https://youtube.com/watch?v=v2", duration: 120 },
-        { index: 3, id: "v3", title: "Part 3", url: "https://youtube.com/watch?v=v3", duration: 180 },
+        { index: 4, id: "v4", title: "Part 4 (after gap)", url: "https://youtube.com/watch?v=v4", duration: 180 },
+        { index: 5, id: "v5", title: "Part 5", url: "https://youtube.com/watch?v=v5", duration: 240 },
       ],
     });
 
@@ -215,7 +283,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const rangeInput = target.querySelector<HTMLInputElement>('input[placeholder*="1-10"]');
     expect(rangeInput).not.toBeNull();
     if (rangeInput) {
-      rangeInput.value = "1-2";
+      rangeInput.value = "1-5";
       rangeInput.dispatchEvent(new Event("input", { bubbles: true }));
     }
     const selectRangeBtn = Array.from(target.querySelectorAll("button")).find((b) =>
@@ -224,15 +292,115 @@ describe("Svelte 5 component rendering and user interactions", () => {
     selectRangeBtn?.click();
     flushSync();
 
+    // Must select ONLY real entries {1,2,4,5} (4 items), NOT phantom index 3!
     const applyDownloadBtn = Array.from(target.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("Use for Download (2)")
+      b.textContent?.includes("Use for Download (4)")
     );
     expect(applyDownloadBtn).toBeDefined();
     applyDownloadBtn?.click();
     flushSync();
 
-    expect(downloadsStore.options.playlist_items).toBe("1-2");
+    expect(downloadsStore.options.playlist_items).toBe("1-2,4-5");
     expect(uiStore.playlistModal).toBeNull();
+
+    unmount(comp);
+  });
+
+  it("CookieModal preserves user selection when browser profile scan resolves asynchronously", async () => {
+    let resolveProfiles!: (profiles: unknown) => void;
+    setApiTransport({
+      async invoke<T>(cmd: string): Promise<T> {
+        if (cmd === "detect_browser_profiles") {
+          return new Promise<T>((resolve) => {
+            resolveProfiles = resolve as (profiles: unknown) => void;
+          });
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    uiStore.openCookieModal();
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(CookieModal, { target });
+    flushSync();
+
+    // User immediately chooses "From Browser" and clicks "firefox" before scan completes
+    const fromBrowserBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("From Browser")
+    );
+    fromBrowserBtn?.click();
+    flushSync();
+
+    const firefoxBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.toLowerCase().includes("firefox")
+    );
+    firefoxBtn?.click();
+    flushSync();
+
+    // Now async scan finishes reporting Chrome as detected — must NOT reset mode or firefox!
+    resolveProfiles([
+      { browser: "chrome", detected: true, profile_path: "C:/Chrome", profiles: ["Default"] },
+      { browser: "firefox", detected: true, profile_path: "C:/Firefox", profiles: ["default-release"] },
+    ]);
+    await vi.waitFor(() => {
+      expect(uiStore.browserProfiles.length).toBe(2);
+    });
+    flushSync();
+
+    const applyBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Apply"
+    );
+    applyBtn?.click();
+    flushSync();
+
+    expect(uiStore.cookieSource).toEqual({
+      kind: "browser",
+      browser: "firefox",
+      profile: null,
+    });
+
+    unmount(comp);
+  });
+
+  it("SettingsModal reverts unsaved theme preview when closed via Escape/closeTopmostModal", () => {
+    settingsStore.data = {
+      ...createDefaultSettings(),
+      theme_mode: "dark",
+      theme_accent: "#89b4fa",
+    };
+    document.documentElement.setAttribute("data-theme", "mocha");
+    document.documentElement.style.setProperty("--accent", "#89b4fa");
+
+    uiStore.openSettings("general");
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(SettingsModal, { target });
+    flushSync();
+
+    // Preview Catppuccin Latte + Pink accent without saving
+    const latteBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Catppuccin Latte")
+    );
+    latteBtn?.click();
+    const pinkSwatch = target.querySelector<HTMLButtonElement>('button[aria-label="Pink"]');
+    pinkSwatch?.click();
+    flushSync();
+
+    expect(document.documentElement.getAttribute("data-theme")).toBe("latte");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#f5c2e7");
+
+    // Simulate Escape closing topmost modal
+    uiStore.closeTopmostModal();
+    flushSync();
+
+    expect(uiStore.settingsOpen).toBe(false);
+    expect(document.documentElement.getAttribute("data-theme")).toBe("mocha");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#89b4fa");
 
     unmount(comp);
   });

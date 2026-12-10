@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     ALL_TOOLS,
     AUDIO_FORMATS,
@@ -8,7 +9,6 @@
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
     createDefaultSettings,
-    openLocalPath,
     pickDirectory,
     pickFile,
     type AppSettings,
@@ -25,6 +25,7 @@
     uiStore,
     type SettingsTabId,
   } from "../stores";
+  import { isAudioFormat } from "../utils/format";
   import Icon, { type IconName } from "./Icon.svelte";
 
   let open = $derived(uiStore.settingsOpen);
@@ -42,19 +43,51 @@
   $effect(() => {
     if (uiStore.settingsOpen) {
       if (!initializedForOpen) {
+        const current = untrack(() => settingsStore.data);
         draft = {
-          ...settingsStore.data,
-          custom_tool_paths: { ...settingsStore.data.custom_tool_paths },
+          ...current,
+          custom_tool_paths: { ...current.custom_tool_paths },
         };
         initializedForOpen = true;
-        if (!toolsStore.report) {
+        if (!untrack(() => toolsStore.report)) {
           void toolsStore.refresh();
         }
       }
-    } else {
+    } else if (initializedForOpen) {
       initializedForOpen = false;
+      // Always sync document theme back to persisted settings on close (including Escape key).
+      const saved = untrack(() => settingsStore.data);
+      applyThemeToDocument(saved.theme_mode, saved.theme_accent);
     }
   });
+
+  function qualityLabel(q: string): string {
+    if (q === "Best Quality") return t("options.qualityBest");
+    if (q === "Audio Only") return t("options.qualityAudioOnly");
+    return q;
+  }
+
+  function handleDefaultQualityChange(nextQuality: string) {
+    let nextFormat = draft.default_format;
+    if (nextQuality === "Audio Only" && !isAudioFormat(nextFormat)) {
+      nextFormat = "mp3";
+    } else if (nextQuality !== "Audio Only" && isAudioFormat(nextFormat)) {
+      nextFormat = "mp4";
+    }
+    draft.default_quality = nextQuality;
+    draft.default_format = nextFormat;
+  }
+
+  function handleDefaultFormatChange(nextFormat: string) {
+    let nextQuality = draft.default_quality;
+    if (isAudioFormat(nextFormat)) {
+      nextQuality = "Audio Only";
+    } else if (nextQuality === "Audio Only") {
+      nextQuality = "Best Quality";
+    }
+    draft.default_format = nextFormat;
+    draft.default_quality = nextQuality;
+  }
 
   function previewVisuals() {
     applyThemeToDocument(draft.theme_mode, draft.theme_accent);
@@ -293,9 +326,14 @@
                 <span class="font-medium" style="color: var(--text-secondary);">
                   {t("settings.defaultQuality")}
                 </span>
-                <select class="input-field px-3 py-2 text-sm" bind:value={draft.default_quality}>
+                <select
+                  class="input-field px-3 py-2 text-sm"
+                  value={draft.default_quality}
+                  onchange={(e) =>
+                    handleDefaultQualityChange((e.currentTarget as HTMLSelectElement).value)}
+                >
                   {#each VIDEO_QUALITIES as q (q)}
-                    <option value={q}>{q}</option>
+                    <option value={q}>{qualityLabel(q)}</option>
                   {/each}
                 </select>
               </label>
@@ -304,7 +342,12 @@
                 <span class="font-medium" style="color: var(--text-secondary);">
                   {t("settings.defaultFormat")}
                 </span>
-                <select class="input-field px-3 py-2 text-sm" bind:value={draft.default_format}>
+                <select
+                  class="input-field px-3 py-2 text-sm"
+                  value={draft.default_format}
+                  onchange={(e) =>
+                    handleDefaultFormatChange((e.currentTarget as HTMLSelectElement).value)}
+                >
                   <optgroup label={t("options.videoFormats")}>
                     {#each VIDEO_FORMATS as f (f)}
                       <option value={f}>{f.toUpperCase()}</option>
@@ -324,7 +367,9 @@
                 </span>
                 <select class="input-field px-3 py-2 text-sm" bind:value={draft.default_audio_quality}>
                   {#each AUDIO_QUALITIES as aq (aq)}
-                    <option value={aq}>{aq === "best" ? "Best" : `${aq} kbps`}</option>
+                    <option value={aq}>
+                      {aq === "best" ? t("options.audioBest") : `${aq} kbps`}
+                    </option>
                   {/each}
                 </select>
               </label>
@@ -495,7 +540,12 @@
                 <span>{t("transcripts.metadataOnly")}</span>
               </label>
               <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
-                <input type="checkbox" bind:checked={draft.transcript_auto_fallback} class="h-4 w-4 accent-[var(--accent)]" />
+                <input
+                  type="checkbox"
+                  bind:checked={draft.transcript_auto_fallback}
+                  disabled={draft.transcript_manual_only}
+                  class="h-4 w-4 accent-[var(--accent)]"
+                />
                 <span>{t("transcripts.autoFallback")}</span>
               </label>
               <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
@@ -511,7 +561,7 @@
             <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <label class="flex flex-col gap-1 text-xs">
                 <span class="font-medium" style="color: var(--text-secondary);">{t("transcripts.retries")}</span>
-                <input type="number" min="0" max="20" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_retries} />
+                <input type="number" min="1" max="20" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_retries} />
               </label>
               <label class="flex flex-col gap-1 text-xs">
                 <span class="font-medium" style="color: var(--text-secondary);">{t("transcripts.retryDelay")}</span>
@@ -542,7 +592,7 @@
                 {#if toolsStore.report?.managed_bin_dir}
                   <button
                     type="button"
-                    onclick={() => void openLocalPath(toolsStore.report!.managed_bin_dir)}
+                    onclick={() => void uiStore.openPath(toolsStore.report!.managed_bin_dir)}
                     class="btn-secondary flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
                   >
                     <Icon name="folder-open" size={13} />

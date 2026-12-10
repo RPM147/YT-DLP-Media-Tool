@@ -2,9 +2,7 @@
   import {
     copyToClipboard,
     launchFfplay,
-    openLocalPath,
     parseAppError,
-    revealInFolder,
     type HistoryEntry,
   } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
@@ -14,18 +12,32 @@
     historyStore,
     queueStore,
     toastStore,
+    uiStore,
   } from "../lib/stores";
   import { formatIsoTimestamp, formatSizeMb } from "../lib/utils/format";
 
   let confirmClear = $state<boolean>(false);
+  let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    return () => {
+      if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+    };
+  });
 
   async function handleClear() {
     if (!confirmClear) {
       confirmClear = true;
-      setTimeout(() => {
+      if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = setTimeout(() => {
         confirmClear = false;
+        clearConfirmTimer = null;
       }, 3000);
       return;
+    }
+    if (clearConfirmTimer) {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
     }
     confirmClear = false;
     await historyStore.clear();
@@ -184,7 +196,7 @@
             {#if entry.file_path}
               <button
                 type="button"
-                onclick={() => void openLocalPath(entry.file_path!)}
+                onclick={() => void uiStore.openPath(entry.file_path!)}
                 class="btn-secondary flex items-center gap-1 px-2.5 py-1.5 text-xs"
                 title={t("common.openFile")}
               >
@@ -193,7 +205,7 @@
               </button>
               <button
                 type="button"
-                onclick={() => void revealInFolder(entry.file_path!)}
+                onclick={() => void uiStore.revealPath(entry.file_path!)}
                 class="btn-secondary flex items-center gap-1 px-2.5 py-1.5 text-xs"
                 title={t("common.revealInFolder")}
               >
@@ -212,7 +224,7 @@
             {:else if entry.output_dir}
               <button
                 type="button"
-                onclick={() => void openLocalPath(entry.output_dir)}
+                onclick={() => void uiStore.openPath(entry.output_dir)}
                 class="btn-secondary flex items-center gap-1 px-2.5 py-1.5 text-xs"
               >
                 <Icon name="folder-open" size={12} />

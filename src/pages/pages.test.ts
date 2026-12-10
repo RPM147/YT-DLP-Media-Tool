@@ -262,6 +262,27 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     flushSync();
     expect(target.textContent).toContain("could not play this stream");
 
+    // Replacing the URL input with a NEW video and clicking topbar Open in ffplay must launch the NEW URL (not stale cached Video A)
+    if (urlInput) {
+      urlInput.value = "https://example.com/watch?v=brandnew";
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    }
+    const topFfplayBtn = Array.from(
+      target.querySelectorAll<HTMLButtonElement>("form button")
+    ).find((b) => b.textContent?.includes("Open in ffplay"));
+    expect(topFfplayBtn).toBeDefined();
+    topFfplayBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(ffplayCalls).toHaveLength(2);
+    });
+    expect(ffplayCalls[1]).toMatchObject({
+      target: "https://example.com/watch?v=brandnew",
+      isDirectStream: false,
+      windowTitle: null,
+    });
+
     unmount(comp);
   });
 
@@ -572,5 +593,22 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     });
 
     unmount(comp);
+  });
+
+  it("uiStore.openPath catches opener rejections cleanly and emits an error toast + log entry", async () => {
+    setNativeBridge({
+      openLocalPath: async () => {
+        throw new Error("Path forbidden by OS");
+      },
+    });
+
+    const ok = await uiStore.openPath("C:/Missing/file.mp4");
+    expect(ok).toBe(false);
+    expect(toastStore.items.some((i) => i.variant === "error" && i.message.includes("Path forbidden"))).toBe(
+      true
+    );
+    expect(logsStore.entries.some((e) => e.level === "error" && e.message.includes("C:/Missing/file.mp4"))).toBe(
+      true
+    );
   });
 });

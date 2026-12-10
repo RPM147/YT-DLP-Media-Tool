@@ -15,6 +15,13 @@
   let scheduleInput = $state<string>("");
   let showBatchDrawer = $state<boolean>(false);
   let confirmClearAll = $state<boolean>(false);
+  let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    return () => {
+      if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+    };
+  });
 
   async function enqueueSingle() {
     const trimmed = quickUrl.trim();
@@ -71,10 +78,16 @@
   async function handleClearAll() {
     if (!confirmClearAll) {
       confirmClearAll = true;
-      setTimeout(() => {
+      if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = setTimeout(() => {
         confirmClearAll = false;
+        clearConfirmTimer = null;
       }, 3000);
       return;
+    }
+    if (clearConfirmTimer) {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
     }
     confirmClearAll = false;
     await queueStore.clear(false);
@@ -122,7 +135,7 @@
       >
         <span>{t("queue.parallelWorkers", { count: settingsStore.data.max_concurrent_downloads })}</span>
         <select
-          aria-label="Parallel workers"
+          aria-label={t("queue.parallelWorkersLabel")}
           class="rounded bg-transparent font-semibold outline-none"
           style="color: var(--accent);"
           value={settingsStore.data.max_concurrent_downloads}

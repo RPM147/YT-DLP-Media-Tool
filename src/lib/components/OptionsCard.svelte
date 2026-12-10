@@ -21,10 +21,11 @@
   let { options = $bindable(), disabled = false, compact = false }: Props = $props();
 
   let subtitleLangsText = $state<string>(options.subtitle_langs.join(","));
+  let editingSubLangs = false;
 
   $effect(() => {
     const joined = options.subtitle_langs.join(",");
-    if (parseCsvList(subtitleLangsText).join(",") !== joined) {
+    if (!editingSubLangs && parseCsvList(subtitleLangsText).join(",") !== joined) {
       subtitleLangsText = joined;
     }
   });
@@ -34,6 +35,12 @@
   );
   let thumbSupported = $derived(supportsThumbnailEmbed(options.format));
 
+  function qualityLabel(q: string): string {
+    if (q === "Best Quality") return t("options.qualityBest");
+    if (q === "Audio Only") return t("options.qualityAudioOnly");
+    return q;
+  }
+
   function handleQualityChange(nextQuality: string) {
     let nextFormat = options.format;
     if (nextQuality === "Audio Only" && !isAudioFormat(nextFormat)) {
@@ -41,7 +48,12 @@
     } else if (nextQuality !== "Audio Only" && isAudioFormat(nextFormat)) {
       nextFormat = "mp4";
     }
-    options = { ...options, quality: nextQuality, format: nextFormat };
+    options = {
+      ...options,
+      quality: nextQuality,
+      format: nextFormat,
+      embed_thumbnail: options.embed_thumbnail && supportsThumbnailEmbed(nextFormat),
+    };
   }
 
   function handleFormatChange(nextFormat: string) {
@@ -51,13 +63,27 @@
     } else if (nextQuality === "Audio Only") {
       nextQuality = "Best Quality";
     }
-    options = { ...options, format: nextFormat, quality: nextQuality };
+    options = {
+      ...options,
+      format: nextFormat,
+      quality: nextQuality,
+      embed_thumbnail: options.embed_thumbnail && supportsThumbnailEmbed(nextFormat),
+    };
   }
 
   function handleSubtitleLangsInput(raw: string) {
+    editingSubLangs = true;
     subtitleLangsText = raw;
     const parsed = parseCsvList(raw);
-    options = { ...options, subtitle_langs: parsed.length > 0 ? parsed : ["en"] };
+    options = { ...options, subtitle_langs: parsed };
+  }
+
+  function handleSubtitleLangsBlur() {
+    editingSubLangs = false;
+    const parsed = parseCsvList(subtitleLangsText);
+    const normalized = parsed.length > 0 ? parsed : ["en"];
+    subtitleLangsText = normalized.join(",");
+    options = { ...options, subtitle_langs: normalized };
   }
 
   async function browseOutputDir() {
@@ -107,7 +133,7 @@
         onchange={(e) => handleQualityChange((e.currentTarget as HTMLSelectElement).value)}
       >
         {#each VIDEO_QUALITIES as q (q)}
-          <option value={q}>{q}</option>
+          <option value={q}>{qualityLabel(q)}</option>
         {/each}
       </select>
     </label>
@@ -143,7 +169,7 @@
         disabled={disabled || !isAudioMode}
       >
         {#each AUDIO_QUALITIES as aq (aq)}
-          <option value={aq}>{aq === "best" ? "Best" : `${aq} kbps`}</option>
+          <option value={aq}>{aq === "best" ? t("options.audioBest") : `${aq} kbps`}</option>
         {/each}
       </select>
     </label>
@@ -255,6 +281,7 @@
           placeholder="en,tr"
           value={subtitleLangsText}
           oninput={(e) => handleSubtitleLangsInput((e.currentTarget as HTMLInputElement).value)}
+          onblur={handleSubtitleLangsBlur}
           disabled={disabled || !options.subtitles}
         />
       </label>
