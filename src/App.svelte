@@ -1,81 +1,263 @@
 <script lang="ts">
-  import { fetchAppInfo, formatAppBanner, type AppInfo } from "./lib/appInfo";
+  import { onMount } from "svelte";
+  import {
+    getAppInfo,
+    isTauriRuntime,
+    listenNativeFileDrop,
+    parseAppError,
+  } from "./lib/api";
+  import CookieLockedModal from "./lib/components/CookieLockedModal.svelte";
+  import CookieModal from "./lib/components/CookieModal.svelte";
+  import Icon from "./lib/components/Icon.svelte";
+  import PlaylistModal from "./lib/components/PlaylistModal.svelte";
+  import SettingsModal from "./lib/components/SettingsModal.svelte";
+  import Sidebar from "./lib/components/Sidebar.svelte";
+  import ToastHost from "./lib/components/ToastHost.svelte";
+  import ToolStatusBanner from "./lib/components/ToolStatusBanner.svelte";
+  import { t } from "./lib/i18n/index.svelte";
+  import {
+    downloadsStore,
+    historyStore,
+    logsStore,
+    queueStore,
+    settingsStore,
+    toastStore,
+    toolsStore,
+    transcriptsStore,
+    uiStore,
+  } from "./lib/stores";
+  import DownloadPage from "./pages/DownloadPage.svelte";
+  import HistoryPage from "./pages/HistoryPage.svelte";
+  import LogsPage from "./pages/LogsPage.svelte";
+  import PlayerPage from "./pages/PlayerPage.svelte";
+  import QueuePage from "./pages/QueuePage.svelte";
+  import SearchPage from "./pages/SearchPage.svelte";
+  import TranscriptPage from "./pages/TranscriptPage.svelte";
 
-  let appInfo = $state<AppInfo | null>(null);
-  let theme = $state<"mocha" | "latte">("mocha");
-  let error = $state<string | null>(null);
+  let domDragDepth = 0;
 
-  $effect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-  });
+  async function handleDroppedContent(paths: string[], text: string | null) {
+    const cleanPaths = paths.map((p) => p.trim()).filter(Boolean);
+    const cleanText = text?.trim() || null;
 
-  $effect(() => {
-    let active = true;
-    fetchAppInfo()
-      .then((info) => {
-        if (active) appInfo = info;
-      })
-      .catch((err: unknown) => {
-        if (active) {
-          error = err instanceof Error ? err.message : String(err);
+    if (cleanPaths.length === 0 && !cleanText) return;
+
+    // If a single URL was dropped directly onto Download, Player, or Transcripts, fill it smartly.
+    const isSingleHttpUrl =
+      cleanPaths.length === 0 &&
+      cleanText !== null &&
+      /^https?:\/\/\S+$/i.test(cleanText);
+
+    if (isSingleHttpUrl && uiStore.activePage === "download") {
+      downloadsStore.setUrl(cleanText, { autoFetch: true });
+      toastStore.info(t("drop.urlFilled"));
+      return;
+    }
+    if (isSingleHttpUrl && uiStore.activePage === "player") {
+      uiStore.sendToPlayer(cleanText, true);
+      toastStore.info(t("drop.urlFilled"));
+      return;
+    }
+    if (isSingleHttpUrl && uiStore.activePage === "transcripts") {
+      transcriptsStore.setUrl(cleanText);
+      toastStore.info(t("drop.urlFilled"));
+      return;
+    }
+
+    const opts = downloadsStore.buildCurrentOptions();
+    if (cleanPaths.length > 0) {
+      await queueStore.importDrop(cleanPaths, cleanText, opts);
+    } else if (cleanText) {
+      await queueStore.importText(cleanText, opts);
+    }
+  }
+
+  function onWindowDragEnter(e: DragEvent) {
+    e.preventDefault();
+    domDragDepth += 1;
+    uiStore.dragActive = true;
+  }
+
+  function onWindowDragOver(e: DragEvent) {
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+  }
+
+  function onWindowDragLeave(e: DragEvent) {
+    e.preventDefault();
+    domDragDepth = Math.max(0, domDragDepth - 1);
+    if (domDragDepth === 0) {
+      uiStore.dragActive = false;
+    }
+  }
+
+  async function onWindowDrop(e: DragEvent) {
+    e.preventDefault();
+    domDragDepth = 0;
+    uiStore.dragActive = false;
+
+    const dt = e.dataTransfer;
+    if (!dt) return;
+
+    // Native file drops inside Tauri are handled by onDragDropEvent (with real FS paths);
+    // here we handle dragged browser links/text (preferring text/uri-list when populated to avoid
+    // duplicating single links across text/uri-list + text/plain).
+    const rawUriList = dt.getData("text/uri-list");
+    const cleanedUriLines = rawUriList
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("#"));
+    const plainText = dt.getData("text/plain").trim();
+    const combinedText =
+      cleanedUriLines.length > 0 ? cleanedUriLines.join("\n") : plainText;
+
+    if (combinedText) {
+      await handleDroppedContent([], combinedText);
+    }
+  }
+
+  function onWindowKeyDown(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      uiStore.closeTopmostModal();
+    }
+  }
+
+  onMount(() => {
+    let disposed = false;
+    let unlistenNativeDrop: (() => void) | null = null;
+
+    const bootstrap = async () => {
+      uiStore.isTauri = isTauriRuntime();
+
+      const settings = await settingsStore.load();
+      if (disposed) return;
+
+      downloadsStore.applySettingsDefaults(settings);
+      transcriptsStore.applySettingsDefaults(settings);
+
+      if (uiStore.isTauri) {
+        try {
+          uiStore.appInfo = await getAppInfo();
+        } catch (err) {
+          logsStore.append("app", "warn", parseAppError(err).message);
         }
-      });
+
+        // Single app-wide Channel subscriptions + background hydration
+        await Promise.allSettled([
+          toolsStore.refresh(),
+          uiStore.refreshBrowserProfiles(),
+          queueStore.init(),
+          transcriptsStore.init(),
+          historyStore.refresh(),
+        ]);
+
+        try {
+          unlistenNativeDrop = await listenNativeFileDrop((event) => {
+            if (event.type === "enter") {
+              uiStore.dragActive = true;
+            } else if (event.type === "leave") {
+              uiStore.dragActive = false;
+            } else if (event.type === "drop") {
+              uiStore.dragActive = false;
+              void handleDroppedContent(event.paths, null);
+            }
+          });
+        } catch (err) {
+          logsStore.append("app", "warn", `File drop listener unavailable: ${parseAppError(err).message}`);
+        }
+      } else {
+        logsStore.append("app", "info", t("app.browserPreviewNotice"));
+      }
+    };
+
+    void bootstrap();
 
     return () => {
-      active = false;
+      disposed = true;
+      unlistenNativeDrop?.();
     };
   });
-
-  function toggleTheme() {
-    theme = theme === "mocha" ? "latte" : "mocha";
-  }
 </script>
 
-<main class="flex h-full flex-col items-center justify-center p-8">
-  <section
-    class="w-full max-w-xl rounded-2xl border p-8 shadow-lg"
-    style="background-color: var(--bg-mantle); border-color: var(--surface-0);"
-  >
-    <div class="flex items-center justify-between gap-4">
-      <div>
-        <p class="text-xs font-semibold uppercase tracking-widest" style="color: var(--accent);">
-          Tauri v2 • Rust • Svelte 5
-        </p>
-        <h1 class="mt-1 text-2xl font-bold">RPM's Media Tool</h1>
-      </div>
+<svelte:window
+  ondragenter={onWindowDragEnter}
+  ondragover={onWindowDragOver}
+  ondragleave={onWindowDragLeave}
+  ondrop={(e) => void onWindowDrop(e)}
+  onkeydown={onWindowKeyDown}
+/>
 
-      <button
-        type="button"
-        onclick={toggleTheme}
-        class="cursor-pointer rounded-lg px-3 py-1.5 text-sm font-medium transition-opacity hover:opacity-90"
-        style="background-color: var(--surface-0); color: var(--text-primary);"
+<div class="flex h-full w-full overflow-hidden" style="background-color: var(--bg-base);">
+  <!-- Persistent Navigation Sidebar -->
+  <Sidebar />
+
+  <!-- Main Workspace -->
+  <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    <!-- Missing External Tools Banner -->
+    <ToolStatusBanner />
+
+    <!-- Subtle Browser Preview Banner when running outside Tauri -->
+    {#if !uiStore.isTauri && settingsStore.loaded}
+      <div
+        class="border-b px-5 py-1.5 text-center text-[11px]"
+        style="background-color: var(--bg-crust); border-color: var(--surface-0); color: var(--text-muted);"
       >
-        {theme === "mocha" ? "Catppuccin Latte" : "Catppuccin Mocha"}
-      </button>
-    </div>
+        {t("app.browserPreviewNotice")}
+      </div>
+    {/if}
 
-    <p class="mt-4 text-sm" style="color: var(--text-secondary);">
-      Phase 0 base scaffold is ready. Rust backend, MSVC toolchain, and Svelte 5 frontend are connected.
-    </p>
-
-    <div
-      class="mt-6 rounded-xl border p-4 text-sm"
-      style="background-color: var(--bg-crust); border-color: var(--surface-0);"
-    >
-      {#if appInfo}
-        <p class="font-medium" style="color: var(--green);">
-          {formatAppBanner(appInfo)}
-        </p>
-        <p class="mt-1 text-xs" style="color: var(--text-muted);">
-          AppID: {appInfo.app_id}
-        </p>
-      {:else if error}
-        <p style="color: var(--yellow);">
-          Browser preview mode (Tauri runtime not attached): {error}
-        </p>
-      {:else}
-        <p style="color: var(--text-muted);">Loading backend info…</p>
+    <!-- Active Page Viewport -->
+    <main class="min-h-0 flex-1 overflow-y-auto">
+      {#if uiStore.activePage === "download"}
+        <DownloadPage />
+      {:else if uiStore.activePage === "queue"}
+        <QueuePage />
+      {:else if uiStore.activePage === "search"}
+        <SearchPage />
+      {:else if uiStore.activePage === "transcripts"}
+        <TranscriptPage />
+      {:else if uiStore.activePage === "player"}
+        <PlayerPage />
+      {:else if uiStore.activePage === "history"}
+        <HistoryPage />
+      {:else if uiStore.activePage === "logs"}
+        <LogsPage />
       {/if}
+    </main>
+  </div>
+</div>
+
+<!-- Window-Wide Drag & Drop Overlay -->
+{#if uiStore.dragActive}
+  <div
+    class="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-black/55 p-6 backdrop-blur-xs"
+    aria-hidden="true"
+  >
+    <div
+      class="flex max-w-md flex-col items-center rounded-2xl border-2 border-dashed px-10 py-10 text-center"
+      style="background-color: var(--bg-mantle); border-color: var(--accent); box-shadow: var(--shadow-modal);"
+    >
+      <div
+        class="mb-3 flex h-14 w-14 items-center justify-center rounded-2xl"
+        style="background-color: rgba(var(--accent-rgb), 0.16); color: var(--accent);"
+      >
+        <Icon name="upload" size={26} />
+      </div>
+      <div class="text-base font-bold" style="color: var(--text-primary);">
+        {t("drop.overlayTitle")}
+      </div>
+      <div class="mt-1 text-xs" style="color: var(--text-secondary);">
+        {t("drop.overlaySubtitle")}
+      </div>
     </div>
-  </section>
-</main>
+  </div>
+{/if}
+
+<!-- Modals & Toasts -->
+<PlaylistModal />
+<CookieModal />
+<CookieLockedModal />
+<SettingsModal />
+<ToastHost />

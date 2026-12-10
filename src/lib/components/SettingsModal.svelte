@@ -1,0 +1,675 @@
+<script lang="ts">
+  import {
+    ALL_TOOLS,
+    AUDIO_FORMATS,
+    AUDIO_QUALITIES,
+    CATPPUCCIN_ACCENT_PRESETS,
+    TRANSCRIPT_OUTPUT_FORMATS,
+    VIDEO_FORMATS,
+    VIDEO_QUALITIES,
+    createDefaultSettings,
+    openLocalPath,
+    pickDirectory,
+    pickFile,
+    type AppSettings,
+    type ToolKind,
+    type ToolSource,
+  } from "../api";
+  import { t, type TranslationKey } from "../i18n/index.svelte";
+  import {
+    applyThemeToDocument,
+    downloadsStore,
+    settingsStore,
+    toolsStore,
+    transcriptsStore,
+    uiStore,
+    type SettingsTabId,
+  } from "../stores";
+  import Icon, { type IconName } from "./Icon.svelte";
+
+  let open = $derived(uiStore.settingsOpen);
+  let activeTab = $derived(uiStore.settingsTab);
+  let draft = $state<AppSettings>(createDefaultSettings());
+  let initializedForOpen = false;
+
+  const tabs: { id: SettingsTabId; labelKey: TranslationKey; icon: IconName }[] = [
+    { id: "general", labelKey: "settings.tabGeneral", icon: "settings" },
+    { id: "advanced", labelKey: "settings.tabAdvanced", icon: "sliders" },
+    { id: "transcripts", labelKey: "settings.tabTranscripts", icon: "transcripts" },
+    { id: "tools", labelKey: "settings.tabTools", icon: "wrench" },
+  ];
+
+  $effect(() => {
+    if (uiStore.settingsOpen) {
+      if (!initializedForOpen) {
+        draft = {
+          ...settingsStore.data,
+          custom_tool_paths: { ...settingsStore.data.custom_tool_paths },
+        };
+        initializedForOpen = true;
+        if (!toolsStore.report) {
+          void toolsStore.refresh();
+        }
+      }
+    } else {
+      initializedForOpen = false;
+    }
+  });
+
+  function previewVisuals() {
+    applyThemeToDocument(draft.theme_mode, draft.theme_accent);
+  }
+
+  function closeAndRevert() {
+    applyThemeToDocument(settingsStore.data.theme_mode, settingsStore.data.theme_accent);
+    uiStore.closeSettings();
+  }
+
+  async function saveAll() {
+    const saved = await settingsStore.save(draft);
+    if (saved) {
+      downloadsStore.applySettingsDefaults(saved);
+      transcriptsStore.applySettingsDefaults(saved);
+      void toolsStore.refresh();
+      uiStore.closeSettings();
+    }
+  }
+
+  function resetToDefaults() {
+    const defaults = createDefaultSettings();
+    draft = {
+      ...defaults,
+      download_path: draft.download_path || defaults.download_path,
+      transcript_output_path: draft.transcript_output_path || defaults.transcript_output_path,
+    };
+    previewVisuals();
+  }
+
+  async function browseDownloadPath() {
+    const picked = await pickDirectory(t("settings.downloadPath"), draft.download_path);
+    if (picked) draft.download_path = picked;
+  }
+
+  async function browseTranscriptPath() {
+    const picked = await pickDirectory(
+      t("transcripts.outputDir"),
+      draft.transcript_output_path
+    );
+    if (picked) draft.transcript_output_path = picked;
+  }
+
+  async function browseCustomTool(tool: ToolKind) {
+    const picked = await pickFile(tool, undefined, draft.custom_tool_paths[tool]);
+    if (picked) {
+      draft.custom_tool_paths = { ...draft.custom_tool_paths, [tool]: picked };
+    }
+  }
+
+  function updateCustomToolPath(tool: ToolKind, value: string) {
+    const next = { ...draft.custom_tool_paths };
+    if (value.trim()) {
+      next[tool] = value;
+    } else {
+      delete next[tool];
+    }
+    draft.custom_tool_paths = next;
+  }
+
+  function sourceLabel(source: ToolSource | null): string {
+    if (!source) return "-";
+    const key = `tools.source.${source}` as TranslationKey;
+    return t(key);
+  }
+</script>
+
+{#if open}
+  <div
+    class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="settings-modal-title"
+  >
+    <div
+      class="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border"
+      style="background-color: var(--bg-mantle); border-color: var(--surface-1); box-shadow: var(--shadow-modal);"
+    >
+      <!-- Header -->
+      <div class="flex items-center justify-between border-b px-5 py-4" style="border-color: var(--surface-0);">
+        <div class="flex items-center gap-2.5">
+          <span style="color: var(--accent);">
+            <Icon name="settings" size={18} />
+          </span>
+          <h2 id="settings-modal-title" class="text-base font-bold" style="color: var(--text-primary);">
+            {t("settings.title")}
+          </h2>
+        </div>
+        <button
+          type="button"
+          onclick={closeAndRevert}
+          aria-label={t("common.close")}
+          class="btn-ghost p-1.5"
+        >
+          <Icon name="x" size={16} />
+        </button>
+      </div>
+
+      <!-- Tabs Bar -->
+      <div class="flex flex-wrap gap-1 border-b px-5 py-2.5" style="border-color: var(--surface-0); background-color: var(--bg-crust);" role="tablist">
+        {#each tabs as tab (tab.id)}
+          {@const selected = activeTab === tab.id}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            onclick={() => uiStore.openSettings(tab.id)}
+            class="flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors"
+            style={selected
+              ? "background-color: rgba(var(--accent-rgb), 0.18); color: var(--accent);"
+              : "background-color: transparent; color: var(--text-secondary);"}
+          >
+            <Icon name={tab.icon} size={14} />
+            <span>{t(tab.labelKey)}</span>
+          </button>
+        {/each}
+      </div>
+
+      <!-- Tab Content -->
+      <div class="flex-1 overflow-y-auto p-5">
+        {#if activeTab === "general"}
+          <div class="space-y-5">
+            <!-- Download Directory -->
+            <div class="space-y-1.5">
+              <span class="text-xs font-semibold" style="color: var(--text-secondary);">
+                {t("settings.downloadPath")}
+              </span>
+              <div class="flex gap-2">
+                <input
+                  type="text"
+                  class="input-field min-w-0 flex-1 px-3 py-2 text-sm"
+                  bind:value={draft.download_path}
+                />
+                <button
+                  type="button"
+                  onclick={() => void browseDownloadPath()}
+                  class="btn-secondary flex items-center gap-1.5 px-3 py-2 text-xs"
+                >
+                  <Icon name="folder" size={14} />
+                  <span>{t("common.browse")}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Theme & Language -->
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div class="space-y-1.5">
+                <span class="text-xs font-semibold" style="color: var(--text-secondary);">
+                  {t("settings.themeMode")}
+                </span>
+                <div class="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onclick={() => {
+                      draft.theme_mode = "dark";
+                      previewVisuals();
+                    }}
+                    class="flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold"
+                    style={draft.theme_mode === "dark"
+                      ? "background-color: rgba(var(--accent-rgb), 0.16); border-color: var(--accent); color: var(--accent);"
+                      : "background-color: var(--bg-crust); border-color: var(--surface-0); color: var(--text-secondary);"}
+                  >
+                    <Icon name="moon" size={14} />
+                    <span>{t("nav.themeDark")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onclick={() => {
+                      draft.theme_mode = "light";
+                      previewVisuals();
+                    }}
+                    class="flex cursor-pointer items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-semibold"
+                    style={draft.theme_mode === "light"
+                      ? "background-color: rgba(var(--accent-rgb), 0.16); border-color: var(--accent); color: var(--accent);"
+                      : "background-color: var(--bg-crust); border-color: var(--surface-0); color: var(--text-secondary);"}
+                  >
+                    <Icon name="sun" size={14} />
+                    <span>{t("nav.themeLight")}</span>
+                  </button>
+                </div>
+              </div>
+
+              <label class="flex flex-col gap-1.5 text-xs">
+                <span class="font-semibold" style="color: var(--text-secondary);">
+                  {t("settings.language")}
+                </span>
+                <select class="input-field px-3 py-2.5 text-sm" bind:value={draft.language}>
+                  <option value="en">{t("settings.languageEn")}</option>
+                  <option value="tr">{t("settings.languageTr")}</option>
+                </select>
+              </label>
+            </div>
+
+            <!-- Accent Color Picker -->
+            <div class="space-y-2">
+              <span class="text-xs font-semibold" style="color: var(--text-secondary);">
+                {t("settings.accentColor")}
+              </span>
+              <div class="flex flex-wrap items-center gap-2">
+                {#each CATPPUCCIN_ACCENT_PRESETS as swatch (swatch.hex)}
+                  {@const selected = draft.theme_accent.toLowerCase() === swatch.hex.toLowerCase()}
+                  <button
+                    type="button"
+                    title={swatch.name}
+                    aria-label={swatch.name}
+                    onclick={() => {
+                      draft.theme_accent = swatch.hex;
+                      previewVisuals();
+                    }}
+                    class="h-7 w-7 cursor-pointer rounded-full transition-transform hover:scale-110"
+                    style={`background-color: ${swatch.hex}; box-shadow: ${selected ? "0 0 0 2px var(--bg-mantle), 0 0 0 4px var(--text-primary)" : "none"};`}
+                  ></button>
+                {/each}
+
+                <div class="ml-2 flex items-center gap-2">
+                  <input
+                    type="color"
+                    bind:value={draft.theme_accent}
+                    oninput={previewVisuals}
+                    class="h-7 w-9 cursor-pointer rounded border bg-transparent"
+                    style="border-color: var(--surface-1);"
+                  />
+                  <input
+                    type="text"
+                    class="input-field w-24 px-2 py-1 font-mono text-xs"
+                    bind:value={draft.theme_accent}
+                    oninput={previewVisuals}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <!-- Default Media Choices -->
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">
+                  {t("settings.defaultQuality")}
+                </span>
+                <select class="input-field px-3 py-2 text-sm" bind:value={draft.default_quality}>
+                  {#each VIDEO_QUALITIES as q (q)}
+                    <option value={q}>{q}</option>
+                  {/each}
+                </select>
+              </label>
+
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">
+                  {t("settings.defaultFormat")}
+                </span>
+                <select class="input-field px-3 py-2 text-sm" bind:value={draft.default_format}>
+                  <optgroup label={t("options.videoFormats")}>
+                    {#each VIDEO_FORMATS as f (f)}
+                      <option value={f}>{f.toUpperCase()}</option>
+                    {/each}
+                  </optgroup>
+                  <optgroup label={t("options.audioFormats")}>
+                    {#each AUDIO_FORMATS as f (f)}
+                      <option value={f}>{f.toUpperCase()}</option>
+                    {/each}
+                  </optgroup>
+                </select>
+              </label>
+
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">
+                  {t("settings.defaultAudioQuality")}
+                </span>
+                <select class="input-field px-3 py-2 text-sm" bind:value={draft.default_audio_quality}>
+                  {#each AUDIO_QUALITIES as aq (aq)}
+                    <option value={aq}>{aq === "best" ? "Best" : `${aq} kbps`}</option>
+                  {/each}
+                </select>
+              </label>
+            </div>
+
+            <!-- Desktop Integration -->
+            <div class="panel-inset space-y-3 p-4">
+              <label class="flex cursor-pointer items-start gap-3">
+                <input
+                  type="checkbox"
+                  bind:checked={draft.minimize_to_tray}
+                  class="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                />
+                <div>
+                  <div class="text-xs font-semibold" style="color: var(--text-primary);">
+                    {t("settings.minimizeToTray")}
+                  </div>
+                  <div class="text-[11px]" style="color: var(--text-muted);">
+                    {t("settings.minimizeToTrayDesc")}
+                  </div>
+                </div>
+              </label>
+
+              <label class="flex cursor-pointer items-start gap-3">
+                <input
+                  type="checkbox"
+                  bind:checked={draft.notify_on_complete}
+                  class="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                />
+                <div>
+                  <div class="text-xs font-semibold" style="color: var(--text-primary);">
+                    {t("settings.notifyOnComplete")}
+                  </div>
+                  <div class="text-[11px]" style="color: var(--text-muted);">
+                    {t("settings.notifyOnCompleteDesc")}
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+        {:else if activeTab === "advanced"}
+          <div class="space-y-5">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-semibold" style="color: var(--text-secondary);">
+                  {t("settings.maxConcurrent")}
+                </span>
+                <input
+                  type="number"
+                  min="1"
+                  max="4"
+                  class="input-field tabular-nums px-3 py-2 text-sm"
+                  bind:value={draft.max_concurrent_downloads}
+                />
+              </label>
+
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-semibold" style="color: var(--text-secondary);">
+                  {t("settings.concurrentFragments")}
+                </span>
+                <input
+                  type="number"
+                  min="1"
+                  max="32"
+                  class="input-field tabular-nums px-3 py-2 text-sm"
+                  bind:value={draft.concurrent_fragments}
+                />
+              </label>
+
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-semibold" style="color: var(--text-secondary);">
+                  {t("settings.maxHistory")}
+                </span>
+                <input
+                  type="number"
+                  min="1"
+                  max="10000"
+                  class="input-field tabular-nums px-3 py-2 text-sm"
+                  bind:value={draft.max_history}
+                />
+              </label>
+            </div>
+
+            <div class="panel-inset space-y-2.5 p-4">
+              <div class="text-xs font-semibold" style="color: var(--text-primary);">
+                {t("settings.defaultEmbeds")}
+              </div>
+              <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2 text-xs">
+                <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                  <input type="checkbox" bind:checked={draft.embed_metadata} class="h-4 w-4 accent-[var(--accent)]" />
+                  <span>{t("options.embedMetadata")}</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                  <input type="checkbox" bind:checked={draft.embed_thumbnail} class="h-4 w-4 accent-[var(--accent)]" />
+                  <span>{t("options.embedThumbnail")}</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                  <input type="checkbox" bind:checked={draft.embed_subtitles} class="h-4 w-4 accent-[var(--accent)]" />
+                  <span>{t("options.subtitles")}</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                  <input type="checkbox" bind:checked={draft.write_description} class="h-4 w-4 accent-[var(--accent)]" />
+                  <span>{t("options.writeDescription")}</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        {:else if activeTab === "transcripts"}
+          <div class="space-y-4">
+            <div class="space-y-1.5">
+              <span class="text-xs font-semibold" style="color: var(--text-secondary);">
+                {t("transcripts.outputDir")}
+              </span>
+              <div class="flex gap-2">
+                <input
+                  type="text"
+                  class="input-field min-w-0 flex-1 px-3 py-2 text-sm"
+                  bind:value={draft.transcript_output_path}
+                />
+                <button
+                  type="button"
+                  onclick={() => void browseTranscriptPath()}
+                  class="btn-secondary flex items-center gap-1.5 px-3 py-2 text-xs"
+                >
+                  <Icon name="folder" size={14} />
+                  <span>{t("common.browse")}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-semibold" style="color: var(--text-secondary);">
+                  {t("transcripts.languages")}
+                </span>
+                <input
+                  type="text"
+                  class="input-field px-3 py-2 text-sm"
+                  bind:value={draft.transcript_languages}
+                />
+              </label>
+
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-semibold" style="color: var(--text-secondary);">
+                  {t("transcripts.outputFormat")}
+                </span>
+                <select class="input-field px-3 py-2 text-sm" bind:value={draft.transcript_output_format}>
+                  {#each TRANSCRIPT_OUTPUT_FORMATS as fmt (fmt)}
+                    <option value={fmt}>
+                      {fmt === "both"
+                        ? t("transcripts.formatBoth")
+                        : fmt === "txt"
+                          ? t("transcripts.formatTxt")
+                          : t("transcripts.formatMd")}
+                    </option>
+                  {/each}
+                </select>
+              </label>
+            </div>
+
+            <div class="panel-inset grid grid-cols-1 gap-2.5 p-4 text-xs sm:grid-cols-2">
+              <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                <input type="checkbox" bind:checked={draft.transcript_timestamps} class="h-4 w-4 accent-[var(--accent)]" />
+                <span>{t("transcripts.timestamps")}</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                <input type="checkbox" bind:checked={draft.transcript_metadata_only} class="h-4 w-4 accent-[var(--accent)]" />
+                <span>{t("transcripts.metadataOnly")}</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                <input type="checkbox" bind:checked={draft.transcript_auto_fallback} class="h-4 w-4 accent-[var(--accent)]" />
+                <span>{t("transcripts.autoFallback")}</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                <input type="checkbox" bind:checked={draft.transcript_manual_only} class="h-4 w-4 accent-[var(--accent)]" />
+                <span>{t("transcripts.manualOnly")}</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                <input type="checkbox" bind:checked={draft.transcript_keep_cues} class="h-4 w-4 accent-[var(--accent)]" />
+                <span>{t("transcripts.keepCues")}</span>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">{t("transcripts.retries")}</span>
+                <input type="number" min="0" max="20" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_retries} />
+              </label>
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">{t("transcripts.retryDelay")}</span>
+                <input type="number" min="0" step="0.5" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_retry_delay} />
+              </label>
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">{t("transcripts.delay")}</span>
+                <input type="number" min="0" step="0.1" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_delay} />
+              </label>
+              <label class="flex flex-col gap-1 text-xs">
+                <span class="font-medium" style="color: var(--text-secondary);">{t("transcripts.progressInterval")}</span>
+                <input type="number" min="1" max="1000" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_progress_interval} />
+              </label>
+            </div>
+          </div>
+        {:else if activeTab === "tools"}
+          <div class="space-y-4">
+            <div class="panel-inset flex flex-wrap items-center justify-between gap-2 p-3.5 text-xs">
+              <div class="min-w-0">
+                <div class="font-semibold" style="color: var(--text-secondary);">
+                  {t("settings.managedBinDir")}
+                </div>
+                <div class="mt-0.5 truncate font-mono text-[11px]" style="color: var(--text-muted);">
+                  {toolsStore.report?.managed_bin_dir ?? "%APPDATA%/RPMsMediaTool/bin"}
+                </div>
+              </div>
+              <div class="flex items-center gap-2">
+                {#if toolsStore.report?.managed_bin_dir}
+                  <button
+                    type="button"
+                    onclick={() => void openLocalPath(toolsStore.report!.managed_bin_dir)}
+                    class="btn-secondary flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
+                  >
+                    <Icon name="folder-open" size={13} />
+                    <span>{t("common.openFolder")}</span>
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  disabled={toolsStore.loading}
+                  onclick={() => void toolsStore.refresh()}
+                  class="btn-secondary flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
+                >
+                  <Icon name="refresh" size={13} class={toolsStore.loading ? "animate-spin-smooth" : ""} />
+                  <span>{t("common.refresh")}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="space-y-2.5">
+              {#each ALL_TOOLS as toolName (toolName)}
+                {@const status = toolsStore.tools.find((x) => x.tool === toolName)}
+                {@const busy = toolsStore.isInstalling(toolName)}
+                <div
+                  class="rounded-xl border p-3.5"
+                  style="background-color: var(--bg-base); border-color: var(--surface-0);"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex items-center gap-2.5">
+                      <span class="font-mono text-sm font-bold" style="color: var(--text-primary);">
+                        {toolName}
+                      </span>
+                      <span
+                        class="rounded-full px-2 py-0.5 text-[11px] font-semibold"
+                        class:badge-green={status?.available}
+                        class:badge-red={!status?.available}
+                      >
+                        {status?.available ? t("tools.available") : t("tools.missing")}
+                      </span>
+                      {#if status?.source}
+                        <span class="badge-muted rounded-full px-2 py-0.5 text-[10px]">
+                          {sourceLabel(status.source)}
+                        </span>
+                      {/if}
+                      {#if status?.version}
+                        <span class="font-mono text-xs" style="color: var(--text-secondary);">
+                          {status.version}
+                        </span>
+                      {/if}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={busy || toolsStore.isAnyInstalling}
+                      onclick={() => void toolsStore.install(toolName)}
+                      class={status?.available ? "btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs" : "btn-primary flex items-center gap-1.5 px-3 py-1.5 text-xs"}
+                    >
+                      <Icon
+                        name={busy ? "refresh" : "shield"}
+                        size={13}
+                        class={busy ? "animate-spin-smooth" : ""}
+                      />
+                      <span>
+                        {busy
+                          ? t("tools.installing", { tool: toolName })
+                          : status?.available
+                            ? t("tools.reinstall")
+                            : t("tools.install", { tool: toolName })}
+                      </span>
+                    </button>
+                  </div>
+
+                  {#if status?.path}
+                    <div class="mt-1.5 truncate font-mono text-[11px]" style="color: var(--text-muted);">
+                      {status.path}
+                    </div>
+                  {/if}
+                  {#if status?.error}
+                    <div class="mt-1 text-xs" style="color: var(--red);">
+                      {status.error}
+                    </div>
+                  {/if}
+
+                  <!-- Optional custom path override -->
+                  <div class="mt-2.5 flex gap-2">
+                    <input
+                      type="text"
+                      class="input-field min-w-0 flex-1 px-2.5 py-1.5 font-mono text-xs"
+                      placeholder={t("settings.customPathPlaceholder")}
+                      value={draft.custom_tool_paths[toolName] ?? ""}
+                      oninput={(e) =>
+                        updateCustomToolPath(toolName, (e.currentTarget as HTMLInputElement).value)}
+                    />
+                    <button
+                      type="button"
+                      onclick={() => void browseCustomTool(toolName)}
+                      class="btn-secondary px-2.5 py-1.5 text-xs"
+                    >
+                      {t("common.browse")}
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <!-- Footer -->
+      <div class="flex flex-wrap items-center justify-between gap-2 border-t px-5 py-3.5" style="border-color: var(--surface-0);">
+        <button type="button" onclick={resetToDefaults} class="btn-ghost px-3 py-2 text-xs">
+          {t("settings.resetDefaults")}
+        </button>
+
+        <div class="flex items-center gap-2">
+          <button type="button" onclick={closeAndRevert} class="btn-secondary px-4 py-2 text-xs">
+            {t("common.cancel")}
+          </button>
+          <button
+            type="button"
+            disabled={settingsStore.saving}
+            onclick={() => void saveAll()}
+            class="btn-primary px-5 py-2 text-xs"
+          >
+            {settingsStore.saving ? t("common.saving") : t("common.save")}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}

@@ -1,0 +1,448 @@
+import {
+  cancelDownload,
+  createDefaultDownloadOptions,
+  downloadMedia,
+  getInfo,
+  getPlaylistEntries,
+  isCancelledError,
+  isCookieDbLockedError,
+  parseAppError,
+  type AppSettings,
+  type DownloadOptions,
+  type DownloadProgressEvent,
+  type DownloadResult,
+  type PostProcessStage,
+  type VideoInfo,
+} from "../api";
+import { t } from "../i18n/index.svelte";
+import { historyStore } from "./history.svelte";
+import { logsStore } from "./logs.svelte";
+import { settingsStore } from "./settings.svelte";
+import { toastStore } from "./toast.svelte";
+import { uiStore } from "./ui.svelte";
+
+export type DownloadLifecycleStatus =
+  | "idle"
+  | "starting"
+  | "downloading"
+  | "post_processing"
+  | "completed"
+  | "cancelled"
+  | "error";
+
+export interface SpeedSample {
+  timestamp: number;
+  bytesPerSec: number;
+}
+
+const MAX_SPEED_SAMPLES = 90;
+
+function generateId(prefix: string): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+class DownloadsStore {
+  options = $state<DownloadOptions>(createDefaultDownloadOptions());
+  videoInfo = $state<VideoInfo | null>(null);
+  fetchingInfo = $state<boolean>(false);
+  fetchError = $state<string | null>(null);
+
+  status = $state<DownloadLifecycleStatus>("idle");
+  activeDownloadId = $state<string | null>(null);
+  cancelling = $state<boolean>(false);
+
+  percent = $state<number>(0);
+  downloadedBytes = $state<number>(0);
+  totalBytes = $state<number | null>(null);
+  speedBytesPerSec = $state<number | null>(null);
+  speedText = $state<string>("");
+  etaSeconds = $state<number | null>(null);
+  etaText = $state<string>("");
+  fragmentIndex = $state<number | null>(null);
+  fragmentCount = $state<number | null>(null);
+  filename = $state<string | null>(null);
+  postProcessStage = $state<PostProcessStage | null>(null);
+  postProcessMessage = $state<string>("");
+  lastResult = $state<DownloadResult | null>(null);
+  errorMessage = $state<string | null>(null);
+
+  speedSamples = $state<SpeedSample[]>([]);
+
+  get isActive(): boolean {
+    return (
+      this.status === "starting" ||
+      this.status === "downloading" ||
+      this.status === "post_processing"
+    );
+  }
+
+  applySettingsDefaults(settings: AppSettings): void {
+    this.options = {
+      ...this.options,
+      quality: settings.default_quality,
+      format: settings.default_format,
+      output_dir: settings.download_path,
+      audio_quality: settings.default_audio_quality,
+      subtitles: settings.embed_subtitles,
+      embed_thumbnail: settings.embed_thumbnail,
+      embed_metadata: settings.embed_metadata,
+      write_description: settings.write_description,
+      concurrent_fragments: settings.concurrent_fragments,
+    };
+  }
+
+  setUrl(url: string, options?: { autoFetch?: boolean }): void {
+    this.options.url = url;
+    this.fetchError = null;
+    if (options?.autoFetch && url.trim()) {
+      void this.fetchInfo(url);
+    }
+  }
+
+  setPlaylistItems(expr: string | null): void {
+    this.options.playlist_items = expr && expr.trim() ? expr.trim() : null;
+  }
+
+  buildCurrentOptions(urlOverride?: string): DownloadOptions {
+    return {
+      ...this.options,
+      url: (urlOverride ?? this.options.url).trim(),
+      output_dir: this.options.output_dir.trim() || settingsStore.data.download_path,
+      subtitle_langs: [...this.options.subtitle_langs],
+      cookie_source: uiStore.cookieSource,
+      playlist_items: this.options.playlist_items?.trim() || null,
+      start_time: this.options.start_time?.trim() || null,
+      end_time: this.options.end_time?.trim() || null,
+      download_id: null,
+    };
+  }
+
+  async fetchInfo(urlOverride?: string): Promise<VideoInfo | null> {
+    const targetUrl = (urlOverride ?? this.options.url).trim();
+    if (!targetUrl) {
+      toastStore.warning(t("download.enterUrlFirst"));
+      return null;
+    }
+
+    this.options.url = targetUrl;
+    this.fetchingInfo = true;
+    this.fetchError = null;
+    logsStore.append("download", "info", `Fetching info for ${targetUrl}`);
+
+    try {
+      const info = await getInfo(targetUrl, uiStore.cookieSource);
+      this.videoInfo = info;
+      logsStore.append("download", "success", `Loaded metadata: ${info.title}`);
+      return info;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      this.fetchError = parsed.message;
+      if (isCookieDbLockedError(err)) {
+        const browser =
+          typeof parsed.details?.browser === "string"
+            ? parsed.details.browser
+            : uiStore.cookieSource.kind === "browser"
+              ? uiStore.cookieSource.browser
+              : "browser";
+        uiStore.openCookieLocked({
+          browser,
+          detail:
+            typeof parsed.details?.detail === "string"
+              ? parsed.details.detail
+              : parsed.message,
+          onRetry: async () => {
+            await this.fetchInfo(targetUrl);
+          },
+        });
+      } else {
+        toastStore.error(parsed.message);
+        logsStore.append("download", "error", `Fetch info failed: ${parsed.message}`);
+      }
+      return null;
+    } finally {
+      this.fetchingInfo = false;
+    }
+  }
+
+  async openPlaylistSelector(urlOverride?: string): Promise<void> {
+    const targetUrl = (urlOverride ?? this.options.url).trim();
+    if (!targetUrl) {
+      toastStore.warning(t("download.enterUrlFirst"));
+      return;
+    }
+
+    uiStore.openPlaylistModal({
+      url: targetUrl,
+      title: this.videoInfo?.title || targetUrl,
+      entries: this.videoInfo?.entries ?? [],
+      loading: true,
+      error: null,
+    });
+
+    try {
+      const entries = await getPlaylistEntries(targetUrl, uiStore.cookieSource);
+      uiStore.openPlaylistModal({
+        url: targetUrl,
+        title: this.videoInfo?.title || targetUrl,
+        entries,
+        loading: false,
+        error: null,
+      });
+    } catch (err) {
+      const parsed = parseAppError(err);
+      if (isCookieDbLockedError(err)) {
+        uiStore.closePlaylistModal();
+        const browser =
+          typeof parsed.details?.browser === "string"
+            ? parsed.details.browser
+            : uiStore.cookieSource.kind === "browser"
+              ? uiStore.cookieSource.browser
+              : "browser";
+        uiStore.openCookieLocked({
+          browser,
+          detail:
+            typeof parsed.details?.detail === "string"
+              ? parsed.details.detail
+              : parsed.message,
+          onRetry: async () => {
+            await this.openPlaylistSelector(targetUrl);
+          },
+        });
+      } else {
+        uiStore.openPlaylistModal({
+          url: targetUrl,
+          title: this.videoInfo?.title || targetUrl,
+          entries: [],
+          loading: false,
+          error: parsed.message,
+        });
+      }
+    }
+  }
+
+  async startDownload(): Promise<DownloadResult | null> {
+    if (this.isActive) return null;
+    const url = this.options.url.trim();
+    if (!url) {
+      toastStore.warning(t("download.enterUrlFirst"));
+      return null;
+    }
+
+    const downloadId = generateId("dl");
+    const requestOptions: DownloadOptions = {
+      ...this.buildCurrentOptions(url),
+      download_id: downloadId,
+    };
+
+    this.activeDownloadId = downloadId;
+    this.status = "starting";
+    this.cancelling = false;
+    this.percent = 0;
+    this.downloadedBytes = 0;
+    this.totalBytes = null;
+    this.speedBytesPerSec = null;
+    this.speedText = "";
+    this.etaSeconds = null;
+    this.etaText = "";
+    this.fragmentIndex = null;
+    this.fragmentCount = null;
+    this.filename = null;
+    this.postProcessStage = null;
+    this.postProcessMessage = "";
+    this.lastResult = null;
+    this.errorMessage = null;
+    this.speedSamples = [];
+
+    logsStore.append("download", "info", `Starting download (${requestOptions.format} / ${requestOptions.quality}): ${url}`);
+
+    let handledCookieLock = false;
+
+    try {
+      const result = await downloadMedia(requestOptions, (event) => {
+        this.handleEvent(event);
+        if (event.event === "error" && event.code === "COOKIE_DB_LOCKED") {
+          handledCookieLock = true;
+        }
+      });
+
+      this.status = "completed";
+      this.percent = 100;
+      this.postProcessStage = "finished";
+      this.lastResult = result;
+      this.activeDownloadId = null;
+
+      const title = result.items[0]?.title || this.videoInfo?.title || url;
+      toastStore.success(t("download.completedToast", { title }));
+      logsStore.append("download", "success", `Download completed: ${title}`);
+      void historyStore.refresh();
+      return result;
+    } catch (err) {
+      this.activeDownloadId = null;
+      this.cancelling = false;
+
+      if (isCancelledError(err)) {
+        this.status = "cancelled";
+        toastStore.info(t("download.cancelledToast"));
+        logsStore.append("download", "warn", `Download cancelled: ${url}`);
+        return null;
+      }
+
+      const parsed = parseAppError(err);
+      this.status = "error";
+      this.errorMessage = parsed.message;
+
+      if (isCookieDbLockedError(err)) {
+        if (!handledCookieLock) {
+          const browser =
+            typeof parsed.details?.browser === "string"
+              ? parsed.details.browser
+              : uiStore.cookieSource.kind === "browser"
+                ? uiStore.cookieSource.browser
+                : "browser";
+          uiStore.openCookieLocked({
+            browser,
+            detail:
+              typeof parsed.details?.detail === "string"
+                ? parsed.details.detail
+                : parsed.message,
+            onRetry: async () => {
+              await this.startDownload();
+            },
+          });
+        }
+      } else {
+        toastStore.error(parsed.message);
+      }
+      logsStore.append("download", "error", `Download failed: ${parsed.message}`);
+      return null;
+    }
+  }
+
+  async cancelActiveDownload(): Promise<boolean> {
+    if (!this.activeDownloadId || this.cancelling) return false;
+    this.cancelling = true;
+    try {
+      const cancelled = await cancelDownload(this.activeDownloadId);
+      if (cancelled) {
+        logsStore.append("download", "warn", `Cancel requested for ${this.activeDownloadId}`);
+      }
+      return cancelled;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      toastStore.error(parsed.message);
+      this.cancelling = false;
+      return false;
+    }
+  }
+
+  handleEvent(event: DownloadProgressEvent): void {
+    switch (event.event) {
+      case "started":
+        this.activeDownloadId = event.download_id;
+        this.status = "downloading";
+        break;
+      case "progress": {
+        this.status = "downloading";
+        this.percent = Number.isFinite(event.percent)
+          ? Math.min(100, Math.max(0, event.percent))
+          : this.percent;
+        this.downloadedBytes = event.downloaded_bytes;
+        this.totalBytes = event.total_bytes ?? null;
+        this.speedBytesPerSec = event.speed_bytes_per_sec ?? null;
+        this.speedText = event.speed_text;
+        this.etaSeconds = event.eta_seconds ?? null;
+        this.etaText = event.eta_text;
+        this.fragmentIndex = event.fragment_index ?? null;
+        this.fragmentCount = event.fragment_count ?? null;
+        if (event.filename) {
+          this.filename = event.filename;
+        }
+        if (
+          event.speed_bytes_per_sec != null &&
+          Number.isFinite(event.speed_bytes_per_sec) &&
+          event.speed_bytes_per_sec >= 0
+        ) {
+          const next = [
+            ...this.speedSamples,
+            { timestamp: Date.now(), bytesPerSec: event.speed_bytes_per_sec },
+          ];
+          if (next.length > MAX_SPEED_SAMPLES) {
+            next.splice(0, next.length - MAX_SPEED_SAMPLES);
+          }
+          this.speedSamples = next;
+        }
+        break;
+      }
+      case "post_process":
+        this.status = "post_processing";
+        this.postProcessStage = event.stage;
+        this.postProcessMessage = event.message;
+        logsStore.append("download", "info", event.message);
+        break;
+      case "log":
+        logsStore.appendStreamLine("download", event.stream, event.line);
+        break;
+      case "completed":
+        this.status = "completed";
+        this.percent = 100;
+        this.lastResult = event.result;
+        this.postProcessStage = "finished";
+        break;
+      case "cancelled":
+        this.status = "cancelled";
+        this.cancelling = false;
+        break;
+      case "error":
+        this.status = "error";
+        this.errorMessage = event.message;
+        if (event.code === "COOKIE_DB_LOCKED") {
+          const browser =
+            uiStore.cookieSource.kind === "browser"
+              ? uiStore.cookieSource.browser
+              : "browser";
+          uiStore.openCookieLocked({
+            browser,
+            detail: event.message,
+            onRetry: async () => {
+              await this.startDownload();
+            },
+          });
+        }
+        break;
+    }
+  }
+
+  resetProgress(): void {
+    this.status = "idle";
+    this.activeDownloadId = null;
+    this.cancelling = false;
+    this.percent = 0;
+    this.downloadedBytes = 0;
+    this.totalBytes = null;
+    this.speedBytesPerSec = null;
+    this.speedText = "";
+    this.etaSeconds = null;
+    this.etaText = "";
+    this.fragmentIndex = null;
+    this.fragmentCount = null;
+    this.filename = null;
+    this.postProcessStage = null;
+    this.postProcessMessage = "";
+    this.lastResult = null;
+    this.errorMessage = null;
+    this.speedSamples = [];
+  }
+
+  reset(): void {
+    this.options = createDefaultDownloadOptions();
+    this.videoInfo = null;
+    this.fetchingInfo = false;
+    this.fetchError = null;
+    this.resetProgress();
+  }
+}
+
+export const downloadsStore = new DownloadsStore();

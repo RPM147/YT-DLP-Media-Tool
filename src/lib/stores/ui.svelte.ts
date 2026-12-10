@@ -1,0 +1,205 @@
+import {
+  detectBrowserProfiles,
+  isTauriRuntime,
+  parseAppError,
+  type AppInfo,
+  type BrowserProfileStatus,
+  type CookieSource,
+  type PlaylistEntry,
+} from "../api";
+import { logsStore } from "./logs.svelte";
+
+export type PageId =
+  | "download"
+  | "queue"
+  | "search"
+  | "transcripts"
+  | "player"
+  | "history"
+  | "logs";
+
+export type SettingsTabId = "general" | "advanced" | "transcripts" | "tools";
+
+export interface CookieLockedModalState {
+  browser: string;
+  detail: string;
+  onRetry?: (opts?: { withoutCookies?: boolean }) => Promise<void> | void;
+}
+
+export interface PlaylistModalState {
+  url: string;
+  title: string;
+  entries: PlaylistEntry[];
+  loading: boolean;
+  error: string | null;
+}
+
+class UiStore {
+  activePage = $state<PageId>("download");
+  appInfo = $state<AppInfo | null>(null);
+  isTauri = $state<boolean>(false);
+
+  // Shared cookie configuration across Download / Queue / Search / Transcripts / Player
+  cookieSource = $state<CookieSource>({ kind: "none" });
+  browserProfiles = $state<BrowserProfileStatus[]>([]);
+  loadingBrowsers = $state<boolean>(false);
+
+  // Modals
+  settingsOpen = $state<boolean>(false);
+  settingsTab = $state<SettingsTabId>("general");
+  cookieModalOpen = $state<boolean>(false);
+  cookieLocked = $state<CookieLockedModalState | null>(null);
+  playlistModal = $state<PlaylistModalState | null>(null);
+
+  // Global drag-drop overlay state
+  dragActive = $state<boolean>(false);
+
+  // Cross-page handoff URLs (consumed reactively by target pages)
+  pendingPlayerUrl = $state<string | null>(null);
+  pendingPlayerAutoResolve = $state<boolean>(false);
+
+  get cookieLabel(): string {
+    if (this.cookieSource.kind === "browser") {
+      return this.cookieSource.profile
+        ? `${this.cookieSource.browser} (${this.cookieSource.profile})`
+        : this.cookieSource.browser;
+    }
+    if (this.cookieSource.kind === "file") {
+      const parts = this.cookieSource.path.split(/[\\/]/);
+      return parts[parts.length - 1] || this.cookieSource.path;
+    }
+    return "";
+  }
+
+  get hasActiveCookies(): boolean {
+    return this.cookieSource.kind !== "none";
+  }
+
+  navigate(page: PageId): void {
+    this.activePage = page;
+  }
+
+  openSettings(tab: SettingsTabId = "general"): void {
+    this.settingsTab = tab;
+    this.settingsOpen = true;
+  }
+
+  closeSettings(): void {
+    this.settingsOpen = false;
+  }
+
+  openCookieModal(): void {
+    this.cookieModalOpen = true;
+    if (this.browserProfiles.length === 0) {
+      void this.refreshBrowserProfiles();
+    }
+  }
+
+  closeCookieModal(): void {
+    this.cookieModalOpen = false;
+  }
+
+  setCookieSource(source: CookieSource): void {
+    this.cookieSource = source;
+    logsStore.append(
+      "app",
+      "info",
+      `Cookie source updated: ${source.kind === "none" ? "none" : this.cookieLabel}`
+    );
+  }
+
+  openCookieLocked(state: CookieLockedModalState): void {
+    this.cookieLocked = state;
+    logsStore.append(
+      "app",
+      "warn",
+      `COOKIE_DB_LOCKED (${state.browser}): ${state.detail}`
+    );
+  }
+
+  closeCookieLocked(): void {
+    this.cookieLocked = null;
+  }
+
+  openPlaylistModal(state: PlaylistModalState): void {
+    this.playlistModal = state;
+  }
+
+  closePlaylistModal(): void {
+    this.playlistModal = null;
+  }
+
+  closeTopmostModal(): boolean {
+    if (this.cookieLocked) {
+      this.cookieLocked = null;
+      return true;
+    }
+    if (this.playlistModal) {
+      this.playlistModal = null;
+      return true;
+    }
+    if (this.cookieModalOpen) {
+      this.cookieModalOpen = false;
+      return true;
+    }
+    if (this.settingsOpen) {
+      this.settingsOpen = false;
+      return true;
+    }
+    return false;
+  }
+
+  sendToPlayer(url: string, autoResolve = true): void {
+    this.pendingPlayerUrl = url;
+    this.pendingPlayerAutoResolve = autoResolve;
+    this.activePage = "player";
+  }
+
+  consumePendingPlayerUrl(): { url: string; autoResolve: boolean } | null {
+    if (!this.pendingPlayerUrl) return null;
+    const payload = {
+      url: this.pendingPlayerUrl,
+      autoResolve: this.pendingPlayerAutoResolve,
+    };
+    this.pendingPlayerUrl = null;
+    this.pendingPlayerAutoResolve = false;
+    return payload;
+  }
+
+  async refreshBrowserProfiles(): Promise<BrowserProfileStatus[]> {
+    if (!isTauriRuntime()) {
+      return this.browserProfiles;
+    }
+    this.loadingBrowsers = true;
+    try {
+      const profiles = await detectBrowserProfiles();
+      this.browserProfiles = profiles;
+      return profiles;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      logsStore.append("app", "warn", `Browser profile scan failed: ${parsed.message}`);
+      return this.browserProfiles;
+    } finally {
+      this.loadingBrowsers = false;
+    }
+  }
+
+  reset(): void {
+    this.activePage = "download";
+    this.appInfo = null;
+    this.isTauri = false;
+    this.cookieSource = { kind: "none" };
+    this.browserProfiles = [];
+    this.loadingBrowsers = false;
+    this.settingsOpen = false;
+    this.settingsTab = "general";
+    this.cookieModalOpen = false;
+    this.cookieLocked = null;
+    this.playlistModal = null;
+    this.dragActive = false;
+    this.pendingPlayerUrl = null;
+    this.pendingPlayerAutoResolve = false;
+  }
+}
+
+export const uiStore = new UiStore();

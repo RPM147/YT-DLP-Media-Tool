@@ -33,8 +33,8 @@
 | **Faz 2** | `yt-dlp` çekirdek motoru (format/kırpma/altyazı/metadata argümanları, `--progress-template` ayrıştırıcı, tarayıcı çerezleri & `COOKIE_DB_LOCKED`, `Channel` akışı, arama & playlist) | Tamamlandı |
 | **Faz 3** | Kalıcı paralel indirme kuyruğu (`1..4`), zamanlayıcı, HTML5/`ffplay` oynatıcı, sistem tepsisi & görev çubuğu ilerleme çubuğu | Tamamlandı |
 | **Faz 4** | Transkript arşivleme motoru Rust portu (`both`/`txt`/`md`, zaman damgaları, `metadata-only`, format-aware resume, ardışık kuyruk, önizleme & arama) | Tamamlandı |
-| **Faz 5** | 7 sayfalık modern Svelte 5 arayüzü (İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler) ve diyaloglar | Sırada |
-| **Faz 6** | Uçtan uca doğrulama, canlı iptal/kuyruk/transkript duman testleri ve performans profilleme | Planlandı |
+| **Faz 5** | 7 sayfalık modern Svelte 5 arayüzü (İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler), diyaloglar, Catppuccin Mocha/Latte + EN/TR i18n | Tamamlandı |
+| **Faz 6** | Uçtan uca doğrulama, canlı iptal/kuyruk/transkript duman testleri ve performans profilleme | Sırada |
 | **Faz 7** | Windows NSIS kurulum paketi dağıtımı ve son dokümantasyon | Planlandı |
 
 ---
@@ -80,6 +80,14 @@ cargo clippy --all-targets -- -D warnings
 ```text
 YT-DLP-Media-Tool/
 ├── src/                        # Svelte 5 + TypeScript + Tailwind CSS v4 arayüzü
+│   ├── App.svelte              # Kabuk, pencere geneli sürükle-bırak, tekil abonelik yönetimi
+│   ├── app.css                 # Catppuccin Mocha/Latte değişkenleri + dinamik vurgu rengi
+│   ├── lib/
+│   │   ├── api/                # %100 tip-güvenli Tauri v2 invoke/Channel IPC & yerel köprü
+│   │   ├── i18n/               # EN (varsayılan) / TR sözlükleri & reaktif t() yardımcısı
+│   │   ├── stores/             # Svelte 5 Runes store'ları (settings, tools, downloads, queue, transcripts, history, logs, toast, ui)
+│   │   └── components/         # Sidebar, ToolStatusBanner, OptionsCard, SpeedGraph, ToastHost & 4 diyalog
+│   └── pages/                  # İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler
 ├── src-tauri/
 │   ├── tauri.conf.json         # Tauri v2 uygulama ve bundler yapılandırması
 │   ├── capabilities/           # Minimum yetkili Tauri v2 izinleri

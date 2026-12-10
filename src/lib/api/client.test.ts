@@ -1,0 +1,274 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  addQueueEventListener,
+  addTranscriptEventListener,
+  cancelDownload,
+  cancelQueueItem,
+  cancelTranscriptRun,
+  clearQueue,
+  createDefaultDownloadOptions,
+  createDefaultTranscriptRequest,
+  downloadMedia,
+  ensureQueueEventSubscription,
+  ensureTranscriptEventSubscription,
+  getInfo,
+  isCancelledError,
+  isCookieDbLockedError,
+  isToolMissingError,
+  launchFfplay,
+  listTranscriptFiles,
+  parseAppError,
+  readTranscriptPreview,
+  reorderQueue,
+  resetApiTransport,
+  runTranscript,
+  scheduleQueue,
+  searchTranscripts,
+  setApiTransport,
+  type EventChannelLike,
+  type QueueEvent,
+  type QueueSnapshot,
+  type TranscriptEvent,
+  type TranscriptQueueSnapshot,
+} from "./index";
+
+describe("typed IPC client & single app-wide Channel subscription manager", () => {
+  afterEach(() => {
+    resetApiTransport();
+  });
+
+  it("maps all command arguments to exact Tauri v2 camelCase IPC keys", async () => {
+    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        calls.push({ cmd, args });
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (event: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    await getInfo("https://example.com/v1", { kind: "browser", browser: "chrome", profile: "Default" });
+    await cancelDownload("dl-42");
+    await cancelQueueItem("q-1");
+    await clearQueue(true);
+    await reorderQueue(["a", "b"]);
+    await scheduleQueue("23:30");
+    await launchFfplay({
+      target: "https://cdn.example/video.mp4",
+      windowTitle: "Demo",
+      cookieSource: { kind: "none" },
+      isDirectStream: true,
+    });
+    await cancelTranscriptRun("tr-9");
+    await listTranscriptFiles("C:/Transcripts");
+    await readTranscriptPreview({
+      filePath: "C:/Transcripts/ch/md/001.md",
+      rootDir: "C:/Transcripts",
+      query: "rust",
+      caseSensitive: true,
+      maxBytes: 2048,
+    });
+    await searchTranscripts({
+      rootDir: "C:/Transcripts",
+      query: "tauri",
+      caseSensitive: false,
+      formatFilter: "md",
+      maxHits: 10,
+    });
+
+    expect(calls[0]).toEqual({
+      cmd: "get_info",
+      args: {
+        url: "https://example.com/v1",
+        cookieSource: { kind: "browser", browser: "chrome", profile: "Default" },
+      },
+    });
+    expect(calls[1]).toEqual({ cmd: "cancel_download", args: { downloadId: "dl-42" } });
+    expect(calls[2]).toEqual({ cmd: "cancel_queue_item", args: { itemId: "q-1" } });
+    expect(calls[3]).toEqual({ cmd: "clear_queue", args: { onlyFinished: true } });
+    expect(calls[4]).toEqual({ cmd: "reorder_queue", args: { orderedIds: ["a", "b"] } });
+    expect(calls[5]).toEqual({ cmd: "schedule_queue", args: { timeInput: "23:30" } });
+    expect(calls[6]).toEqual({
+      cmd: "launch_ffplay",
+      args: {
+        target: "https://cdn.example/video.mp4",
+        windowTitle: "Demo",
+        cookieSource: { kind: "none" },
+        isDirectStream: true,
+      },
+    });
+    expect(calls[7]).toEqual({ cmd: "cancel_transcript_run", args: { jobId: "tr-9" } });
+    expect(calls[8]).toEqual({
+      cmd: "list_transcript_files",
+      args: { rootDir: "C:/Transcripts" },
+    });
+    expect(calls[9]).toEqual({
+      cmd: "read_transcript_preview",
+      args: {
+        filePath: "C:/Transcripts/ch/md/001.md",
+        rootDir: "C:/Transcripts",
+        query: "rust",
+        caseSensitive: true,
+        maxBytes: 2048,
+      },
+    });
+    expect(calls[10]).toEqual({
+      cmd: "search_transcripts",
+      args: {
+        rootDir: "C:/Transcripts",
+        query: "tauri",
+        caseSensitive: false,
+        formatFilter: "md",
+        maxHits: 10,
+      },
+    });
+  });
+
+  it("streams DownloadProgressEvent and TranscriptEvent over per-run Channels", async () => {
+    const dlEvents: string[] = [];
+    const trEvents: string[] = [];
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "download_media") {
+          const ch = args?.onEvent as EventChannelLike<{ event: string }>;
+          ch.onmessage?.({ event: "started" });
+          ch.onmessage?.({ event: "completed" });
+          return { download_id: "dl-1", items: [], history_entries: [] } as T;
+        }
+        if (cmd === "run_transcript") {
+          const ch = args?.onEvent as EventChannelLike<TranscriptEvent>;
+          ch.onmessage?.({ event: "item_log", line: "Fetching list..." });
+          return { channel_name: "Demo" } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (event: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    await downloadMedia(createDefaultDownloadOptions(), (e) => dlEvents.push(e.event));
+    await runTranscript(createDefaultTranscriptRequest(), (e) => trEvents.push(e.event));
+
+    expect(dlEvents).toEqual(["started", "completed"]);
+    expect(trEvents).toEqual(["item_log"]);
+  });
+
+  it("deduplicates app-wide Queue and Transcript Channel subscriptions to exactly one subscribe call", async () => {
+    let queueSubCount = 0;
+    let transcriptSubCount = 0;
+    let queueCh: EventChannelLike<QueueEvent> | null = null;
+    let transcriptCh: EventChannelLike<TranscriptEvent> | null = null;
+
+    const mockQueueSnap: QueueSnapshot = {
+      summary: {
+        running: false,
+        max_concurrent: 2,
+        total: 0,
+        queued: 0,
+        downloading: 0,
+        done: 0,
+        error: 0,
+        cancelled: 0,
+        overall_progress_pct: 0,
+      },
+      items: [],
+      schedule: { active: false },
+    };
+
+    const mockTranscriptSnap: TranscriptQueueSnapshot = {
+      summary: {
+        running: false,
+        active_item_id: null,
+        total: 0,
+        queued: 0,
+        running_count: 0,
+        done: 0,
+        error: 0,
+        cancelled: 0,
+      },
+      items: [],
+      recent_jobs: [],
+    };
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "subscribe_queue_events") {
+          queueSubCount += 1;
+          queueCh = args?.onEvent as EventChannelLike<QueueEvent>;
+          return mockQueueSnap as T;
+        }
+        if (cmd === "get_queue_snapshot") {
+          return mockQueueSnap as T;
+        }
+        if (cmd === "subscribe_transcript_events") {
+          transcriptSubCount += 1;
+          transcriptCh = args?.onEvent as EventChannelLike<TranscriptEvent>;
+          return mockTranscriptSnap as T;
+        }
+        if (cmd === "get_transcript_queue_snapshot") {
+          return mockTranscriptSnap as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (event: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    const qSpy = vi.fn();
+    const tSpy = vi.fn();
+    const unsubQ = addQueueEventListener(qSpy);
+    const unsubT = addTranscriptEventListener(tSpy);
+
+    // Concurrent + sequential calls must still invoke subscribe_*_events only once!
+    await Promise.all([ensureQueueEventSubscription(), ensureQueueEventSubscription()]);
+    await ensureQueueEventSubscription();
+    await Promise.all([ensureTranscriptEventSubscription(), ensureTranscriptEventSubscription()]);
+    await ensureTranscriptEventSubscription();
+
+    expect(queueSubCount).toBe(1);
+    expect(transcriptSubCount).toBe(1);
+
+    (queueCh as EventChannelLike<QueueEvent> | null)?.onmessage?.({
+      event: "queue_started",
+      max_concurrent: 3,
+      queued_count: 2,
+    });
+    (transcriptCh as EventChannelLike<TranscriptEvent> | null)?.onmessage?.({
+      event: "queue_started",
+      queued_count: 1,
+    });
+
+    expect(qSpy).toHaveBeenCalledTimes(1);
+    expect(tSpy).toHaveBeenCalledTimes(1);
+
+    unsubQ();
+    unsubT();
+  });
+
+  it("parses structured Rust SerializedAppError codes and helpers accurately", () => {
+    const cookieErr = {
+      code: "COOKIE_DB_LOCKED",
+      message: "COOKIE_DB_LOCKED: chrome (database is locked)",
+      details: { browser: "chrome", detail: "database is locked" },
+    };
+    expect(isCookieDbLockedError(cookieErr)).toBe(true);
+    expect(parseAppError(cookieErr).details?.browser).toBe("chrome");
+
+    expect(isCancelledError({ code: "CANCELLED", message: "Operation cancelled" })).toBe(true);
+    expect(isToolMissingError({ code: "TOOL_MISSING", message: "Missing deno" })).toBe(true);
+    expect(parseAppError(new Error("COOKIE_DB_LOCKED: edge")).code).toBe("COOKIE_DB_LOCKED");
+    expect(parseAppError("plain string error")).toEqual({
+      code: "UNKNOWN",
+      message: "plain string error",
+    });
+  });
+});

@@ -33,8 +33,8 @@
 | **Phase 2** | `yt-dlp` core engine (format/trim/subtitles/metadata args, `--progress-template` parser, browser cookies & `COOKIE_DB_LOCKED`, `Channel` streaming, search & playlists) | Completed |
 | **Phase 3** | Persistent parallel download queue (`1..4`), scheduler, HTML5/`ffplay` player, system tray & Windows taskbar progress | Completed |
 | **Phase 4** | Transcript archiving engine Rust port (`both`/`txt`/`md`, timestamps, `metadata-only`, format-aware resume, sequential queue, preview & search) | Completed |
-| **Phase 5** | 7-page modern Svelte 5 UI (Download, Queue, Search, Transcripts, Player, History, Logs) and modals | Up Next |
-| **Phase 6** | End-to-end verification, live cancellation/queue/transcript smoke tests, and performance profiling | Planned |
+| **Phase 5** | 7-page modern Svelte 5 UI (Download, Queue, Search, Transcripts, Player, History, Logs), modals, Catppuccin Mocha/Latte + EN/TR i18n | Completed |
+| **Phase 6** | End-to-end verification, live cancellation/queue/transcript smoke tests, and performance profiling | Up Next |
 | **Phase 7** | Windows NSIS installer packaging and final release documentation | Planned |
 
 ---
@@ -80,6 +80,14 @@ cargo clippy --all-targets -- -D warnings
 ```text
 YT-DLP-Media-Tool/
 ├── src/                        # Svelte 5 + TypeScript + Tailwind CSS v4 frontend
+│   ├── App.svelte              # Shell, global drag & drop, single app-wide subscriptions
+│   ├── app.css                 # Catppuccin Mocha/Latte tokens + dynamic accent CSS vars
+│   ├── lib/
+│   │   ├── api/                # 100% typed Tauri v2 invoke/Channel IPC & native bridge
+│   │   ├── i18n/               # EN (default) / TR dictionaries & reactive t() helper
+│   │   ├── stores/             # Svelte 5 Runes stores (settings, tools, downloads, queue, transcripts, history, logs, toast, ui)
+│   │   └── components/         # Sidebar, ToolStatusBanner, OptionsCard, SpeedGraph, ToastHost & 4 modals
+│   └── pages/                  # Download, Queue, Search, Transcripts, Player, History, Logs
 ├── src-tauri/
 │   ├── tauri.conf.json         # Tauri v2 app and bundler configuration
 │   ├── capabilities/           # Least-privilege Tauri v2 permissions

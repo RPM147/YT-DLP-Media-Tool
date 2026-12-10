@@ -1,0 +1,135 @@
+import {
+  createDefaultSettings,
+  getSettings,
+  isTauriRuntime,
+  parseAppError,
+  saveSettings,
+  type AppLanguage,
+  type AppSettings,
+  type ThemeMode,
+} from "../api";
+import { setLanguage, t } from "../i18n/index.svelte";
+import {
+  computeAccentContrast,
+  hexToRgbTriplet,
+  isValidHexColor,
+} from "../utils/format";
+import { logsStore } from "./logs.svelte";
+import { toastStore } from "./toast.svelte";
+
+export function applyThemeToDocument(themeMode: ThemeMode, accentHex: string): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.setAttribute("data-theme", themeMode === "light" ? "latte" : "mocha");
+
+  const validAccent = isValidHexColor(accentHex)
+    ? accentHex.trim().toLowerCase()
+    : themeMode === "light"
+      ? "#1e66f5"
+      : "#89b4fa";
+
+  root.style.setProperty("--accent", validAccent);
+  root.style.setProperty("--accent-rgb", hexToRgbTriplet(validAccent));
+  root.style.setProperty("--on-accent", computeAccentContrast(validAccent));
+}
+
+class SettingsStore {
+  data = $state<AppSettings>(createDefaultSettings());
+  loaded = $state<boolean>(false);
+  saving = $state<boolean>(false);
+  error = $state<string | null>(null);
+
+  async load(): Promise<AppSettings> {
+    if (!isTauriRuntime()) {
+      this.applyVisuals(this.data);
+      this.loaded = true;
+      return this.data;
+    }
+
+    try {
+      const fetched = await getSettings();
+      this.data = fetched;
+      this.error = null;
+      this.loaded = true;
+      this.applyVisuals(fetched);
+      logsStore.append("app", "info", "Settings loaded");
+      return fetched;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      this.error = parsed.message;
+      this.applyVisuals(this.data);
+      this.loaded = true;
+      logsStore.append("app", "error", `Failed to load settings: ${parsed.message}`);
+      return this.data;
+    }
+  }
+
+  async save(next: AppSettings, options?: { silent?: boolean }): Promise<AppSettings | null> {
+    this.saving = true;
+    this.error = null;
+    try {
+      let persisted: AppSettings;
+      if (isTauriRuntime()) {
+        persisted = await saveSettings(next);
+      } else {
+        persisted = {
+          ...next,
+          max_concurrent_downloads: Math.min(4, Math.max(1, next.max_concurrent_downloads)),
+          concurrent_fragments: Math.min(32, Math.max(1, next.concurrent_fragments)),
+        };
+      }
+      this.data = persisted;
+      this.applyVisuals(persisted);
+      if (!options?.silent) {
+        toastStore.success(t("settings.saveSuccess"));
+      }
+      logsStore.append("app", "info", "Settings saved");
+      return persisted;
+    } catch (err) {
+      const parsed = parseAppError(err);
+      this.error = parsed.message;
+      toastStore.error(t("settings.saveFailed", { error: parsed.message }));
+      logsStore.append("app", "error", `Settings save failed: ${parsed.message}`);
+      return null;
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  async updatePartial(
+    patch: Partial<AppSettings>,
+    options?: { silent?: boolean }
+  ): Promise<AppSettings | null> {
+    const merged: AppSettings = {
+      ...this.data,
+      ...patch,
+      custom_tool_paths: patch.custom_tool_paths ?? { ...this.data.custom_tool_paths },
+    };
+    return this.save(merged, options);
+  }
+
+  async toggleThemeMode(): Promise<void> {
+    const nextMode: ThemeMode = this.data.theme_mode === "dark" ? "light" : "dark";
+    await this.updatePartial({ theme_mode: nextMode }, { silent: true });
+  }
+
+  async setAppLanguage(lang: AppLanguage): Promise<void> {
+    setLanguage(lang);
+    await this.updatePartial({ language: lang }, { silent: true });
+  }
+
+  private applyVisuals(settings: AppSettings): void {
+    setLanguage(settings.language);
+    applyThemeToDocument(settings.theme_mode, settings.theme_accent);
+  }
+
+  reset(): void {
+    this.data = createDefaultSettings();
+    this.loaded = false;
+    this.saving = false;
+    this.error = null;
+    this.applyVisuals(this.data);
+  }
+}
+
+export const settingsStore = new SettingsStore();

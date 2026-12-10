@@ -1,0 +1,479 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createDefaultDownloadOptions,
+  createDefaultSettings,
+  resetApiTransport,
+  setApiTransport,
+  type AppSettings,
+  type DownloadProgressEvent,
+  type EventChannelLike,
+  type QueueEvent,
+  type QueueItem,
+  type QueueSnapshot,
+  type ToolsStatusReport,
+  type TranscriptEvent,
+  type TranscriptQueueSnapshot,
+} from "../api";
+import { getLanguage } from "../i18n/index.svelte";
+import {
+  downloadsStore,
+  historyStore,
+  logsStore,
+  queueStore,
+  settingsStore,
+  toastStore,
+  toolsStore,
+  transcriptsStore,
+  uiStore,
+} from "./index";
+
+function resetAllStores() {
+  downloadsStore.reset();
+  queueStore.reset();
+  transcriptsStore.reset();
+  historyStore.reset();
+  toolsStore.reset();
+  settingsStore.reset();
+  uiStore.reset();
+  logsStore.reset();
+  toastStore.clear();
+  resetApiTransport();
+}
+
+describe("Svelte 5 Runes stores", () => {
+  beforeEach(() => {
+    resetAllStores();
+  });
+
+  afterEach(() => {
+    resetAllStores();
+  });
+
+  it("settingsStore loads, saves, syncs theme/accent tokens and EN/TR language", async () => {
+    const backendSettings: AppSettings = {
+      ...createDefaultSettings(),
+      download_path: "D:/Videos",
+      theme_mode: "light",
+      theme_accent: "#cba6f7",
+      language: "tr",
+    };
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "get_settings") return backendSettings as T;
+        if (cmd === "save_settings") return (args?.settings as AppSettings) as T;
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    await settingsStore.load();
+    expect(settingsStore.loaded).toBe(true);
+    expect(settingsStore.data.download_path).toBe("D:/Videos");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("latte");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#cba6f7");
+    expect(getLanguage()).toBe("tr");
+
+    await settingsStore.toggleThemeMode();
+    expect(settingsStore.data.theme_mode).toBe("dark");
+    expect(document.documentElement.getAttribute("data-theme")).toBe("mocha");
+  });
+
+  it("toolsStore inspects tools and deduplicates ffmpeg suite installs in installAllMissing", async () => {
+    const installedCalls: string[] = [];
+    const report: ToolsStatusReport = {
+      managed_bin_dir: "C:/AppData/RPMsMediaTool/bin",
+      all_available: false,
+      tools: [
+        { tool: "yt-dlp", available: false, path: null, source: null, version: null, error: null },
+        { tool: "ffmpeg", available: false, path: null, source: null, version: null, error: null },
+        { tool: "ffprobe", available: false, path: null, source: null, version: null, error: null },
+        { tool: "ffplay", available: false, path: null, source: null, version: null, error: null },
+        { tool: "deno", available: true, path: "C:/deno.exe", source: "system_path", version: "2.9.8", error: null },
+      ],
+    };
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "get_tools_status") return report as T;
+        if (cmd === "install_or_update_tool") {
+          const tool = String(args?.tool);
+          installedCalls.push(tool);
+          return {
+            tool,
+            path: `C:/bin/${tool}.exe`,
+            version: "1.0.0",
+            release_tag: "v1.0.0",
+            sha256: "a".repeat(64),
+            installed_binaries: [`C:/bin/${tool}.exe`],
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    await toolsStore.refresh();
+    expect(toolsStore.missingTools).toHaveLength(4);
+
+    await toolsStore.installAllMissing();
+    // ffmpeg, ffprobe, ffplay share a single archive download -> only yt-dlp and ffmpeg invoked!
+    expect(installedCalls).toEqual(["yt-dlp", "ffmpeg"]);
+  });
+
+  it("downloadsStore streams progress, accumulates speed samples, and handles COOKIE_DB_LOCKED retry", async () => {
+    let attempt = 0;
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "list_history") return [] as T;
+        if (cmd === "download_media") {
+          attempt += 1;
+          if (attempt === 1) {
+            throw {
+              code: "COOKIE_DB_LOCKED",
+              message: "COOKIE_DB_LOCKED: chrome (database is locked)",
+              details: { browser: "chrome", detail: "database is locked" },
+            };
+          }
+          const ch = args?.onEvent as EventChannelLike<DownloadProgressEvent>;
+          ch.onmessage?.({ event: "started", download_id: "dl-1", url: "https://example.com/v" });
+          ch.onmessage?.({
+            event: "progress",
+            download_id: "dl-1",
+            percent: 55.5,
+            downloaded_bytes: 550_000,
+            total_bytes: 1_000_000,
+            speed_bytes_per_sec: 512_000,
+            speed_text: "500 KiB/s",
+            eta_seconds: 1,
+            eta_text: "00:01",
+            fragment_index: 2,
+            fragment_count: 4,
+            filename: "clip.mp4",
+          });
+          ch.onmessage?.({
+            event: "post_process",
+            download_id: "dl-1",
+            stage: "merging",
+            postprocessor: "Merger",
+            message: "Merging streams",
+          });
+          ch.onmessage?.({
+            event: "log",
+            download_id: "dl-1",
+            stream: "stderr",
+            line: "[Merger] Merging formats",
+          });
+          return {
+            download_id: "dl-1",
+            items: [
+              {
+                title: "Demo Clip",
+                url: "https://example.com/v",
+                ext: "mp4",
+                size_mb: 1.0,
+                output_dir: "C:/DL",
+                file_path: "C:/DL/Demo Clip.mp4",
+              },
+            ],
+            history_entries: [],
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    uiStore.setCookieSource({ kind: "browser", browser: "chrome" });
+    downloadsStore.setUrl("https://example.com/v");
+
+    // Attempt 1 fails with COOKIE_DB_LOCKED and opens CookieLockedModal with retry callback
+    const first = await downloadsStore.startDownload();
+    expect(first).toBeNull();
+    expect(uiStore.cookieLocked).not.toBeNull();
+    expect(uiStore.cookieLocked?.browser).toBe("chrome");
+
+    // Clicking Retry invokes second attempt which succeeds
+    await uiStore.cookieLocked?.onRetry?.();
+    expect(downloadsStore.status).toBe("completed");
+    expect(downloadsStore.percent).toBe(100);
+    expect(downloadsStore.speedSamples.length).toBe(1);
+    expect(downloadsStore.speedSamples[0].bytesPerSec).toBe(512_000);
+    expect(downloadsStore.lastResult?.items[0].title).toBe("Demo Clip");
+    expect(logsStore.entries.some((e) => e.message.includes("Merging formats"))).toBe(true);
+  });
+
+  it("queueStore handles live QueueEvent stream, reordering, and COOKIE_DB_LOCKED withoutCookies retry", async () => {
+    let queueChannel: EventChannelLike<QueueEvent> | null = null;
+    const itemA: QueueItem = {
+      id: "q1",
+      url: "https://example.com/1",
+      title: "First",
+      options: createDefaultDownloadOptions(undefined, { kind: "browser", browser: "edge" }),
+      status: "queued",
+      progress_pct: 0,
+      sort_order: 0,
+      created_at: "2026-07-01T00:00:00Z",
+      updated_at: "2026-07-01T00:00:00Z",
+    };
+    const itemB: QueueItem = {
+      ...itemA,
+      id: "q2",
+      url: "https://example.com/2",
+      title: "Second",
+      sort_order: 1,
+    };
+
+    const initialSnap: QueueSnapshot = {
+      summary: {
+        running: false,
+        max_concurrent: 2,
+        total: 2,
+        queued: 2,
+        downloading: 0,
+        done: 0,
+        error: 0,
+        cancelled: 0,
+        overall_progress_pct: 0,
+      },
+      items: [itemA, itemB],
+      schedule: { active: false },
+    };
+
+    const addedRequests: unknown[] = [];
+    const removedIds: string[] = [];
+    const startSpy = vi.fn();
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "subscribe_queue_events") {
+          queueChannel = args?.onEvent as EventChannelLike<QueueEvent>;
+          return initialSnap as T;
+        }
+        if (cmd === "get_queue_snapshot") return initialSnap as T;
+        if (cmd === "reorder_queue") return [itemB, itemA] as T;
+        if (cmd === "remove_queue_item") {
+          removedIds.push(String(args?.itemId));
+          return true as T;
+        }
+        if (cmd === "add_queue_item") {
+          addedRequests.push(args?.request);
+          return { ...itemA, id: "q1-nocookie" } as T;
+        }
+        if (cmd === "start_queue") {
+          startSpy();
+          return { ...initialSnap.summary, running: true } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    await queueStore.init();
+    expect(queueStore.items.map((i) => i.id)).toEqual(["q1", "q2"]);
+
+    // Progress event updates telemetry and aggregate speed
+    (queueChannel as EventChannelLike<QueueEvent> | null)?.onmessage?.({
+      event: "item_progress",
+      item_id: "q1",
+      percent: 40,
+      overall_progress_pct: 20,
+      downloaded_bytes: 400_000,
+      total_bytes: 1_000_000,
+      speed_bytes_per_sec: 1_000_000,
+      speed_text: "1.00 MiB/s",
+      eta_text: "00:01",
+    });
+    expect(queueStore.items[0].progress_pct).toBe(40);
+    expect(queueStore.aggregateSpeedBytesPerSec).toBe(1_000_000);
+
+    // Move item down calls reorder_queue with swapped IDs
+    await queueStore.moveItem("q1", "down");
+    expect(queueStore.items.map((i) => i.id)).toEqual(["q2", "q1"]);
+
+    // COOKIE_DB_LOCKED on queued item triggers CookieLockedModal; retrying without cookies replaces cookie_source with none
+    (queueChannel as EventChannelLike<QueueEvent> | null)?.onmessage?.({
+      event: "item_status_changed",
+      item_id: "q1",
+      status: "error",
+      progress_pct: 0,
+      error_code: "COOKIE_DB_LOCKED",
+      error_msg: "Edge locked",
+      overall_progress_pct: 0,
+    });
+    expect(uiStore.cookieLocked?.browser).toBe("edge");
+
+    await uiStore.cookieLocked?.onRetry?.({ withoutCookies: true });
+    expect(removedIds).toEqual(["q1"]);
+    expect(addedRequests).toHaveLength(1);
+    const reAdded = addedRequests[0] as { options: { cookie_source: { kind: string } } };
+    expect(reAdded.options.cookie_source.kind).toBe("none");
+    expect(startSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("transcriptsStore handles batch queueing, preview/search, and standalone transcript Channel events", async () => {
+    const snap: TranscriptQueueSnapshot = {
+      summary: {
+        running: false,
+        active_item_id: null,
+        total: 0,
+        queued: 0,
+        running_count: 0,
+        done: 0,
+        error: 0,
+        cancelled: 0,
+      },
+      items: [],
+      recent_jobs: [],
+    };
+    const batchSubmitted: unknown[] = [];
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "subscribe_transcript_events" || cmd === "get_transcript_queue_snapshot") {
+          return snap as T;
+        }
+        if (cmd === "add_transcript_queue_items") {
+          batchSubmitted.push(...(args?.requests as unknown[]));
+          return [
+            {
+              id: "tq1",
+              url: "https://youtube.com/@c1",
+              request: (args?.requests as { request: unknown }[])[0].request,
+              status: "queued",
+              sort_order: 0,
+              created_at: "",
+              updated_at: "",
+            },
+          ] as T;
+        }
+        if (cmd === "run_transcript") {
+          const ch = args?.onEvent as EventChannelLike<TranscriptEvent>;
+          ch.onmessage?.({
+            event: "item_progress",
+            item_id: null,
+            progress: {
+              index: 1,
+              total: 2,
+              global_index: 1,
+              video_id: "v1",
+              title: "Episode 1",
+              action: "process",
+              message: "Saved",
+            },
+          });
+          return {
+            channel_url: "https://youtube.com/@c1",
+            channel_name: "C1",
+            total_channel_videos: 2,
+            total_videos: 2,
+            start_index: null,
+            end_index: null,
+            max_videos: null,
+            languages: ["en"],
+            manual_only: false,
+            auto_fallback: true,
+            keep_cues: false,
+            dry_run: false,
+            forced: false,
+            retries: 3,
+            output_format: "both",
+            timestamps: true,
+            metadata_only: false,
+            progress_interval: 10,
+            output_path: "C:/Transcripts/c1",
+            processed_count: 2,
+            skipped_count: 0,
+          } as T;
+        }
+        if (cmd === "list_transcript_jobs") return [] as T;
+        if (cmd === "list_transcript_files") {
+          return [
+            {
+              path: "C:/Transcripts/c1/md/001.md",
+              relative_path: "c1/md/001.md",
+              file_name: "001.md",
+              basename: "001",
+              format: "md",
+              channel_slug: "c1",
+              index: 1,
+              video_id: "v1",
+              title: "Episode 1",
+              timestamps: true,
+              size_bytes: 512,
+            },
+          ] as T;
+        }
+        if (cmd === "search_transcripts") {
+          return {
+            root_dir: "C:/Transcripts",
+            query: "rust",
+            case_sensitive: false,
+            files_scanned: 1,
+            total_matches: 1,
+            hits: [],
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    await transcriptsStore.init();
+    transcriptsStore.request.output_dir = "C:/Transcripts";
+    transcriptsStore.request.url = "https://youtube.com/@c1";
+    transcriptsStore.request.timestamps = true;
+
+    const report = await transcriptsStore.runSingle();
+    expect(report?.channel_name).toBe("C1");
+    expect(transcriptsStore.singleProgress?.video_id).toBe("v1");
+
+    await transcriptsStore.addBatchUrlsToQueue("# comment\nhttps://youtube.com/@c1\n\nhttps://youtube.com/@c2");
+    expect(batchSubmitted).toHaveLength(2);
+
+    await transcriptsStore.jumpToPreviewFolder("C:/Transcripts");
+    expect(transcriptsStore.activeTab).toBe("preview");
+    expect(transcriptsStore.previewFiles).toHaveLength(1);
+
+    transcriptsStore.dirSearchQuery = "rust";
+    const searchRes = await transcriptsStore.searchDirectory();
+    expect(searchRes?.files_scanned).toBe(1);
+  });
+
+  it("logsStore filters by level/source/search and toastStore evicts beyond max cap", () => {
+    logsStore.append("download", "info", "Started mp4");
+    logsStore.append("queue", "error", "Network timeout");
+    logsStore.appendStreamLine("download", "stderr", "[ffmpeg] muxing");
+
+    expect(logsStore.errorCount).toBe(1);
+    logsStore.levelFilter = "error";
+    expect(logsStore.filteredEntries).toHaveLength(1);
+    logsStore.levelFilter = "all";
+    logsStore.sourceFilter = "download";
+    expect(logsStore.filteredEntries).toHaveLength(2);
+    logsStore.searchQuery = "muxing";
+    expect(logsStore.filteredEntries).toHaveLength(1);
+
+    for (let i = 0; i < 8; i += 1) {
+      toastStore.info(`Toast ${i}`, { durationMs: 0 });
+    }
+    expect(toastStore.items).toHaveLength(5);
+    expect(toastStore.items[0].message).toBe("Toast 3");
+  });
+});

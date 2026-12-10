@@ -1,0 +1,576 @@
+import { flushSync, mount, unmount } from "svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "../App.svelte";
+import {
+  createDefaultSettings,
+  resetApiTransport,
+  resetNativeBridge,
+  setApiTransport,
+  setNativeBridge,
+  type EventChannelLike,
+  type NativeDropEvent,
+} from "../lib/api";
+import { setLanguage } from "../lib/i18n/index.svelte";
+import {
+  downloadsStore,
+  historyStore,
+  logsStore,
+  queueStore,
+  settingsStore,
+  toastStore,
+  toolsStore,
+  transcriptsStore,
+  uiStore,
+} from "../lib/stores";
+import HistoryPage from "./HistoryPage.svelte";
+import LogsPage from "./LogsPage.svelte";
+import PlayerPage from "./PlayerPage.svelte";
+import QueuePage from "./QueuePage.svelte";
+import SearchPage from "./SearchPage.svelte";
+import TranscriptPage from "./TranscriptPage.svelte";
+
+function resetAll() {
+  downloadsStore.reset();
+  queueStore.reset();
+  transcriptsStore.reset();
+  historyStore.reset();
+  toolsStore.reset();
+  settingsStore.reset();
+  uiStore.reset();
+  logsStore.reset();
+  toastStore.clear();
+  resetApiTransport();
+  resetNativeBridge();
+  setLanguage("en");
+  document.body.innerHTML = "";
+}
+
+describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
+  beforeEach(() => {
+    resetAll();
+  });
+
+  afterEach(() => {
+    resetAll();
+  });
+
+  it("TranscriptPage enforces start_index/max_videos exclusivity and aligns .md frontmatter search highlights on body", async () => {
+    setApiTransport({
+      async invoke<T>(cmd: string): Promise<T> {
+        if (cmd === "list_transcript_files") {
+          return [
+            {
+              path: "C:/Transcripts/ch/md/001_demo.md",
+              relative_path: "ch/md/001_demo.md",
+              file_name: "001_demo.md",
+              basename: "001_demo",
+              format: "md",
+              channel_slug: "ch",
+              index: 1,
+              video_id: "tv1",
+              title: "Istanbul Demo",
+              timestamps: true,
+              size_bytes: 256,
+            },
+          ] as T;
+        }
+        if (cmd === "read_transcript_preview") {
+          return {
+            file: {
+              path: "C:/Transcripts/ch/md/001_demo.md",
+              relative_path: "ch/md/001_demo.md",
+              file_name: "001_demo.md",
+              basename: "001_demo",
+              format: "md",
+              channel_slug: "ch",
+              index: 1,
+              video_id: "tv1",
+              title: "Istanbul Demo",
+              timestamps: true,
+              size_bytes: 256,
+            },
+            content: "---\ntitle: Istanbul Demo\nvideo_id: tv1\n---\n\n[00:00:01] Welcome\n[00:00:04] İstanbul searchable phrase\n",
+            body: "[00:00:01] Welcome\n[00:00:04] İstanbul searchable phrase\n",
+            frontmatter: { title: "Istanbul Demo", video_id: "tv1" },
+            line_count: 2,
+            word_count: 6,
+            truncated: false,
+            query: "istanbul",
+            matches: [
+              {
+                line_number: 2,
+                column_start: 11,
+                column_end: 19,
+                line_text: "[00:00:04] İstanbul searchable phrase",
+                snippet: "[00:00:04] İstanbul searchable phrase",
+              },
+            ],
+            total_matches: 1,
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    transcriptsStore.previewRootDir = "C:/Transcripts";
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(TranscriptPage, { target });
+    flushSync();
+
+    // Test start_index vs max_videos mutual exclusion in UI
+    const numberInputs = target.querySelectorAll<HTMLInputElement>('input[type="number"]');
+    // Order: start_index (0), end_index (1), max_videos (2)
+    numberInputs[2].value = "10";
+    numberInputs[2].dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(transcriptsStore.request.max_videos).toBe(10);
+
+    numberInputs[0].value = "2";
+    numberInputs[0].dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(transcriptsStore.request.start_index).toBe(2);
+    expect(transcriptsStore.request.max_videos).toBeNull();
+
+    // Switch to Preview & Search tab and open .md file
+    const tabs = target.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabs[3].click();
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain("Istanbul Demo");
+    });
+
+    const fileBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Istanbul Demo")
+    );
+    fileBtn?.click();
+
+    await vi.waitFor(() => {
+      const mark = target.querySelector("mark");
+      expect(mark?.textContent).toBe("İstanbul");
+    });
+    // Frontmatter metadata pills rendered cleanly
+    expect(target.textContent).toContain("video_id:");
+    expect(target.textContent).toContain("tv1");
+
+    unmount(comp);
+  });
+
+  it("PlayerPage handles HTML5 preview error fallback and launches external ffplay on incompatible DASH stream", async () => {
+    const ffplayCalls: unknown[] = [];
+    let mode: "split" | "progressive" = "split";
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "resolve_player_preview") {
+          if (mode === "split") {
+            return {
+              title: "4K DASH Video",
+              webpage_url: "https://example.com/watch?v=dash4k",
+              duration: 120,
+              html5_compatible: false,
+              preview_stream: null,
+              ffplay_stream_url: "https://cdn.example/4k.mp4",
+              recommend_ffplay: true,
+              warning_code: "SPLIT_STREAMS_ONLY",
+              warning_message: "Only separate video and audio streams",
+            } as T;
+          }
+          return {
+            title: "Progressive 720p",
+            webpage_url: "https://example.com/watch?v=prog",
+            duration: 60,
+            html5_compatible: true,
+            preview_stream: {
+              url: "https://cdn.example/prog.mp4",
+              kind: "progressive",
+              height: 720,
+              ext: "mp4",
+            },
+            ffplay_stream_url: "https://cdn.example/prog.mp4",
+            recommend_ffplay: false,
+          } as T;
+        }
+        if (cmd === "launch_ffplay") {
+          ffplayCalls.push(args);
+          return {
+            pid: 4242,
+            program: "ffplay.exe",
+            args: [],
+            target: String(args?.target),
+            window_title: String(args?.windowTitle ?? "Player"),
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(PlayerPage, { target });
+    flushSync();
+
+    const urlInput = target.querySelector<HTMLInputElement>('input[type="url"]');
+    if (urlInput) {
+      urlInput.value = "https://example.com/watch?v=dash4k";
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    target.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain("4K DASH Video");
+      expect(target.textContent).toContain("separate video and audio");
+    });
+
+    // Click Open in ffplay inside alert banner
+    const ffplayBtn = Array.from(target.querySelectorAll<HTMLButtonElement>('[role="alert"] button')).find((b) =>
+      b.textContent?.includes("Open in ffplay")
+    );
+    expect(ffplayBtn).toBeDefined();
+    ffplayBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(ffplayCalls).toHaveLength(1);
+    });
+    expect(ffplayCalls[0]).toMatchObject({
+      target: "https://cdn.example/4k.mp4",
+      isDirectStream: true,
+    });
+
+    // Now resolve progressive HTML5 video and simulate WebView playback error
+    mode = "progressive";
+    if (urlInput) {
+      urlInput.value = "https://example.com/watch?v=prog";
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    target.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(target.querySelector("video")).not.toBeNull();
+    });
+    target.querySelector("video")?.dispatchEvent(new Event("error"));
+    flushSync();
+    expect(target.textContent).toContain("could not play this stream");
+
+    unmount(comp);
+  });
+
+  it("QueuePage schedules queue runs and displays live countdown", async () => {
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "schedule_queue") {
+          return {
+            active: true,
+            schedule_id: "sched-1",
+            target_iso: new Date(Date.now() + 300_000).toISOString(),
+            display_local: "2026-12-10 23:59",
+            raw_input: String(args?.timeInput),
+            remaining_seconds: 300,
+          } as T;
+        }
+        if (cmd === "cancel_queue_schedule") return true as T;
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(QueuePage, { target });
+    flushSync();
+
+    const schedInput = target.querySelector<HTMLInputElement>('input[placeholder*="HH:mm"]');
+    expect(schedInput).not.toBeNull();
+    if (schedInput) {
+      schedInput.value = "23:59";
+      schedInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    schedInput?.closest("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain("Scheduled for 2026-12-10 23:59");
+      expect(target.textContent).toContain("05:00");
+    });
+
+    const cancelBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Cancel Schedule")
+    );
+    cancelBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(queueStore.schedule.active).toBe(false);
+    });
+
+    unmount(comp);
+  });
+
+  it("SearchPage renders lazy-load thumbnails and hands off videos to Player", async () => {
+    setApiTransport({
+      async invoke<T>(cmd: string): Promise<T> {
+        if (cmd === "search_youtube") {
+          return [
+            {
+              id: "abc123",
+              title: "Rust Tauri v2 Guide",
+              url: "https://www.youtube.com/watch?v=abc123",
+              duration: 310,
+              uploader: "Rustacean",
+              thumbnail: "https://i.ytimg.com/vi/abc123/hqdefault.jpg",
+              thumbnails: [],
+              view_count: 42_000,
+            },
+          ] as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(SearchPage, { target });
+    flushSync();
+
+    const searchInput = target.querySelector<HTMLInputElement>('input[type="search"]');
+    if (searchInput) {
+      searchInput.value = "rust tauri";
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    searchInput?.closest("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain("Rust Tauri v2 Guide");
+    });
+
+    const img = target.querySelector("img");
+    expect(img?.getAttribute("loading")).toBe("lazy");
+
+    const playBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("article button")).find((b) =>
+      b.textContent?.includes("Player")
+    );
+    playBtn?.click();
+    flushSync();
+
+    expect(uiStore.activePage).toBe("player");
+    expect(uiStore.pendingPlayerUrl).toBe("https://www.youtube.com/watch?v=abc123");
+
+    unmount(comp);
+  });
+
+  it("HistoryPage filters by extension and requires two-click confirmation before clearing; LogsPage filters levels", async () => {
+    let clearCalled = 0;
+    setApiTransport({
+      async invoke<T>(cmd: string): Promise<T> {
+        if (cmd === "clear_history") {
+          clearCalled += 1;
+          return 2 as T;
+        }
+        return [] as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    historyStore.entries = [
+      {
+        id: "h1",
+        title: "Clip MP4",
+        url: "https://example.com/1",
+        ext: "mp4",
+        size_mb: 15.2,
+        output_dir: "C:/DL",
+        file_path: "C:/DL/Clip MP4.mp4",
+        created_at: "2026-07-01T10:00:00Z",
+      },
+      {
+        id: "h2",
+        title: "Track MP3",
+        url: "https://example.com/2",
+        ext: "mp3",
+        size_mb: 4.1,
+        output_dir: "C:/DL",
+        file_path: "C:/DL/Track MP3.mp3",
+        created_at: "2026-07-01T11:00:00Z",
+      },
+    ];
+
+    const hTarget = document.createElement("div");
+    document.body.appendChild(hTarget);
+    const hComp = mount(HistoryPage, { target: hTarget });
+    flushSync();
+
+    const mp3Pill = Array.from(hTarget.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim().toLowerCase() === "mp3"
+    );
+    mp3Pill?.click();
+    flushSync();
+    expect(hTarget.textContent).toContain("Track MP3");
+    expect(hTarget.textContent).not.toContain("Clip MP4");
+
+    const clearBtn = Array.from(hTarget.querySelectorAll<HTMLButtonElement>("header button")).find((b) =>
+      b.textContent?.includes("Clear History")
+    );
+    // First click arms confirmation without clearing
+    clearBtn?.click();
+    flushSync();
+    expect(clearCalled).toBe(0);
+    // Second click confirms clear
+    clearBtn?.click();
+    await vi.waitFor(() => {
+      expect(clearCalled).toBe(1);
+    });
+    unmount(hComp);
+
+    // LogsPage smoke test
+    logsStore.append("download", "info", "Normal message");
+    logsStore.append("queue", "error", "Critical failure");
+    const lTarget = document.createElement("div");
+    document.body.appendChild(lTarget);
+    const lComp = mount(LogsPage, { target: lTarget });
+    flushSync();
+
+    const errChip = Array.from(lTarget.querySelectorAll<HTMLButtonElement>("section button")).find(
+      (b) => b.textContent?.trim() === "Error"
+    );
+    errChip?.click();
+    flushSync();
+    expect(lTarget.textContent).toContain("Critical failure");
+    expect(lTarget.textContent).not.toContain("Normal message");
+    unmount(lComp);
+  });
+
+  it("App window-wide drag & drop handles native .txt file drop and deduplicated browser link drop", async () => {
+    let nativeDropCb: ((event: NativeDropEvent) => void) | null = null;
+    const dropCalls: unknown[] = [];
+
+    setNativeBridge({
+      listenNativeFileDrop: async (handler) => {
+        nativeDropCb = handler;
+        return () => {};
+      },
+    });
+
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "get_settings") return createDefaultSettings() as T;
+        if (cmd === "get_app_info") {
+          return {
+            name: "RPM's Media Tool",
+            version: "3.0.0",
+            app_id: "rpms.mediatool.downloader.3.0",
+            platform: "windows",
+          } as T;
+        }
+        if (cmd === "get_tools_status") return { managed_bin_dir: "C:/bin", all_available: true, tools: [] } as T;
+        if (cmd === "detect_browser_profiles" || cmd === "list_history") return [] as T;
+        if (cmd === "subscribe_queue_events" || cmd === "get_queue_snapshot") {
+          return {
+            summary: {
+              running: false,
+              max_concurrent: 2,
+              total: 0,
+              queued: 0,
+              downloading: 0,
+              done: 0,
+              error: 0,
+              cancelled: 0,
+              overall_progress_pct: 0,
+            },
+            items: [],
+            schedule: { active: false },
+          } as T;
+        }
+        if (cmd === "subscribe_transcript_events" || cmd === "get_transcript_queue_snapshot") {
+          return {
+            summary: {
+              running: false,
+              active_item_id: null,
+              total: 0,
+              queued: 0,
+              running_count: 0,
+              done: 0,
+              error: 0,
+              cancelled: 0,
+            },
+            items: [],
+            recent_jobs: [],
+          } as T;
+        }
+        if (cmd === "import_queue_drop") {
+          dropCalls.push(args);
+          return { added_items: [], duplicate_count: 0, skipped_count: 0, source_files: [] } as T;
+        }
+        if (cmd === "get_info") {
+          return {
+            id: "v9",
+            title: "Dropped Video",
+            webpage_url: "https://example.com/watch?v=v9",
+            is_playlist: false,
+            formats: [],
+            entries: [],
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(App, { target });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(nativeDropCb).not.toBeNull();
+    });
+
+    // 1. Native .txt file drop -> triggers import_queue_drop with paths
+    (nativeDropCb as ((e: NativeDropEvent) => void) | null)?.({
+      type: "drop",
+      paths: ["C:/Temp/urls.txt"],
+    });
+    await vi.waitFor(() => {
+      expect(dropCalls).toHaveLength(1);
+    });
+    expect(dropCalls[0]).toMatchObject({ paths: ["C:/Temp/urls.txt"] });
+
+    // 2. Browser single-URL drop with duplicate text/uri-list + text/plain fills DownloadPage cleanly
+    const dropEvent = new Event("drop", { bubbles: true, cancelable: true }) as Event & {
+      dataTransfer: { getData: (mime: string) => string };
+    };
+    dropEvent.dataTransfer = {
+      getData: (mime: string) =>
+        mime === "text/uri-list"
+          ? "# link\nhttps://example.com/watch?v=v9"
+          : "https://example.com/watch?v=v9",
+    };
+    window.dispatchEvent(dropEvent);
+
+    await vi.waitFor(() => {
+      expect(downloadsStore.options.url).toBe("https://example.com/watch?v=v9");
+    });
+
+    unmount(comp);
+  });
+});
