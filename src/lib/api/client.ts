@@ -288,12 +288,14 @@ export function launchFfplay(params: {
   windowTitle?: string | null;
   cookieSource?: CookieSource | null;
   isDirectStream?: boolean | null;
+  audioUrl?: string | null;
 }): Promise<FfplayLaunchResult> {
   return call<FfplayLaunchResult>("launch_ffplay", {
     target: params.target,
     windowTitle: params.windowTitle ?? null,
     cookieSource: params.cookieSource ?? null,
     isDirectStream: params.isDirectStream ?? false,
+    audioUrl: params.audioUrl ?? null,
   });
 }
 

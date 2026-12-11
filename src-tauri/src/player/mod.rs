@@ -3,7 +3,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::process::{ProcessSpec, spawn_detached};
+use crate::process::{ProcessSpec, spawn_detached, spawn_detached_piped};
 use crate::ytdlp::args::validate_media_url;
 use crate::ytdlp::models::{CookieSource, FormatOption, VideoInfo};
 
@@ -56,6 +56,9 @@ pub struct PlayerPreviewResolution {
     pub preview_stream: Option<SelectedStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffplay_stream_url: Option<String>,
+    /// Paired audio-only stream URL when `ffplay_stream_url` is a split-DASH video-only track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffplay_audio_url: Option<String>,
     pub recommend_ffplay: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning_code: Option<String>,
@@ -71,6 +74,10 @@ pub struct FfplayLaunchResult {
     pub program: String,
     pub args: Vec<String>,
     pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_target: Option<String>,
+    #[serde(default)]
+    pub split_muxed: bool,
     pub window_title: String,
 }
 
@@ -90,6 +97,7 @@ pub fn resolve_html5_preview(
             html5_compatible: false,
             preview_stream: None,
             ffplay_stream_url: None,
+            ffplay_audio_url: None,
             recommend_ffplay: false,
             warning_code: Some("PLAYLIST_NOT_PLAYABLE".to_string()),
             warning_message: Some(
@@ -172,7 +180,7 @@ pub fn resolve_html5_preview(
         preview_stream = evaluate_top_level_stream_url(info, &direct_url);
     }
 
-    let ffplay_stream_url = select_best_ffplay_stream_url(info);
+    let (ffplay_stream_url, ffplay_audio_url) = select_best_ffplay_streams(info);
     let uses_cookies = !matches!(cookie_source, CookieSource::None);
 
     let (html5_compatible, recommend_ffplay, warning_code, warning_message) =
@@ -237,19 +245,28 @@ pub fn resolve_html5_preview(
         html5_compatible,
         preview_stream,
         ffplay_stream_url,
+        ffplay_audio_url,
         recommend_ffplay,
         warning_code,
         warning_message,
     }
 }
 
-/// Selects the highest quality stream URL suitable for external `ffplay` playback.
-pub fn select_best_ffplay_stream_url(info: &VideoInfo) -> Option<String> {
+/// Selects the highest quality stream URL(s) suitable for external `ffplay` playback.
+/// Returns `(primary_stream_url, optional_paired_audio_url)`.
+/// - When a muxed video+audio stream is available, returns `(Some(muxed), None)` so `ffplay`
+///   can seek directly without remuxing.
+/// - When only split-DASH video-only and audio-only streams exist (standard on modern YouTube),
+///   returns `(Some(best_video), Some(best_audio))` so `ffmpeg` can remux both tracks live into
+///   `ffplay` without losing audio.
+pub fn select_best_ffplay_streams(info: &VideoInfo) -> (Option<String>, Option<String>) {
     if info.is_playlist {
-        return None;
+        return (None, None);
     }
 
     let mut best_muxed: Option<(u64, String)> = None;
+    let mut best_video_only: Option<(u64, String)> = None;
+    let mut best_audio_only: Option<(u64, String)> = None;
     let mut best_any: Option<(u64, String)> = None;
 
     for fmt in &info.formats {
@@ -279,18 +296,81 @@ pub fn select_best_ffplay_stream_url(info: &VideoInfo) -> Option<String> {
 
         let has_video = format_has_video(fmt);
         let has_audio = format_has_audio(fmt);
-        if has_video && has_audio && best_muxed.as_ref().is_none_or(|(best, _)| score >= *best) {
-            best_muxed = Some((score, url.clone()));
+        if has_video && has_audio {
+            if best_muxed.as_ref().is_none_or(|(best, _)| score >= *best) {
+                best_muxed = Some((score, url.clone()));
+            }
+        } else if has_video && !has_audio {
+            if best_video_only
+                .as_ref()
+                .is_none_or(|(best, _)| score >= *best)
+            {
+                best_video_only = Some((score, url.clone()));
+            }
+        } else if !has_video && has_audio {
+            let abr = fmt
+                .abr
+                .or(fmt.tbr)
+                .unwrap_or(0.0)
+                .clamp(0.0, 100_000.0)
+                .round() as u64;
+            let non_drc_bonus: u64 = if fmt.format_id.to_ascii_lowercase().contains("-drc") {
+                0
+            } else {
+                1
+            };
+            let audio_score = proto_tier
+                .saturating_mul(1_000_000_000_000)
+                .saturating_add(abr.saturating_mul(10))
+                .saturating_add(non_drc_bonus);
+            if best_audio_only
+                .as_ref()
+                .is_none_or(|(best, _)| audio_score >= *best)
+            {
+                best_audio_only = Some((audio_score, url.clone()));
+            }
         }
+
         if best_any.as_ref().is_none_or(|(best, _)| score >= *best) {
             best_any = Some((score, url));
         }
     }
 
-    best_muxed
-        .map(|(_, u)| u)
-        .or_else(|| valid_format_url(info.stream_url.as_deref()))
-        .or_else(|| best_any.map(|(_, u)| u))
+    if let Some((_, muxed)) = best_muxed {
+        return (Some(muxed), None);
+    }
+
+    if let Some((_, video)) = best_video_only {
+        return (Some(video), best_audio_only.map(|(_, a)| a));
+    }
+
+    let fallback = valid_format_url(info.stream_url.as_deref())
+        .or_else(|| best_audio_only.map(|(_, a)| a))
+        .or_else(|| best_any.map(|(_, u)| u));
+    (fallback, None)
+}
+
+/// Selects the highest quality primary stream URL suitable for external `ffplay` playback.
+pub fn select_best_ffplay_stream_url(info: &VideoInfo) -> Option<String> {
+    select_best_ffplay_streams(info).0
+}
+
+fn is_http_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn push_http_reconnect_args(args: &mut Vec<String>) {
+    args.extend([
+        "-reconnect".to_string(),
+        "1".to_string(),
+        "-reconnect_streamed".to_string(),
+        "1".to_string(),
+        "-reconnect_on_network_error".to_string(),
+        "1".to_string(),
+        "-reconnect_delay_max".to_string(),
+        "2".to_string(),
+    ]);
 }
 
 /// Builds a shell-free `ProcessSpec` to launch an external `ffplay` playback window.
@@ -303,19 +383,79 @@ pub fn build_ffplay_spec(
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
 
-    let spec = ProcessSpec::new(ffplay_path)
-        .args([
-            "-window_title",
-            &sanitized_title,
-            "-autoexit",
-            "-loglevel",
-            "warning",
-            "-i",
-            &validated_target,
-        ])
-        .no_window(true);
+    let mut args = vec![
+        "-window_title".to_string(),
+        sanitized_title,
+        "-autoexit".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+    ];
+    if is_http_target(&validated_target) {
+        push_http_reconnect_args(&mut args);
+    }
+    args.push("-i".to_string());
+    args.push(validated_target);
 
-    Ok(spec)
+    Ok(ProcessSpec::new(ffplay_path).args(args).no_window(true))
+}
+
+/// Builds a shell-free `(ffmpeg_producer, ffplay_consumer)` pipeline pair that remuxes a
+/// separate video stream and audio stream via Matroska stream copy (`-c copy`) over an OS pipe
+/// into external `ffplay`, without transcoding or temporary files.
+pub fn build_ffplay_split_specs(
+    ffplay_path: &Path,
+    ffmpeg_path: &Path,
+    video_target: &str,
+    audio_target: &str,
+    window_title: Option<&str>,
+) -> AppResult<(ProcessSpec, ProcessSpec)> {
+    let validated_video = validate_ffplay_target(video_target)?;
+    let validated_audio = validate_ffplay_target(audio_target)?;
+    let sanitized_title = sanitize_window_title(window_title);
+
+    let mut ffmpeg_args = vec!["-v".to_string(), "error".to_string()];
+    if is_http_target(&validated_video) {
+        push_http_reconnect_args(&mut ffmpeg_args);
+    }
+    ffmpeg_args.push("-i".to_string());
+    ffmpeg_args.push(validated_video);
+
+    if is_http_target(&validated_audio) {
+        push_http_reconnect_args(&mut ffmpeg_args);
+    }
+    ffmpeg_args.push("-i".to_string());
+    ffmpeg_args.push(validated_audio);
+
+    ffmpeg_args.extend([
+        "-map".to_string(),
+        "0:v:0".to_string(),
+        "-map".to_string(),
+        "1:a:0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-f".to_string(),
+        "matroska".to_string(),
+        "pipe:1".to_string(),
+    ]);
+
+    let ffplay_args = vec![
+        "-window_title".to_string(),
+        sanitized_title,
+        "-autoexit".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+    ];
+
+    Ok((
+        ProcessSpec::new(ffmpeg_path)
+            .args(ffmpeg_args)
+            .no_window(true),
+        ProcessSpec::new(ffplay_path)
+            .args(ffplay_args)
+            .no_window(true),
+    ))
 }
 
 /// Spawns `ffplay` as a detached external window directly without invoking a shell.
@@ -334,6 +474,40 @@ pub fn launch_ffplay(
         program: spec.program.to_string_lossy().into_owned(),
         args: spec.args,
         target: validated_target,
+        audio_target: None,
+        split_muxed: false,
+        window_title: sanitized_title,
+    })
+}
+
+/// Spawns a live shell-free `ffmpeg | ffplay` Matroska copy pipeline for split-DASH video + audio
+/// playback. Closing `ffplay` immediately terminates and reaps the `ffmpeg` muxer process.
+pub fn launch_ffplay_split(
+    ffplay_path: &Path,
+    ffmpeg_path: &Path,
+    video_target: &str,
+    audio_target: &str,
+    window_title: Option<&str>,
+) -> AppResult<FfplayLaunchResult> {
+    let validated_video = validate_ffplay_target(video_target)?;
+    let validated_audio = validate_ffplay_target(audio_target)?;
+    let sanitized_title = sanitize_window_title(window_title);
+    let (ffmpeg_spec, ffplay_spec) = build_ffplay_split_specs(
+        ffplay_path,
+        ffmpeg_path,
+        &validated_video,
+        &validated_audio,
+        Some(&sanitized_title),
+    )?;
+    let pid = spawn_detached_piped(&ffmpeg_spec, &ffplay_spec)?;
+
+    Ok(FfplayLaunchResult {
+        pid,
+        program: ffplay_spec.program.to_string_lossy().into_owned(),
+        args: ffplay_spec.args,
+        target: validated_video,
+        audio_target: Some(validated_audio),
+        split_muxed: true,
         window_title: sanitized_title,
     })
 }
@@ -924,6 +1098,10 @@ mod tests {
             split_res.ffplay_stream_url.as_deref(),
             Some("https://cdn.example/1080_v.mp4")
         );
+        assert_eq!(
+            split_res.ffplay_audio_url.as_deref(),
+            Some("https://cdn.example/audio.m4a")
+        );
 
         // 2. AV1 / HEVC / MKV only -> incompatible with guaranteed HTML5, recommends ffplay
         let codec_info = base_video(vec![
@@ -959,6 +1137,7 @@ mod tests {
             codec_res.ffplay_stream_url.as_deref(),
             Some("https://cdn.example/4k_av1.mp4")
         );
+        assert!(codec_res.ffplay_audio_url.is_none());
     }
 
     #[test]
@@ -1062,9 +1241,27 @@ mod tests {
                 "-autoexit",
                 "-loglevel",
                 "warning",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_delay_max",
+                "2",
                 "-i",
                 "https://cdn.example/video.mp4",
             ]
+        );
+
+        let dir = tempdir().expect("tempdir");
+        let local_clip = dir.path().join("local.mp4");
+        fs::write(&local_clip, b"mp4").expect("write clip");
+        let local_spec = build_ffplay_spec(&ffplay, &local_clip.to_string_lossy(), Some("Local"))
+            .expect("valid local spec");
+        assert!(
+            !local_spec.args.iter().any(|a| a == "-reconnect"),
+            "local files must not receive HTTP reconnect flags"
         );
 
         for bad in [
@@ -1214,5 +1411,89 @@ mod tests {
             select_best_ffplay_stream_url(&dash_info).as_deref(),
             Some("https://cdn.example/direct_720.mp4")
         );
+    }
+
+    #[test]
+    fn split_dash_selector_prefers_non_drc_audio_and_builds_matroska_copy_specs() {
+        let mut drc_audio = make_fmt(
+            "140-drc",
+            "m4a",
+            None,
+            Some("none"),
+            Some("mp4a.40.2"),
+            Some("https"),
+            "https://cdn.example/audio_drc.m4a",
+        );
+        drc_audio.abr = Some(130.0);
+
+        let mut std_audio = make_fmt(
+            "140",
+            "m4a",
+            None,
+            Some("none"),
+            Some("mp4a.40.2"),
+            Some("https"),
+            "https://cdn.example/audio_std.m4a",
+        );
+        std_audio.abr = Some(130.0);
+
+        let info = base_video(vec![
+            make_fmt(
+                "399",
+                "mp4",
+                Some(1080),
+                Some("av01.0.08M.08"),
+                Some("none"),
+                Some("https"),
+                "https://cdn.example/1080_av1.mp4",
+            ),
+            std_audio,
+            drc_audio,
+        ]);
+
+        let (v, a) = select_best_ffplay_streams(&info);
+        assert_eq!(v.as_deref(), Some("https://cdn.example/1080_av1.mp4"));
+        assert_eq!(a.as_deref(), Some("https://cdn.example/audio_std.m4a"));
+
+        let (ffmpeg_spec, ffplay_spec) = build_ffplay_split_specs(
+            &PathBuf::from("ffplay.exe"),
+            &PathBuf::from("ffmpeg.exe"),
+            v.as_deref().unwrap(),
+            a.as_deref().unwrap(),
+            Some("4K\nSplit Title"),
+        )
+        .expect("build split specs");
+
+        assert_eq!(ffmpeg_spec.program, PathBuf::from("ffmpeg.exe"));
+        assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-f", "matroska"]));
+        assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-map", "0:v:0"]));
+        assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-map", "1:a:0"]));
+        assert_eq!(ffmpeg_spec.args.last().map(String::as_str), Some("pipe:1"));
+
+        assert_eq!(ffplay_spec.program, PathBuf::from("ffplay.exe"));
+        assert_eq!(
+            ffplay_spec.args,
+            vec![
+                "-window_title",
+                "4K Split Title",
+                "-autoexit",
+                "-loglevel",
+                "warning",
+                "-i",
+                "pipe:0",
+            ]
+        );
+
+        // Must reject option injection on audio target as well
+        let bad = build_ffplay_split_specs(
+            &PathBuf::from("ffplay.exe"),
+            &PathBuf::from("ffmpeg.exe"),
+            "https://cdn.example/v.mp4",
+            "-malicious",
+            None,
+        )
+        .expect_err("must reject leading dash audio target");
+        assert_eq!(bad.code(), "VALIDATION_ERROR");
     }
 }

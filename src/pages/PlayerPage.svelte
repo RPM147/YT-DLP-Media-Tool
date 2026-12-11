@@ -105,6 +105,7 @@
   async function openExternalFfplay(forceResolved = false) {
     const useResolved = forceResolved || resolutionMatchesInput();
     const directStream = useResolved ? (resolution?.ffplay_stream_url ?? null) : null;
+    const pairedAudio = useResolved ? (resolution?.ffplay_audio_url ?? null) : null;
     const target = directStream || url.trim();
     if (!target) return;
 
@@ -115,6 +116,7 @@
         windowTitle: useResolved ? (resolution?.title ?? null) : null,
         cookieSource: uiStore.cookieSource,
         isDirectStream: Boolean(directStream),
+        audioUrl: pairedAudio,
       });
       toastStore.success(
         t("player.ffplayLaunchedToast", { title: launched.window_title })

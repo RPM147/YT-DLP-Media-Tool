@@ -704,19 +704,37 @@ where
 const MAX_TRIM_FFMPEG_NETWORK_ATTEMPTS: u32 = 3;
 
 fn is_transient_ffmpeg_network_failure(output: &ProcessOutput) -> bool {
-    let combined =
-        format!("{}\n{}", output.stderr_text(), output.stdout_text()).to_ascii_lowercase();
+    // Inspect stderr specifically so video titles printed to stdout (e.g. "Why FFmpeg timed out")
+    // can never trigger false retries on non-transient failures.
+    let stderr = output.stderr_text().to_ascii_lowercase();
 
-    // Windows UCRT `-ETIMEDOUT` (-138 -> 4294967158u32) or Linux `-ETIMEDOUT` (-110)
-    // or explicit FFmpeg TCP timeout messages.
-    combined.contains("ffmpeg exited with code 4294967158")
-        || combined.contains("ffmpeg exited with code -138")
-        || combined.contains("ffmpeg exited with code -110")
-        || combined.contains("error number -138")
-        || (combined.contains("ffmpeg")
-            && (combined.contains("connection timed out")
-                || combined.contains("timed out")
-                || combined.contains("connection reset by peer")))
+    // Windows UCRT `-ETIMEDOUT` (-138 -> 4294967158u32), Winsock reset (-10054),
+    // Linux `-ETIMEDOUT` (-110), or explicit FFmpeg TCP/HTTPS network failure diagnostics.
+    stderr.contains("ffmpeg exited with code 4294967158")
+        || stderr.contains("ffmpeg exited with code -138")
+        || stderr.contains("ffmpeg exited with code -110")
+        || stderr.contains("ffmpeg exited with code -10054")
+        || stderr.contains("error number -138")
+        || stderr.contains("error number -10054")
+        || ((stderr.contains("ffmpeg")
+            || stderr.contains("[tcp @")
+            || stderr.contains("[https @")
+            || stderr.contains("[tls @"))
+            && (stderr.contains("connection timed out")
+                || stderr.contains("connection reset by peer")
+                || stderr.contains("timed out")))
+}
+
+fn push_unique_completion_record(records: &mut Vec<CompletionRecord>, rec: CompletionRecord) {
+    if let Some(fp) = rec.filepath.as_deref().filter(|s| !s.trim().is_empty())
+        && let Some(existing) = records
+            .iter_mut()
+            .find(|r| r.filepath.as_deref() == Some(fp))
+    {
+        *existing = rec;
+        return;
+    }
+    records.push(rec);
 }
 
 /// Runs a download bound to an externally managed `CancellationToken` (e.g., per-item child
@@ -767,7 +785,8 @@ where
     let mut last_destination: Option<String> = None;
 
     for attempt in 1..=max_attempts {
-        completed_records.clear();
+        // Preserve already-completed playlist records across retry attempts (deduplicated by
+        // filepath) so an item finished on attempt 1 is never lost if attempt 2 skips it.
         last_destination = None;
         let mut seen_structured_progress = false;
         let mut seen_structured_postprocess = false;
@@ -849,7 +868,7 @@ where
                     if let Some(fp) = &rec.filepath {
                         last_destination = Some(fp.clone());
                     }
-                    completed_records.push(rec);
+                    push_unique_completion_record(&mut completed_records, rec);
                 }
                 ParsedOutputLine::Destination(path) => {
                     last_destination = Some(path);
@@ -1822,6 +1841,160 @@ mod tests {
             e,
             DownloadProgressEvent::Log { line, .. } if line.contains("retrying (2/3)")
         )));
+    }
+
+    #[tokio::test]
+    async fn run_download_does_not_retry_stdout_title_mentioning_ffmpeg_timeout() {
+        let dir = tempdir().expect("tempdir");
+        let out_dir = dir.path().join("no_retry_out");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let calls_file = dir.path().join("calls.log");
+
+        #[cfg(windows)]
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_ytdlp_no_false_retry",
+            &format!(
+                "echo call>>\"{}\"\r\n\
+                 echo [youtube] Downloading: Why FFmpeg timed out on my server\r\n\
+                 echo ERROR: Video unavailable. This video is private. 1>&2\r\n\
+                 exit /b 1",
+                calls_file.display()
+            ),
+        );
+        #[cfg(unix)]
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_ytdlp_no_false_retry",
+            &format!(
+                "echo call >> '{}'\n\
+                 echo '[youtube] Downloading: Why FFmpeg timed out on my server'\n\
+                 echo 'ERROR: Video unavailable. This video is private.' >&2\n\
+                 exit 1",
+                calls_file.display()
+            ),
+        );
+
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: stub,
+            paths: YtDlpRuntimePaths::default(),
+        };
+        let db = Database::open_in_memory().expect("db");
+        let active = ActiveDownloads::default();
+        let opts = DownloadOptions {
+            url: "https://example.com/private".to_string(),
+            quality: "360p".to_string(),
+            format: "mp4".to_string(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            start_time: Some("00:00:01".to_string()),
+            end_time: Some("00:00:05".to_string()),
+            download_id: Some("dl-no-false-retry".to_string()),
+            ..Default::default()
+        };
+
+        let _err = run_download(&opts, &runtime, &db, 50, &active, |_| {})
+            .await
+            .expect_err("non-transient private error must fail immediately");
+
+        let invocations = fs::read_to_string(&calls_file)
+            .expect("read calls")
+            .lines()
+            .count();
+        assert_eq!(
+            invocations, 1,
+            "stdout title mentioning ffmpeg timeout must NOT trigger retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_download_preserves_completed_playlist_items_across_trimmed_retry() {
+        let dir = tempdir().expect("tempdir");
+        let out_dir = dir.path().join("pl_retry_out");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let clip1 = out_dir.join("Clip1.mp3");
+        let clip2 = out_dir.join("Clip2.mp3");
+        fs::write(&clip1, vec![0u8; 64 * 1024]).expect("write clip1");
+        fs::write(&clip2, vec![0u8; 64 * 1024]).expect("write clip2");
+
+        let marker = dir.path().join("pl_attempt1.marker");
+        let done1_file = dir.path().join("done1.txt");
+        let done2_file = dir.path().join("done2.txt");
+        let done1_json = serde_json::json!({
+            "title": "Clip 1",
+            "ext": "mp3",
+            "webpage_url": "https://example.com/clip1",
+            "filepath": clip1.to_string_lossy().into_owned(),
+        });
+        let done2_json = serde_json::json!({
+            "title": "Clip 2",
+            "ext": "mp3",
+            "webpage_url": "https://example.com/clip2",
+            "filepath": clip2.to_string_lossy().into_owned(),
+        });
+        fs::write(&done1_file, format!("RPM_DONE:{done1_json}\n")).expect("write done1");
+        fs::write(&done2_file, format!("RPM_DONE:{done2_json}\n")).expect("write done2");
+
+        // Attempt 1 emits Clip 1 completion, then fails with FFmpeg -138 on Clip 2.
+        // Attempt 2 skips Clip 1 (already downloaded) and emits only Clip 2 completion.
+        #[cfg(windows)]
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_ytdlp_pl_trim_retry",
+            &format!(
+                "if exist \"{}\" (type \"{}\" & exit /b 0)\r\n\
+                 echo 1>\"{}\"\r\n\
+                 type \"{}\"\r\n\
+                 echo ERROR: ffmpeg exited with code 4294967158 1>&2\r\n\
+                 exit /b 1",
+                marker.display(),
+                done2_file.display(),
+                marker.display(),
+                done1_file.display()
+            ),
+        );
+        #[cfg(unix)]
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_ytdlp_pl_trim_retry",
+            &format!(
+                "if [ -f '{}' ]; then cat '{}'; exit 0; fi\n\
+                 touch '{}'\n\
+                 cat '{}'\n\
+                 echo 'ERROR: ffmpeg exited with code 4294967158' >&2\n\
+                 exit 1",
+                marker.display(),
+                done2_file.display(),
+                marker.display(),
+                done1_file.display()
+            ),
+        );
+
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: stub,
+            paths: YtDlpRuntimePaths::default(),
+        };
+        let db = Database::open_in_memory().expect("db");
+        let active = ActiveDownloads::default();
+        let opts = DownloadOptions {
+            url: "https://example.com/playlist".to_string(),
+            quality: "Audio Only".to_string(),
+            format: "mp3".to_string(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            playlist_items: Some("1-2".to_string()),
+            start_time: Some("00:00:01".to_string()),
+            end_time: Some("00:00:05".to_string()),
+            download_id: Some("dl-pl-trim-retry".to_string()),
+            ..Default::default()
+        };
+
+        let res = run_download(&opts, &runtime, &db, 50, &active, |_| {})
+            .await
+            .expect("playlist trimmed download recovers and preserves all completed items");
+
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.items[0].title, "Clip 1");
+        assert_eq!(res.items[1].title, "Clip 2");
+        assert_eq!(db.list_history(None, None).expect("hist").len(), 2);
     }
 
     #[tokio::test]

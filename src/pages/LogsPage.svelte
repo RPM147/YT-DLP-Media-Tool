@@ -9,7 +9,17 @@
     type LogSource,
   } from "../lib/stores";
 
+  const INITIAL_VISIBLE_ROWS = 300;
+  const LOAD_OLDER_STEP = 300;
+
   let consoleEl = $state<HTMLDivElement | null>(null);
+  let visibleTailLimit = $state<number>(INITIAL_VISIBLE_ROWS);
+
+  let filteredEntries = $derived(logsStore.filteredEntries);
+  let hiddenOlderCount = $derived(Math.max(0, filteredEntries.length - visibleTailLimit));
+  let visibleEntries = $derived(
+    hiddenOlderCount > 0 ? filteredEntries.slice(hiddenOlderCount) : filteredEntries
+  );
 
   const levels: (LogLevel | "all")[] = [
     "all",
@@ -31,12 +41,32 @@
     "tools",
   ];
 
+  let isEmpty = $derived(logsStore.entries.length === 0);
+
+  // Reset window size only when filters change or logs are cleared (never on Load Older).
   $effect(() => {
-    const count = logsStore.filteredEntries.length;
+    void logsStore.levelFilter;
+    void logsStore.sourceFilter;
+    void logsStore.searchQuery;
+    void isEmpty;
+    visibleTailLimit = INITIAL_VISIBLE_ROWS;
+  });
+
+  $effect(() => {
+    void logsStore.lastEntryId;
+    const count = visibleEntries.length;
     if (logsStore.autoScroll && consoleEl && count >= 0) {
       consoleEl.scrollTop = consoleEl.scrollHeight;
     }
   });
+
+  function loadOlderRows() {
+    visibleTailLimit = Math.min(filteredEntries.length, visibleTailLimit + LOAD_OLDER_STEP);
+  }
+
+  function showAllRows() {
+    visibleTailLimit = filteredEntries.length;
+  }
 
   function levelColor(level: LogLevel): string {
     switch (level) {
@@ -87,7 +117,7 @@
 
       <button
         type="button"
-        disabled={logsStore.filteredEntries.length === 0}
+        disabled={filteredEntries.length === 0}
         onclick={() => void copyLogs()}
         class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
       >
@@ -151,12 +181,41 @@
     role="log"
     aria-live="polite"
   >
-    {#if logsStore.filteredEntries.length === 0}
+    {#if filteredEntries.length === 0}
       <div class="flex h-full items-center justify-center text-xs" style="color: var(--text-muted);">
         {t("logs.empty")}
       </div>
     {:else}
-      {#each logsStore.filteredEntries as entry (entry.id)}
+      {#if hiddenOlderCount > 0}
+        <div
+          class="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 font-sans text-[11px]"
+          style="background-color: var(--bg-mantle); border-color: var(--surface-0); color: var(--text-secondary);"
+        >
+          <span>
+            {t("logs.showingLatest", {
+              shown: visibleEntries.length,
+              total: filteredEntries.length,
+            })}
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              onclick={loadOlderRows}
+              class="btn-secondary px-2 py-0.5 text-[11px]"
+            >
+              {t("logs.loadOlder", { count: Math.min(LOAD_OLDER_STEP, hiddenOlderCount) })}
+            </button>
+            <button
+              type="button"
+              onclick={showAllRows}
+              class="btn-ghost px-2 py-0.5 text-[11px]"
+            >
+              {t("logs.showAll")}
+            </button>
+          </div>
+        </div>
+      {/if}
+      {#each visibleEntries as entry (entry.id)}
         <div class="flex items-start gap-2.5 rounded px-1.5 py-0.5 hover:bg-white/5">
           <span class="tabular-nums shrink-0" style="color: var(--overlay-0);">
             {entry.timestamp}

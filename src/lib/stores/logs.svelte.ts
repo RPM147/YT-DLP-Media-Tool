@@ -21,20 +21,21 @@ function nowTimeLabel(): string {
 }
 
 class LogsStore {
-  entries = $state<LogEntry[]>([]);
+  // Immutable log records stored via `$state.raw` to avoid creating 2,000 deep Svelte proxies.
+  entries = $state.raw<LogEntry[]>([]);
   levelFilter = $state<LogLevel | "all">("all");
   sourceFilter = $state<LogSource | "all">("all");
   searchQuery = $state<string>("");
   autoScroll = $state<boolean>(true);
+  lastEntryId = $state<number>(0);
   private _errorCount = $state<number>(0);
   private nextId = 1;
 
-  get errorCount(): number {
-    return this._errorCount;
-  }
-
-  get filteredEntries(): LogEntry[] {
+  readonly filteredEntries = $derived.by<LogEntry[]>(() => {
     const q = this.searchQuery.trim().toLowerCase();
+    if (this.levelFilter === "all" && this.sourceFilter === "all" && !q) {
+      return this.entries;
+    }
     return this.entries.filter((entry) => {
       if (this.levelFilter !== "all" && entry.level !== this.levelFilter) {
         return false;
@@ -47,6 +48,10 @@ class LogsStore {
       }
       return true;
     });
+  });
+
+  get errorCount(): number {
+    return this._errorCount;
   }
 
   append(source: LogSource, level: LogLevel, message: string): void {
@@ -62,18 +67,22 @@ class LogsStore {
     };
 
     let evictedErrors = 0;
-    if (this.entries.length >= MAX_LOG_ENTRIES) {
-      const overflow = this.entries.length - MAX_LOG_ENTRIES + 1;
+    const prev = this.entries;
+    if (prev.length >= MAX_LOG_ENTRIES) {
+      const overflow = prev.length - MAX_LOG_ENTRIES + 1;
       for (let i = 0; i < overflow; i += 1) {
-        if (this.entries[i].level === "error") {
+        if (prev[i].level === "error") {
           evictedErrors += 1;
         }
       }
-      this.entries = [...this.entries.slice(overflow), entry];
+      const next = prev.slice(overflow);
+      next.push(entry);
+      this.entries = next;
     } else {
-      this.entries.push(entry);
+      this.entries = [...prev, entry];
     }
 
+    this.lastEntryId = entry.id;
     const delta = (level === "error" ? 1 : 0) - evictedErrors;
     if (delta !== 0) {
       this._errorCount = Math.max(0, this._errorCount + delta);
@@ -95,11 +104,13 @@ class LogsStore {
   clear(): void {
     this.entries = [];
     this._errorCount = 0;
+    this.lastEntryId = 0;
   }
 
   reset(): void {
     this.entries = [];
     this._errorCount = 0;
+    this.lastEntryId = 0;
     this.levelFilter = "all";
     this.sourceFilter = "all";
     this.searchQuery = "";

@@ -62,6 +62,7 @@ describe("typed IPC client & single app-wide Channel subscription manager", () =
       windowTitle: "Demo",
       cookieSource: { kind: "none" },
       isDirectStream: true,
+      audioUrl: "https://cdn.example/audio.m4a",
     });
     await cancelTranscriptRun("tr-9");
     await listTranscriptFiles("C:/Transcripts");
@@ -99,6 +100,7 @@ describe("typed IPC client & single app-wide Channel subscription manager", () =
         windowTitle: "Demo",
         cookieSource: { kind: "none" },
         isDirectStream: true,
+        audioUrl: "https://cdn.example/audio.m4a",
       },
     });
     expect(calls[7]).toEqual({ cmd: "cancel_transcript_run", args: { jobId: "tr-9" } });

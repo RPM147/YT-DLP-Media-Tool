@@ -463,8 +463,26 @@ fn phase6_live_sqlite_crash_recovery_downloading_to_queued() {
         "Job Object must terminate yt-dlp.exe on abrupt drop/shutdown"
     );
 
-    // Ensure SQLite genuinely contained `downloading` or recovers cleanly on fresh AppState::initialize:
-    // Reopen fresh AppState on the same data_dir -> startup SQLite recovery must leave the item `queued`!
+    // Verify directly against raw on-disk SQLite BEFORE AppState::initialize runs that
+    // the abrupt shutdown genuinely left the row stuck in `'downloading'`.
+    {
+        let raw_conn =
+            rusqlite::Connection::open(data.path().join("app.db")).expect("open raw app.db");
+        let persisted_status: String = raw_conn
+            .query_row(
+                "SELECT status FROM queue_items WHERE id = ?1",
+                rusqlite::params![item_id],
+                |row| row.get(0),
+            )
+            .expect("query raw persisted status");
+        assert_eq!(
+            persisted_status, "downloading",
+            "abrupt crash must leave queue row in 'downloading' on disk prior to startup recovery"
+        );
+    }
+
+    // Reopen fresh AppState on the same data_dir -> startup SQLite recovery must transition
+    // `'downloading'` -> `'queued'` and reset progress to 0.0!
     let reopened =
         AppState::initialize(data.path().to_path_buf(), None).expect("reopen AppState after crash");
     let recovered = reopened
@@ -738,6 +756,61 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
         resolution.ffplay_stream_url.is_some(),
         "real video must always resolve an ffplay stream URL"
     );
+    if resolution.warning_code.as_deref() == Some("SPLIT_STREAMS_ONLY") {
+        assert!(
+            resolution.ffplay_audio_url.is_some(),
+            "split-DASH YouTube stream must resolve a paired audio stream URL for ffplay muxing"
+        );
+    }
+
+    // Launch real ffplay directly against the live YouTube URL (exercising split-DASH ffmpeg|ffplay
+    // muxing when YouTube serves separate video+audio tracks), then kill ffplay and confirm ZERO
+    // zombie ffmpeg.exe or ffplay.exe remain.
+    let live_launched = state
+        .launch_ffplay(
+            URL_ZOO,
+            Some("Phase 6 Live Split-DASH ffplay Smoke"),
+            None,
+            false,
+            None,
+        )
+        .await
+        .expect("live YouTube ffplay launch succeeds");
+    assert!(
+        live_launched
+            .program
+            .to_ascii_lowercase()
+            .contains("ffplay"),
+        "expected ffplay binary, got {}",
+        live_launched.program
+    );
+    if resolution.ffplay_audio_url.is_some() {
+        assert!(
+            live_launched.split_muxed,
+            "split-DASH YouTube launch must use ffmpeg->ffplay Matroska copy pipe"
+        );
+        assert!(live_launched.audio_target.is_some());
+    }
+    let live_ffplay_pid = live_launched.pid.expect("live ffplay pid");
+    assert!(live_ffplay_pid > 0);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    #[cfg(windows)]
+    {
+        let _ = StdCommand::new("taskkill")
+            .args(["/F", "/PID", &live_ffplay_pid.to_string()])
+            .output();
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        count_running_processes("ffplay.exe"),
+        0,
+        "no ffplay.exe may linger after terminating live test player"
+    );
+    assert_eq!(
+        count_running_processes("ffmpeg.exe"),
+        0,
+        "no zombie ffmpeg.exe may linger after closing split-DASH ffplay window"
+    );
 
     // Also verify HTML5 progressive resolution contract on progressive H.264 MP4 metadata
     let synthetic_progressive = VideoInfo {
@@ -807,9 +880,16 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
         .expect("local clip file path");
 
     let launched = state
-        .launch_ffplay(local_clip, Some("Phase 6 Live ffplay Smoke"), None, true)
+        .launch_ffplay(
+            local_clip,
+            Some("Phase 6 Live ffplay Smoke"),
+            None,
+            true,
+            None,
+        )
         .await
         .expect("real ffplay.exe launch succeeds");
+    assert!(!launched.split_muxed);
     assert!(
         launched.program.to_ascii_lowercase().contains("ffplay"),
         "expected ffplay binary, got {}",

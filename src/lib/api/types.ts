@@ -481,6 +481,7 @@ export interface PlayerPreviewResolution {
   html5_compatible: boolean;
   preview_stream?: SelectedStream | null;
   ffplay_stream_url?: string | null;
+  ffplay_audio_url?: string | null;
   recommend_ffplay: boolean;
   warning_code?: string | null;
   warning_message?: string | null;
@@ -491,6 +492,8 @@ export interface FfplayLaunchResult {
   program: string;
   args: string[];
   target: string;
+  audio_target?: string | null;
+  split_muxed?: boolean;
   window_title: string;
 }
 

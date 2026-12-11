@@ -433,6 +433,142 @@ pub fn spawn_detached(spec: &ProcessSpec) -> AppResult<Option<u32>> {
     Ok(pid)
 }
 
+/// Spawns a shell-free detached pipeline `producer | consumer` connected via an OS anonymous
+/// pipe (e.g., `ffmpeg` Matroska copy muxer piped directly into an external `ffplay` window).
+/// Returns the consumer's PID. A lightweight background reaper awaits the consumer's exit and
+/// immediately kills & reaps the producer so closing the external player never leaves a zombie
+/// `ffmpeg` process behind.
+pub fn spawn_detached_piped(
+    producer: &ProcessSpec,
+    consumer: &ProcessSpec,
+) -> AppResult<Option<u32>> {
+    let (pipe_reader, pipe_writer) = std::io::pipe()
+        .map_err(|err| AppError::Process(format!("Failed to create OS pipe: {err}")))?;
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut prod_cmd = Command::new(&producer.program);
+        prod_cmd
+            .args(&producer.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(pipe_writer))
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+        if let Some(cwd) = &producer.cwd {
+            prod_cmd.current_dir(cwd);
+        }
+        for (key, value) in &producer.env {
+            prod_cmd.env(key, value);
+        }
+        ProcessGuard::configure_command(&mut prod_cmd, producer.no_window);
+
+        let mut producer_child = prod_cmd.spawn().map_err(|err| {
+            AppError::Process(format!(
+                "Failed to spawn '{}': {err}",
+                producer.program.display()
+            ))
+        })?;
+        // Drop parent's copy of the write end right after spawning producer so consumer gets EOF
+        // cleanly if producer exits early.
+        drop(prod_cmd);
+
+        let mut cons_cmd = Command::new(&consumer.program);
+        cons_cmd
+            .args(&consumer.args)
+            .stdin(Stdio::from(pipe_reader))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+        if let Some(cwd) = &consumer.cwd {
+            cons_cmd.current_dir(cwd);
+        }
+        for (key, value) in &consumer.env {
+            cons_cmd.env(key, value);
+        }
+        ProcessGuard::configure_command(&mut cons_cmd, consumer.no_window);
+
+        let mut consumer_child = match cons_cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = producer_child.start_kill();
+                handle.spawn(async move {
+                    let _ = producer_child.wait().await;
+                });
+                return Err(AppError::Process(format!(
+                    "Failed to spawn '{}': {err}",
+                    consumer.program.display()
+                )));
+            }
+        };
+        drop(cons_cmd);
+
+        let consumer_pid = consumer_child.id();
+        handle.spawn(async move {
+            let _ = consumer_child.wait().await;
+            let _ = producer_child.kill().await;
+            let _ = producer_child.wait().await;
+        });
+        return Ok(consumer_pid);
+    }
+
+    let mut prod_std = std::process::Command::new(&producer.program);
+    prod_std
+        .args(&producer.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(pipe_writer))
+        .stderr(Stdio::null());
+    if let Some(cwd) = &producer.cwd {
+        prod_std.current_dir(cwd);
+    }
+    for (key, value) in &producer.env {
+        prod_std.env(key, value);
+    }
+    ProcessGuard::configure_std_command(&mut prod_std, producer.no_window);
+
+    let mut producer_child = prod_std.spawn().map_err(|err| {
+        AppError::Process(format!(
+            "Failed to spawn '{}': {err}",
+            producer.program.display()
+        ))
+    })?;
+    drop(prod_std);
+
+    let mut cons_std = std::process::Command::new(&consumer.program);
+    cons_std
+        .args(&consumer.args)
+        .stdin(Stdio::from(pipe_reader))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(cwd) = &consumer.cwd {
+        cons_std.current_dir(cwd);
+    }
+    for (key, value) in &consumer.env {
+        cons_std.env(key, value);
+    }
+    ProcessGuard::configure_std_command(&mut cons_std, consumer.no_window);
+
+    let mut consumer_child = match cons_std.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = producer_child.kill();
+            let _ = producer_child.wait();
+            return Err(AppError::Process(format!(
+                "Failed to spawn '{}': {err}",
+                consumer.program.display()
+            )));
+        }
+    };
+    drop(cons_std);
+
+    let consumer_pid = Some(consumer_child.id());
+    std::thread::spawn(move || {
+        let _ = consumer_child.wait();
+        let _ = producer_child.kill();
+        let _ = producer_child.wait();
+    });
+
+    Ok(consumer_pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,6 +994,80 @@ wait
         assert_eq!(
             output.stdout,
             vec!["line-21", "line-22", "line-23", "line-24", "line-25"]
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_detached_piped_transfers_bytes_and_reaps_producer_when_consumer_exits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let received_file = dir.path().join("piped.txt");
+        let producer_pid_file = dir.path().join("producer_pid.txt");
+
+        // Producer writes its PID to a file, streams a greeting on stdout, then sleeps 60s.
+        // Consumer reads one line from stdin, saves it to received_file, and exits immediately.
+        #[cfg(windows)]
+        let producer = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Set-Content -Path '{}' -Value $PID; [Console]::Out.WriteLine('split-mux-ok'); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+                producer_pid_file.display()
+            ),
+        ]);
+        #[cfg(unix)]
+        let producer = ProcessSpec::new("sh").args([
+            "-c",
+            &format!(
+                "echo $$ > '{}'; echo 'split-mux-ok'; sleep 60",
+                producer_pid_file.display()
+            ),
+        ]);
+
+        #[cfg(windows)]
+        let consumer = ProcessSpec::new("powershell.exe").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "$line = [Console]::In.ReadLine(); Set-Content -Path '{}' -Value $line",
+                received_file.display()
+            ),
+        ]);
+        #[cfg(unix)]
+        let consumer = ProcessSpec::new("sh").args([
+            "-c",
+            &format!(
+                "read line; printf '%s\\n' \"$line\" > '{}'",
+                received_file.display()
+            ),
+        ]);
+
+        let consumer_pid = spawn_detached_piped(&producer, &consumer)
+            .expect("piped detached spawn succeeds")
+            .expect("consumer pid present");
+        assert!(consumer_pid > 0);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if received_file.is_file() && producer_pid_file.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let piped_text = std::fs::read_to_string(&received_file).expect("read piped payload");
+        assert_eq!(piped_text.trim(), "split-mux-ok");
+
+        let prod_pid: u32 = std::fs::read_to_string(&producer_pid_file)
+            .expect("read producer pid")
+            .trim()
+            .parse()
+            .expect("valid producer pid");
+
+        assert!(
+            wait_until_dead(prod_pid, Duration::from_secs(5)).await,
+            "producer process {prod_pid} must be terminated immediately after consumer exits"
         );
     }
 }

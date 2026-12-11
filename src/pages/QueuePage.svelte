@@ -133,7 +133,7 @@
         class="panel-inset flex items-center gap-2 px-2.5 py-1.5 text-xs"
         style="color: var(--text-secondary);"
       >
-        <span>{t("queue.parallelWorkers", { count: settingsStore.data.max_concurrent_downloads })}</span>
+        <span>{t("queue.parallelWorkersLabel")}:</span>
         <select
           aria-label={t("queue.parallelWorkersLabel")}
           class="rounded bg-transparent font-semibold outline-none"

@@ -330,12 +330,24 @@ impl AppState {
         window_title: Option<&str>,
         cookie_source: Option<CookieSource>,
         is_direct_stream: bool,
+        audio_url: Option<&str>,
     ) -> AppResult<FfplayLaunchResult> {
         let trimmed = target.trim();
         let config = self.tool_search_config()?;
         let ffplay_path = require_tool(ToolKind::Ffplay, &config)?;
+        let ffmpeg_path = require_tool(ToolKind::Ffmpeg, &config).ok();
+        let explicit_audio = audio_url.map(str::trim).filter(|s| !s.is_empty());
 
         if is_direct_stream || (!trimmed.is_empty() && Path::new(trimmed).is_file()) {
+            if let (Some(audio), Some(ffmpeg)) = (explicit_audio, ffmpeg_path.as_deref()) {
+                return player::launch_ffplay_split(
+                    &ffplay_path,
+                    ffmpeg,
+                    trimmed,
+                    audio,
+                    window_title,
+                );
+            }
             return player::launch_ffplay(&ffplay_path, trimmed, window_title);
         }
 
@@ -351,6 +363,17 @@ impl AppState {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or(Some(preview.title.as_str()));
+
+        let paired_audio = explicit_audio.or(preview.ffplay_audio_url.as_deref());
+        if let (Some(audio), Some(ffmpeg)) = (paired_audio, ffmpeg_path.as_deref()) {
+            return player::launch_ffplay_split(
+                &ffplay_path,
+                ffmpeg,
+                &stream_url,
+                audio,
+                effective_title,
+            );
+        }
 
         player::launch_ffplay(&ffplay_path, &stream_url, effective_title)
     }

@@ -13,6 +13,7 @@ import {
 } from "../api";
 import { setLanguage } from "../i18n/index.svelte";
 import {
+  applyThemeToDocument,
   downloadsStore,
   historyStore,
   logsStore,
@@ -342,6 +343,26 @@ describe("Svelte 5 component rendering and user interactions", () => {
       cb(32);
     }
     expect(widthAssignments).toBe(0);
+
+    // Direct live theme preview (e.g. SettingsModal previewVisuals without mutating settingsStore.data)
+    // must invalidate SpeedGraph's color cache and repaint with the new --accent color.
+    const strokeStyles: string[] = [];
+    let currentStrokeStyle = "";
+    Object.defineProperty(mockCtx, "strokeStyle", {
+      get: () => currentStrokeStyle,
+      set: (val: string) => {
+        currentStrokeStyle = val;
+        strokeStyles.push(val);
+      },
+      configurable: true,
+    });
+    applyThemeToDocument("light", "#a6e3a1");
+    flushSync();
+    for (const [id, cb] of Array.from(queuedFrames.entries())) {
+      queuedFrames.delete(id);
+      cb(48);
+    }
+    expect(strokeStyles).toContain("#a6e3a1");
 
     unmount(comp);
     getCtxSpy.mockRestore();

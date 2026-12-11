@@ -665,4 +665,118 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
 
     unmount(comp);
   });
+
+  it("PlayerPage forwards paired ffplay_audio_url when launching ffplay on split-DASH videos", async () => {
+    const launchPayloads: Record<string, unknown>[] = [];
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "resolve_player_preview") {
+          return {
+            title: "Split DASH 4K",
+            webpage_url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            html5_compatible: false,
+            preview_stream: null,
+            ffplay_stream_url: "https://cdn.example/video_av1.mp4",
+            ffplay_audio_url: "https://cdn.example/audio_aac.m4a",
+            recommend_ffplay: true,
+            warning_code: "SPLIT_STREAMS_ONLY",
+            warning_message: "Only separate video/audio streams available",
+          } as T;
+        }
+        if (cmd === "launch_ffplay") {
+          launchPayloads.push(args ?? {});
+          return {
+            pid: 4242,
+            program: "ffplay.exe",
+            args: ["-i", "pipe:0"],
+            target: "https://cdn.example/video_av1.mp4",
+            audio_target: "https://cdn.example/audio_aac.m4a",
+            split_muxed: true,
+            window_title: "Split DASH 4K",
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    uiStore.sendToPlayer("https://www.youtube.com/watch?v=aqz-KE-bpKQ", true);
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(PlayerPage, { target });
+    flushSync();
+
+    await vi.waitFor(() => {
+      expect(target.textContent).toContain("Split DASH 4K");
+    });
+
+    const ffplayBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
+      b.textContent?.includes("Open in ffplay")
+    );
+    expect(ffplayBtn).toBeDefined();
+    ffplayBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(launchPayloads).toHaveLength(1);
+    });
+    expect(launchPayloads[0]).toMatchObject({
+      target: "https://cdn.example/video_av1.mp4",
+      audioUrl: "https://cdn.example/audio_aac.m4a",
+      isDirectStream: true,
+      windowTitle: "Split DASH 4K",
+    });
+
+    unmount(comp);
+  });
+
+  it("LogsPage bounds DOM rows under a 2,000-line burst and expands cleanly on Load Older / Show All", () => {
+    for (let i = 1; i <= 2000; i += 1) {
+      logsStore.append("download", i % 50 === 0 ? "error" : "stdout", `burst-line-${i}`);
+    }
+    expect(logsStore.entries).toHaveLength(2000);
+    expect(logsStore.filteredEntries).toHaveLength(2000);
+    expect(logsStore.errorCount).toBe(40);
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(LogsPage, { target });
+    flushSync();
+
+    const logContainer = target.querySelector<HTMLDivElement>('[role="log"]')!;
+    // Initially bounded to 300 newest log rows (plus 1 banner header) instead of 2,000 rows
+    expect(logContainer.textContent).toContain("Showing latest 300 of 2000 matching lines");
+    expect(logContainer.textContent).toContain("burst-line-2000");
+    expect(logContainer.textContent).toContain("burst-line-1701");
+    expect(logContainer.textContent).not.toContain("burst-line-1700");
+
+    // Clicking "Load 300 older" expands to 600 rows without snapping back
+    const loadOlderBtn = Array.from(logContainer.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("Load 300 older")
+    );
+    expect(loadOlderBtn).toBeDefined();
+    loadOlderBtn?.click();
+    flushSync();
+    expect(logContainer.textContent).toContain("Showing latest 600 of 2000 matching lines");
+    expect(logContainer.textContent).toContain("burst-line-1401");
+
+    // Clicking "Show all" displays all 2,000 matching rows
+    const showAllBtn = Array.from(logContainer.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.includes("Show all")
+    );
+    expect(showAllBtn).toBeDefined();
+    showAllBtn?.click();
+    flushSync();
+    expect(logContainer.textContent).not.toContain("Showing latest");
+    expect(logContainer.textContent).toContain("burst-line-1");
+    expect(logContainer.textContent).toContain("burst-line-2000");
+
+    // Copy plain text always exports all 2,000 filtered entries
+    expect(logsStore.formatPlainText().split("\n")).toHaveLength(2000);
+
+    unmount(comp);
+  });
 });

@@ -343,31 +343,25 @@ class QueueStore {
       }
 
       case "item_progress": {
-        this.items = this.items.map((item) =>
-          item.id === event.item_id
-            ? { ...item, status: "downloading", progress_pct: event.percent }
-            : item
-        );
-        this.summary = {
-          ...this.summary,
-          overall_progress_pct: event.overall_progress_pct,
-        };
+        const target = this.items.find((item) => item.id === event.item_id);
+        if (target) {
+          target.status = "downloading";
+          target.progress_pct = event.percent;
+        }
+        this.summary.overall_progress_pct = event.overall_progress_pct;
         const prev = this.telemetry[event.item_id];
-        this.telemetry = {
-          ...this.telemetry,
-          [event.item_id]: {
-            downloadedBytes: event.downloaded_bytes,
-            totalBytes: event.total_bytes ?? null,
-            speedBytesPerSec: event.speed_bytes_per_sec ?? null,
-            speedText: event.speed_text,
-            etaSeconds: event.eta_seconds ?? null,
-            etaText: event.eta_text,
-            fragmentIndex: event.fragment_index ?? null,
-            fragmentCount: event.fragment_count ?? null,
-            filename: event.filename ?? prev?.filename ?? null,
-            postProcessStage: null,
-            postProcessMessage: null,
-          },
+        this.telemetry[event.item_id] = {
+          downloadedBytes: event.downloaded_bytes,
+          totalBytes: event.total_bytes ?? null,
+          speedBytesPerSec: event.speed_bytes_per_sec ?? null,
+          speedText: event.speed_text,
+          etaSeconds: event.eta_seconds ?? null,
+          etaText: event.eta_text,
+          fragmentIndex: event.fragment_index ?? null,
+          fragmentCount: event.fragment_count ?? null,
+          filename: event.filename ?? prev?.filename ?? null,
+          postProcessStage: null,
+          postProcessMessage: null,
         };
         break;
       }

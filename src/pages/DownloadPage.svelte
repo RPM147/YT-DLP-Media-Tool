@@ -285,7 +285,7 @@
   <!-- Live Progress + High-FPS SpeedGraph -->
   <section class="panel-card space-y-3.5 p-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex items-center gap-2">
+      <div class="flex min-w-0 items-center gap-2">
         <span
           class="rounded-full px-2.5 py-0.5 text-xs font-semibold"
           class:badge-accent={downloadsStore.status === "downloading" || downloadsStore.status === "starting"}

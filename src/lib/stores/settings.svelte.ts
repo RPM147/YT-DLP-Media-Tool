@@ -17,20 +17,24 @@ import {
 import { logsStore } from "./logs.svelte";
 import { toastStore } from "./toast.svelte";
 
+const themeSignal = $state({ revision: 0 });
+
 export function applyThemeToDocument(themeMode: ThemeMode, accentHex: string): void {
-  if (typeof document === "undefined") return;
-  const root = document.documentElement;
-  root.setAttribute("data-theme", themeMode === "light" ? "latte" : "mocha");
+  if (typeof document !== "undefined") {
+    const root = document.documentElement;
+    root.setAttribute("data-theme", themeMode === "light" ? "latte" : "mocha");
 
-  const validAccent = isValidHexColor(accentHex)
-    ? accentHex.trim().toLowerCase()
-    : themeMode === "light"
-      ? "#1e66f5"
-      : "#89b4fa";
+    const validAccent = isValidHexColor(accentHex)
+      ? accentHex.trim().toLowerCase()
+      : themeMode === "light"
+        ? "#1e66f5"
+        : "#89b4fa";
 
-  root.style.setProperty("--accent", validAccent);
-  root.style.setProperty("--accent-rgb", hexToRgbTriplet(validAccent));
-  root.style.setProperty("--on-accent", computeAccentContrast(validAccent));
+    root.style.setProperty("--accent", validAccent);
+    root.style.setProperty("--accent-rgb", hexToRgbTriplet(validAccent));
+    root.style.setProperty("--on-accent", computeAccentContrast(validAccent));
+  }
+  themeSignal.revision += 1;
 }
 
 class SettingsStore {
@@ -38,6 +42,10 @@ class SettingsStore {
   loaded = $state<boolean>(false);
   saving = $state<boolean>(false);
   error = $state<string | null>(null);
+
+  get themeRevision(): number {
+    return themeSignal.revision;
+  }
 
   async load(): Promise<AppSettings> {
     if (!isTauriRuntime()) {

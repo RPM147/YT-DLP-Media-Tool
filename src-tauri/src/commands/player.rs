@@ -20,6 +20,7 @@ pub async fn launch_ffplay(
     window_title: Option<String>,
     cookie_source: Option<CookieSource>,
     is_direct_stream: Option<bool>,
+    audio_url: Option<String>,
     state: State<'_, AppState>,
 ) -> AppResult<FfplayLaunchResult> {
     state
@@ -28,6 +29,7 @@ pub async fn launch_ffplay(
             window_title.as_deref(),
             cookie_source,
             is_direct_stream.unwrap_or(false),
+            audio_url.as_deref(),
         )
         .await
 }

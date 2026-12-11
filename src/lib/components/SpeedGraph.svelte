@@ -205,10 +205,12 @@
     return () => observer.disconnect();
   });
 
-  // Invalidate cached CSS custom properties only when theme mode or accent changes.
+  // Invalidate cached CSS custom properties whenever theme mode, accent, or live
+  // SettingsModal theme preview (`applyThemeToDocument`) changes.
   $effect(() => {
     void settingsStore.data.theme_mode;
     void settingsStore.data.theme_accent;
+    void settingsStore.themeRevision;
     cachedColors = readThemeColors();
     scheduleDraw();
   });

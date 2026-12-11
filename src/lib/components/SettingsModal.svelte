@@ -580,7 +580,7 @@
         {:else if activeTab === "tools"}
           <div class="space-y-4">
             <div class="panel-inset flex flex-wrap items-center justify-between gap-2 p-3.5 text-xs">
-              <div class="min-w-0">
+              <div class="min-w-0 max-w-full flex-1">
                 <div class="font-semibold" style="color: var(--text-secondary);">
                   {t("settings.managedBinDir")}
                 </div>
@@ -620,7 +620,7 @@
                   style="background-color: var(--bg-base); border-color: var(--surface-0);"
                 >
                   <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex items-center gap-2.5">
+                    <div class="flex min-w-0 flex-wrap items-center gap-2">
                       <span class="font-mono text-sm font-bold" style="color: var(--text-primary);">
                         {toolName}
                       </span>
