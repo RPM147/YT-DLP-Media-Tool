@@ -127,6 +127,9 @@
     if (transcriptsStore.previewResult && transcriptsStore.previewQuery.trim()) {
       void transcriptsStore.openPreviewFile(transcriptsStore.previewResult.file.path);
     }
+    if (transcriptsStore.dirSearchResult && transcriptsStore.dirSearchQuery.trim()) {
+      void transcriptsStore.searchDirectory();
+    }
   }
 
   function queueStatusBadge(status: TranscriptQueueStatus): string {
@@ -149,15 +152,30 @@
     highlighted: boolean;
   }
 
+  let previewMatchesByLine = $derived.by(() => {
+    const map = new Map<number, TranscriptSearchMatch[]>();
+    const matches = transcriptsStore.previewResult?.matches ?? [];
+    for (const m of matches) {
+      let list = map.get(m.line_number);
+      if (!list) {
+        list = [];
+        map.set(m.line_number, list);
+      }
+      list.push(m);
+    }
+    for (const list of map.values()) {
+      if (list.length > 1) {
+        list.sort((a, b) => a.column_start - b.column_start);
+      }
+    }
+    return map;
+  });
+
   function buildLineSegments(
     line: string,
-    lineNumber: number,
-    matches: TranscriptSearchMatch[]
+    lineMatches: TranscriptSearchMatch[] | undefined
   ): LineSegment[] {
-    const lineMatches = matches
-      .filter((m) => m.line_number === lineNumber)
-      .sort((a, b) => a.column_start - b.column_start);
-    if (lineMatches.length === 0) {
+    if (!lineMatches || lineMatches.length === 0) {
       return [{ text: line, highlighted: false }];
     }
 
@@ -235,7 +253,7 @@
           <Icon name={tab.icon} size={13} />
           <span>{t(tab.labelKey)}</span>
           {#if tab.id === "queue" && transcriptsStore.pendingQueueCount > 0}
-            <span class="badge-accent tabular-nums rounded-full px-1.5 py-0.2 text-[10px]">
+            <span class="badge-accent tabular-nums rounded-full px-1.5 py-0.5 text-[10px]">
               {transcriptsStore.pendingQueueCount}
             </span>
           {/if}
@@ -438,7 +456,7 @@
         <div class="text-xs font-semibold" style="color: var(--text-primary);">
           {t("transcripts.rangeTitle")}
         </div>
-        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+        <div class="grid grid-cols-2 items-end gap-3 sm:grid-cols-4 lg:grid-cols-7">
           <label class="flex flex-col gap-1 text-xs">
             <span style="color: var(--text-muted);">{t("transcripts.startIndex")}</span>
             <input
@@ -871,7 +889,7 @@
                       {t("transcripts.badgeMetadataOnly")}
                     </span>
                   {/if}
-                  <span class="truncate text-sm font-semibold" style="color: var(--text-primary);">
+                  <span class="min-w-0 max-w-full truncate text-sm font-semibold" style="color: var(--text-primary);">
                     {item.url}
                   </span>
                 </div>
@@ -1013,7 +1031,7 @@
                   <span class="badge-muted rounded px-1.5 py-0.5 text-[10px] uppercase">
                     {job.output_format}
                   </span>
-                  <h3 class="truncate text-sm font-bold" style="color: var(--text-primary);">
+                  <h3 class="min-w-0 max-w-full truncate text-sm font-bold" style="color: var(--text-primary);">
                     {job.channel_name}
                   </h3>
                 </div>
@@ -1218,7 +1236,7 @@
                     <span class="truncate font-semibold" style="color: var(--text-primary);">
                       {hit.file.title}
                     </span>
-                    <span class="badge-accent tabular-nums shrink-0 rounded-full px-2 py-0.2 text-[10px]">
+                    <span class="badge-accent tabular-nums shrink-0 rounded-full px-2 py-0.5 text-[10px]">
                       {t("transcripts.previewMatches", { count: hit.match_count })}
                     </span>
                   </div>
@@ -1268,7 +1286,7 @@
                   <span class="truncate text-xs font-semibold" style="color: var(--text-primary);">
                     {file.title}
                   </span>
-                  <span class="badge-muted shrink-0 rounded px-1.5 py-0.2 text-[10px] uppercase">
+                  <span class="badge-muted shrink-0 rounded px-1.5 py-0.5 text-[10px] uppercase">
                     {file.format}
                   </span>
                 </div>
@@ -1295,12 +1313,12 @@
                 <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]" style="color: var(--text-muted);">
                   <span>{t("transcripts.previewLinesWords", { lines: preview.line_count, words: preview.word_count })}</span>
                   {#if preview.truncated}
-                    <span class="badge-yellow rounded px-1.5 py-0.2 text-[10px]">
+                    <span class="badge-yellow rounded px-1.5 py-0.5 text-[10px]">
                       {t("transcripts.previewTruncated")}
                     </span>
                   {/if}
                   {#if preview.query}
-                    <span class="badge-accent rounded px-1.5 py-0.2 text-[10px]">
+                    <span class="badge-accent rounded px-1.5 py-0.5 text-[10px]">
                       {t("transcripts.previewMatches", { count: preview.total_matches })}
                     </span>
                   {/if}
@@ -1383,7 +1401,7 @@
           <div class="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed" style="background-color: var(--bg-crust);">
             {#each previewLines as line, idx (idx)}
               {@const lineNo = idx + 1}
-              {@const segs = buildLineSegments(line, lineNo, preview.matches)}
+              {@const segs = buildLineSegments(line, previewMatchesByLine.get(lineNo))}
               <div class="flex gap-3 hover:bg-white/5">
                 <span class="tabular-nums w-10 shrink-0 select-none text-right" style="color: var(--overlay-0);">
                   {lineNo}

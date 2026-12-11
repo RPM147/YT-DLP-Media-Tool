@@ -153,11 +153,17 @@ impl AppState {
             .sync_window_visibility(visible, self.queue.is_running(), language);
     }
 
-    /// Initializes production application state under `%APPDATA%/RPMsMediaTool`.
+    /// Initializes production application state under `%APPDATA%/RPMsMediaTool`
+    /// (or `RPMS_DATA_DIR` when explicitly overridden for isolated/portable runs).
     pub fn initialize_default() -> AppResult<Self> {
-        let data_dir = default_app_data_dir();
-        let home_dir = default_home_dir();
-        Self::initialize(data_dir, Some(&home_dir))
+        let env_override = std::env::var_os("RPMS_DATA_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let (data_dir, legacy_home) = match env_override {
+            Some(dir) => (dir, None),
+            None => (default_app_data_dir(), Some(default_home_dir())),
+        };
+        Self::initialize(data_dir, legacy_home.as_deref())
     }
 
     pub fn settings_path(&self) -> PathBuf {

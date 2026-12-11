@@ -447,7 +447,7 @@
                 <span class="badge-muted rounded px-1.5 py-0.5 text-[10px]">
                   {item.options.quality}
                 </span>
-                <h3 class="truncate text-sm font-semibold" style="color: var(--text-primary);">
+                <h3 class="min-w-0 max-w-full truncate text-sm font-semibold" style="color: var(--text-primary);">
                   {item.title || item.url}
                 </h3>
               </div>

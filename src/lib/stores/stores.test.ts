@@ -664,4 +664,31 @@ describe("Svelte 5 Runes stores", () => {
     await slowReq;
     expect(historyStore.entries.map((e) => e.id)).toEqual(["new"]);
   });
+
+  it("logsStore tracks errorCount incrementally across MAX_LOG_ENTRIES eviction and clear", () => {
+    logsStore.append("download", "error", "early error 1");
+    logsStore.append("queue", "error", "early error 2");
+    expect(logsStore.errorCount).toBe(2);
+
+    // Fill up to 2000 entries with non-error lines
+    for (let i = 0; i < 1998; i += 1) {
+      logsStore.append("download", "stdout", `line-${i}`);
+    }
+    expect(logsStore.entries).toHaveLength(2000);
+    expect(logsStore.errorCount).toBe(2);
+
+    // Pushing 1 more non-error evicts "early error 1"
+    logsStore.append("download", "stdout", "overflow-1");
+    expect(logsStore.entries).toHaveLength(2000);
+    expect(logsStore.errorCount).toBe(1);
+
+    // Pushing 1 error evicts "early error 2" and adds the new error -> net 1
+    logsStore.append("transcript", "error", "late error");
+    expect(logsStore.entries).toHaveLength(2000);
+    expect(logsStore.errorCount).toBe(1);
+
+    logsStore.clear();
+    expect(logsStore.entries).toHaveLength(0);
+    expect(logsStore.errorCount).toBe(0);
+  });
 });

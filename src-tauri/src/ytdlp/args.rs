@@ -19,6 +19,10 @@ pub const POSTPROCESS_PROGRESS_TEMPLATE: &str =
 
 pub const DONE_PRINT_TEMPLATE: &str = "after_move:RPM_DONE:%(.{title,ext,webpage_url,original_url,filepath,filesize,filesize_approx})j";
 
+/// FFmpeg input reconnect options passed via `--downloader-args` during trimmed section
+/// downloads so transient CDN TCP drops (`ETIMEDOUT` / `-138`) recover automatically.
+pub const FFMPEG_SECTION_RECONNECT_ARGS: &str = "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 2";
+
 /// Optional companion binary locations injected into `yt-dlp` CLI arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct YtDlpRuntimePaths {
@@ -628,6 +632,8 @@ pub fn build_download_args(
         args.push("--download-sections".to_string());
         args.push(section);
         args.push("--force-keyframes-at-cuts".to_string());
+        args.push("--downloader-args".to_string());
+        args.push(FFMPEG_SECTION_RECONNECT_ARGS.to_string());
     }
 
     append_cookie_args(&mut args, &options.cookie_source)?;
@@ -717,6 +723,11 @@ mod tests {
         assert!(has_pair(&args, "--playlist-items", "1,3-5"));
         assert!(has_pair(&args, "--download-sections", "*00:00:10-00:01:25"));
         assert!(args.contains(&"--force-keyframes-at-cuts".to_string()));
+        assert!(has_pair(
+            &args,
+            "--downloader-args",
+            FFMPEG_SECTION_RECONNECT_ARGS
+        ));
         assert!(args.contains(&"--embed-thumbnail".to_string()));
         assert!(args.contains(&"--embed-metadata".to_string()));
         assert!(args.contains(&"--write-description".to_string()));

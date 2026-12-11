@@ -1,6 +1,7 @@
 import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../App.svelte";
+import DownloadPage from "../../pages/DownloadPage.svelte";
 import {
   createDefaultSettings,
   resetApiTransport,
@@ -228,6 +229,124 @@ describe("Svelte 5 component rendering and user interactions", () => {
     unmount(comp2);
     getCtxSpy.mockRestore();
     rafSpy.mockRestore();
+  });
+
+  it("SpeedGraph coalesces >60Hz bursts without rAF starvation, avoids canvas reallocation, and bounds tip arc", () => {
+    const arcCalls: [number, number, number][] = [];
+    const mockCtx = {
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      setLineDash: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      arc: vi.fn((x: number, y: number, r: number) => {
+        arcCalls.push([x, y, r]);
+      }),
+      createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      fillText: vi.fn(),
+    };
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+
+    const queuedFrames = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      const id = nextRafId++;
+      queuedFrames.set(id, cb);
+      return id;
+    });
+    const cancelSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      queuedFrames.delete(id);
+    });
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(DownloadPage, { target });
+    flushSync();
+
+    // Flush initial mount frame so baseline canvas dimensions are established
+    for (const [id, cb] of Array.from(queuedFrames.entries())) {
+      queuedFrames.delete(id);
+      cb(0);
+    }
+
+    const canvas = target.querySelector("canvas")!;
+    let widthAssignments = 0;
+    const widthDesc = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, "width")!;
+    Object.defineProperty(canvas, "width", {
+      get() {
+        return widthDesc.get!.call(this);
+      },
+      set(v: number) {
+        widthAssignments += 1;
+        return widthDesc.set!.call(this, v);
+      },
+      configurable: true,
+    });
+
+    // Simulate a burst of 40 rapid (>60Hz) progress events via downloadsStore before next vsync
+    for (let i = 1; i <= 40; i += 1) {
+      downloadsStore.handleEvent({
+        event: "progress",
+        download_id: "burst-1",
+        percent: i * 2,
+        downloaded_bytes: i * 100_000,
+        total_bytes: 5_000_000,
+        speed_bytes_per_sec: i * 125_000,
+        speed_text: "1.0 MiB/s",
+        eta_seconds: 10,
+        eta_text: "00:10",
+      });
+      flushSync();
+    }
+
+    // Pending rAF must NOT have been cancelled/starved during the burst!
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(queuedFrames.size).toBe(1);
+
+    // Flush the single coalesced animation frame
+    for (const [id, cb] of Array.from(queuedFrames.entries())) {
+      queuedFrames.delete(id);
+      cb(16);
+    }
+    expect(widthAssignments).toBe(0);
+    expect(mockCtx.stroke).toHaveBeenCalled();
+
+    // Active pulse dot must stay strictly inside canvas bounds [4, width - 4]
+    const lastArc = arcCalls.at(-1);
+    expect(lastArc).toBeDefined();
+    expect(lastArc![0]).toBeGreaterThanOrEqual(4);
+    expect(lastArc![0]).toBeLessThanOrEqual(480 - 4);
+
+    // Trigger another burst and flush: canvas backing buffer must still NOT reallocate
+    downloadsStore.handleEvent({
+      event: "progress",
+      download_id: "burst-1",
+      percent: 95,
+      downloaded_bytes: 4_750_000,
+      total_bytes: 5_000_000,
+      speed_bytes_per_sec: 6_000_000,
+      speed_text: "6.0 MiB/s",
+      eta_seconds: 1,
+      eta_text: "00:01",
+    });
+    flushSync();
+    for (const [id, cb] of Array.from(queuedFrames.entries())) {
+      queuedFrames.delete(id);
+      cb(32);
+    }
+    expect(widthAssignments).toBe(0);
+
+    unmount(comp);
+    getCtxSpy.mockRestore();
+    rafSpy.mockRestore();
+    cancelSpy.mockRestore();
   });
 
   it("CookieLockedModal triggers Retry Now and Retry Without Cookies callbacks", async () => {

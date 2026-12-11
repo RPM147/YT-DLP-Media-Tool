@@ -701,6 +701,24 @@ where
     .await
 }
 
+const MAX_TRIM_FFMPEG_NETWORK_ATTEMPTS: u32 = 3;
+
+fn is_transient_ffmpeg_network_failure(output: &ProcessOutput) -> bool {
+    let combined =
+        format!("{}\n{}", output.stderr_text(), output.stdout_text()).to_ascii_lowercase();
+
+    // Windows UCRT `-ETIMEDOUT` (-138 -> 4294967158u32) or Linux `-ETIMEDOUT` (-110)
+    // or explicit FFmpeg TCP timeout messages.
+    combined.contains("ffmpeg exited with code 4294967158")
+        || combined.contains("ffmpeg exited with code -138")
+        || combined.contains("ffmpeg exited with code -110")
+        || combined.contains("error number -138")
+        || (combined.contains("ffmpeg")
+            && (combined.contains("connection timed out")
+                || combined.contains("timed out")
+                || combined.contains("connection reset by peer")))
+}
+
 /// Runs a download bound to an externally managed `CancellationToken` (e.g., per-item child
 /// token from `QueueManager`), while also registering it in `ActiveDownloads`.
 pub async fn run_download_with_token<F>(
@@ -717,6 +735,7 @@ where
 {
     validate_cookie_source_runtime(&options.cookie_source)?;
     let cli_args = build_download_args(options, &runtime.paths)?;
+    let has_trim_section = cli_args.iter().any(|arg| arg == "--download-sections");
 
     let output_dir = options.output_dir.trim();
     fs::create_dir_all(output_dir)?;
@@ -737,77 +756,103 @@ where
         url: options.url.trim().to_string(),
     });
 
-    let spec = build_ytdlp_process_spec(runtime, cli_args);
+    let spec = build_ytdlp_process_spec(runtime, cli_args).max_captured_lines(512);
+    let max_attempts = if has_trim_section {
+        MAX_TRIM_FFMPEG_NETWORK_ATTEMPTS
+    } else {
+        1
+    };
 
     let mut completed_records: Vec<CompletionRecord> = Vec::new();
     let mut last_destination: Option<String> = None;
-    let mut seen_structured_progress = false;
-    let mut seen_structured_postprocess = false;
 
-    let run_res = run_command_streaming(&spec, Some(cancel_token.clone()), |item| {
-        let stream_name = match item.stream {
-            OutputStream::Stdout => "stdout",
-            OutputStream::Stderr => "stderr",
-        };
-        let cleaned = strip_ansi(&item.line);
-        let cleaned_trimmed = cleaned.trim();
-        let is_internal_template = cleaned_trimmed.starts_with(PROGRESS_DL_PREFIX)
-            || cleaned_trimmed.starts_with(PROGRESS_PP_PREFIX)
-            || cleaned_trimmed.starts_with(PRINT_DONE_PREFIX);
+    for attempt in 1..=max_attempts {
+        completed_records.clear();
+        last_destination = None;
+        let mut seen_structured_progress = false;
+        let mut seen_structured_postprocess = false;
 
-        match parse_ytdlp_line(&item.line) {
-            ParsedOutputLine::Progress(snap) => {
-                if snap.structured {
-                    seen_structured_progress = true;
-                } else if seen_structured_progress {
-                    return;
-                }
-                on_event(DownloadProgressEvent::Progress {
-                    download_id: download_id.clone(),
-                    percent: snap.percent,
-                    downloaded_bytes: snap.downloaded_bytes,
-                    total_bytes: snap.total_bytes,
-                    speed_bytes_per_sec: snap.speed_bytes_per_sec,
-                    speed_text: snap.speed_text,
-                    eta_seconds: snap.eta_seconds,
-                    eta_text: snap.eta_text,
-                    fragment_index: snap.fragment_index,
-                    fragment_count: snap.fragment_count,
-                    filename: snap.filename,
-                });
-            }
-            ParsedOutputLine::PostProcess(pp) => {
-                if pp.structured {
-                    seen_structured_postprocess = true;
-                    // `ExtractAudio` emits the pre-conversion filepath in `RPM_PP` before
-                    // updating `info.filepath`; do not overwrite the post-conversion path.
-                    let is_extract_audio = pp
-                        .postprocessor
-                        .as_deref()
-                        .is_some_and(|name| name.eq_ignore_ascii_case("extractaudio"));
-                    if let Some(fp) = &pp.filepath
-                        && (!is_extract_audio || last_destination.is_none())
-                    {
-                        last_destination = Some(fp.clone());
+        let run_res = run_command_streaming(&spec, Some(cancel_token.clone()), |item| {
+            let stream_name = match item.stream {
+                OutputStream::Stdout => "stdout",
+                OutputStream::Stderr => "stderr",
+            };
+            let cleaned = strip_ansi(&item.line);
+            let cleaned_trimmed = cleaned.trim();
+            let is_internal_template = cleaned_trimmed.starts_with(PROGRESS_DL_PREFIX)
+                || cleaned_trimmed.starts_with(PROGRESS_PP_PREFIX)
+                || cleaned_trimmed.starts_with(PRINT_DONE_PREFIX);
+
+            match parse_ytdlp_line(&item.line) {
+                ParsedOutputLine::Progress(snap) => {
+                    if snap.structured {
+                        seen_structured_progress = true;
+                    } else if seen_structured_progress {
+                        return;
                     }
-                    on_event(DownloadProgressEvent::PostProcess {
+                    on_event(DownloadProgressEvent::Progress {
                         download_id: download_id.clone(),
-                        stage: pp.stage,
-                        postprocessor: pp.postprocessor,
-                        message: pp.message,
+                        percent: snap.percent,
+                        downloaded_bytes: snap.downloaded_bytes,
+                        total_bytes: snap.total_bytes,
+                        speed_bytes_per_sec: snap.speed_bytes_per_sec,
+                        speed_text: snap.speed_text,
+                        eta_seconds: snap.eta_seconds,
+                        eta_text: snap.eta_text,
+                        fragment_index: snap.fragment_index,
+                        fragment_count: snap.fragment_count,
+                        filename: snap.filename,
                     });
-                } else {
-                    if let Some(fp) = &pp.filepath {
-                        last_destination = Some(fp.clone());
-                    }
-                    if !seen_structured_postprocess {
+                }
+                ParsedOutputLine::PostProcess(pp) => {
+                    if pp.structured {
+                        seen_structured_postprocess = true;
+                        // `ExtractAudio` emits the pre-conversion filepath in `RPM_PP` before
+                        // updating `info.filepath`; do not overwrite the post-conversion path.
+                        let is_extract_audio = pp
+                            .postprocessor
+                            .as_deref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("extractaudio"));
+                        if let Some(fp) = &pp.filepath
+                            && (!is_extract_audio || last_destination.is_none())
+                        {
+                            last_destination = Some(fp.clone());
+                        }
                         on_event(DownloadProgressEvent::PostProcess {
                             download_id: download_id.clone(),
                             stage: pp.stage,
                             postprocessor: pp.postprocessor,
                             message: pp.message,
                         });
+                    } else {
+                        if let Some(fp) = &pp.filepath {
+                            last_destination = Some(fp.clone());
+                        }
+                        if !seen_structured_postprocess {
+                            on_event(DownloadProgressEvent::PostProcess {
+                                download_id: download_id.clone(),
+                                stage: pp.stage,
+                                postprocessor: pp.postprocessor,
+                                message: pp.message,
+                            });
+                        }
+                        if !cleaned_trimmed.is_empty() {
+                            on_event(DownloadProgressEvent::Log {
+                                download_id: download_id.clone(),
+                                stream: stream_name.to_string(),
+                                line: item.line,
+                            });
+                        }
                     }
+                }
+                ParsedOutputLine::CompletedItem(rec) => {
+                    if let Some(fp) = &rec.filepath {
+                        last_destination = Some(fp.clone());
+                    }
+                    completed_records.push(rec);
+                }
+                ParsedOutputLine::Destination(path) => {
+                    last_destination = Some(path);
                     if !cleaned_trimmed.is_empty() {
                         on_event(DownloadProgressEvent::Log {
                             download_id: download_id.clone(),
@@ -816,64 +861,75 @@ where
                         });
                     }
                 }
-            }
-            ParsedOutputLine::CompletedItem(rec) => {
-                if let Some(fp) = &rec.filepath {
-                    last_destination = Some(fp.clone());
-                }
-                completed_records.push(rec);
-            }
-            ParsedOutputLine::Destination(path) => {
-                last_destination = Some(path);
-                if !cleaned_trimmed.is_empty() {
-                    on_event(DownloadProgressEvent::Log {
-                        download_id: download_id.clone(),
-                        stream: stream_name.to_string(),
-                        line: item.line,
-                    });
+                ParsedOutputLine::Other => {
+                    if !is_internal_template && !cleaned_trimmed.is_empty() {
+                        on_event(DownloadProgressEvent::Log {
+                            download_id: download_id.clone(),
+                            stream: stream_name.to_string(),
+                            line: item.line,
+                        });
+                    }
                 }
             }
-            ParsedOutputLine::Other => {
-                if !is_internal_template && !cleaned_trimmed.is_empty() {
-                    on_event(DownloadProgressEvent::Log {
-                        download_id: download_id.clone(),
-                        stream: stream_name.to_string(),
-                        line: item.line,
-                    });
-                }
-            }
-        }
-    })
-    .await;
+        })
+        .await;
 
-    let output = match run_res {
-        Ok(out) => {
-            if cancel_token.is_cancelled() {
+        let output = match run_res {
+            Ok(out) => {
+                if cancel_token.is_cancelled() {
+                    on_event(DownloadProgressEvent::Cancelled {
+                        download_id: download_id.clone(),
+                    });
+                    return Err(AppError::Cancelled);
+                }
+                out
+            }
+            Err(AppError::Cancelled) => {
                 on_event(DownloadProgressEvent::Cancelled {
                     download_id: download_id.clone(),
                 });
                 return Err(AppError::Cancelled);
             }
-            out
-        }
-        Err(AppError::Cancelled) => {
-            on_event(DownloadProgressEvent::Cancelled {
-                download_id: download_id.clone(),
-            });
-            return Err(AppError::Cancelled);
-        }
-        Err(err) => {
-            on_event(DownloadProgressEvent::Error {
-                download_id: download_id.clone(),
-                code: err.code().to_string(),
-                message: err.to_string(),
-            });
-            return Err(err);
-        }
-    };
+            Err(err) => {
+                on_event(DownloadProgressEvent::Error {
+                    download_id: download_id.clone(),
+                    code: err.code().to_string(),
+                    message: err.to_string(),
+                });
+                return Err(err);
+            }
+        };
 
-    if !output.success {
+        if output.success {
+            break;
+        }
+
         let err = map_ytdlp_failure(&output, &options.cookie_source);
+        if attempt < max_attempts
+            && !matches!(err, AppError::CookieDbLocked { .. })
+            && is_transient_ffmpeg_network_failure(&output)
+        {
+            let next_attempt = attempt + 1;
+            on_event(DownloadProgressEvent::Log {
+                download_id: download_id.clone(),
+                stream: "stderr".to_string(),
+                line: format!(
+                    "Transient FFmpeg network timeout during trimmed download; retrying ({next_attempt}/{max_attempts})..."
+                ),
+            });
+            let backoff = Duration::from_millis(500 * u64::from(attempt));
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    on_event(DownloadProgressEvent::Cancelled {
+                        download_id: download_id.clone(),
+                    });
+                    return Err(AppError::Cancelled);
+                }
+                _ = tokio::time::sleep(backoff) => continue,
+            }
+        }
+
         on_event(DownloadProgressEvent::Error {
             download_id: download_id.clone(),
             code: err.code().to_string(),
@@ -1689,6 +1745,83 @@ mod tests {
         assert!(res_empty.items.is_empty());
         assert!(res_empty.history_entries.is_empty());
         assert!(db_empty.list_history(None, None).expect("hist").is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_download_retries_transient_ffmpeg_timeout_on_trimmed_section() {
+        let dir = tempdir().expect("tempdir");
+        let out_dir = dir.path().join("trimmed_out");
+        fs::create_dir_all(&out_dir).expect("mkdir");
+        let clip_file = out_dir.join("Clip.mp3");
+        fs::write(&clip_file, vec![0u8; 256 * 1024]).expect("write clip");
+
+        let marker = dir.path().join("attempt1.marker");
+        let done_file = dir.path().join("trim_done.txt");
+        let done_json = serde_json::json!({
+            "title": "Clip",
+            "ext": "mp3",
+            "webpage_url": "https://example.com/clip",
+            "filepath": clip_file.to_string_lossy().into_owned(),
+        });
+        fs::write(&done_file, format!("RPM_DONE:{done_json}\n")).expect("write done");
+
+        #[cfg(windows)]
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_ytdlp_trim_retry",
+            &format!(
+                "if exist \"{}\" (type \"{}\" & exit /b 0)\r\n\
+                 echo 1>\"{}\"\r\n\
+                 echo ERROR: ffmpeg exited with code 4294967158 1>&2\r\n\
+                 exit /b 1",
+                marker.display(),
+                done_file.display(),
+                marker.display()
+            ),
+        );
+        #[cfg(unix)]
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_ytdlp_trim_retry",
+            &format!(
+                "if [ -f '{}' ]; then cat '{}'; exit 0; fi\n\
+                 touch '{}'\n\
+                 echo 'ERROR: ffmpeg exited with code 4294967158' >&2\n\
+                 exit 1",
+                marker.display(),
+                done_file.display(),
+                marker.display()
+            ),
+        );
+
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: stub,
+            paths: YtDlpRuntimePaths::default(),
+        };
+        let db = Database::open_in_memory().expect("db");
+        let active = ActiveDownloads::default();
+        let opts = DownloadOptions {
+            url: "https://example.com/clip".to_string(),
+            quality: "Audio Only".to_string(),
+            format: "mp3".to_string(),
+            output_dir: out_dir.to_string_lossy().into_owned(),
+            start_time: Some("00:00:02".to_string()),
+            end_time: Some("00:00:07".to_string()),
+            download_id: Some("dl-trim-retry".to_string()),
+            ..Default::default()
+        };
+
+        let mut events = Vec::new();
+        let res = run_download(&opts, &runtime, &db, 50, &active, |evt| events.push(evt))
+            .await
+            .expect("trimmed download recovers on retry after transient ffmpeg -138 timeout");
+
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].ext, "mp3");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DownloadProgressEvent::Log { line, .. } if line.contains("retrying (2/3)")
+        )));
     }
 
     #[tokio::test]

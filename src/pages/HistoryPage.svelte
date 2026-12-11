@@ -179,7 +179,7 @@
                   {entry.ext}
                 </span>
               {/if}
-              <h3 class="truncate text-sm font-semibold" style="color: var(--text-primary);">
+              <h3 class="min-w-0 max-w-full truncate text-sm font-semibold" style="color: var(--text-primary);">
                 {entry.title}
               </h3>
             </div>
@@ -188,7 +188,7 @@
               <span>•</span>
               <span class="tabular-nums">{formatIsoTimestamp(entry.created_at)}</span>
               <span>•</span>
-              <span class="truncate">{entry.file_path ?? entry.output_dir}</span>
+              <span class="min-w-0 max-w-full truncate">{entry.file_path ?? entry.output_dir}</span>
             </div>
           </div>
 

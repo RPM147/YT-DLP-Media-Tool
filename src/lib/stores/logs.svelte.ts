@@ -26,13 +26,11 @@ class LogsStore {
   sourceFilter = $state<LogSource | "all">("all");
   searchQuery = $state<string>("");
   autoScroll = $state<boolean>(true);
+  private _errorCount = $state<number>(0);
   private nextId = 1;
 
   get errorCount(): number {
-    return this.entries.reduce(
-      (acc, entry) => acc + (entry.level === "error" ? 1 : 0),
-      0
-    );
+    return this._errorCount;
   }
 
   get filteredEntries(): LogEntry[] {
@@ -63,11 +61,23 @@ class LogsStore {
       message: trimmed,
     };
 
-    const next = [...this.entries, entry];
-    if (next.length > MAX_LOG_ENTRIES) {
-      next.splice(0, next.length - MAX_LOG_ENTRIES);
+    let evictedErrors = 0;
+    if (this.entries.length >= MAX_LOG_ENTRIES) {
+      const overflow = this.entries.length - MAX_LOG_ENTRIES + 1;
+      for (let i = 0; i < overflow; i += 1) {
+        if (this.entries[i].level === "error") {
+          evictedErrors += 1;
+        }
+      }
+      this.entries = [...this.entries.slice(overflow), entry];
+    } else {
+      this.entries.push(entry);
     }
-    this.entries = next;
+
+    const delta = (level === "error" ? 1 : 0) - evictedErrors;
+    if (delta !== 0) {
+      this._errorCount = Math.max(0, this._errorCount + delta);
+    }
   }
 
   appendStreamLine(source: LogSource, stream: string, line: string): void {
@@ -84,10 +94,12 @@ class LogsStore {
 
   clear(): void {
     this.entries = [];
+    this._errorCount = 0;
   }
 
   reset(): void {
     this.entries = [];
+    this._errorCount = 0;
     this.levelFilter = "all";
     this.sourceFilter = "all";
     this.searchQuery = "";

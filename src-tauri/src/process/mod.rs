@@ -1,5 +1,6 @@
 pub mod job_object;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -35,6 +36,10 @@ pub struct ProcessSpec {
     pub env: Vec<(String, String)>,
     pub no_window: bool,
     pub timeout: Option<Duration>,
+    /// Optional cap on how many trailing lines are retained per stream in `ProcessOutput`.
+    /// When `Some(limit)`, all lines are still delivered to the streaming callback while
+    /// captured `stdout`/`stderr` vectors keep only the most recent `limit` lines.
+    pub max_captured_lines: Option<usize>,
 }
 
 impl ProcessSpec {
@@ -46,6 +51,7 @@ impl ProcessSpec {
             env: Vec::new(),
             no_window: true,
             timeout: None,
+            max_captured_lines: None,
         }
     }
 
@@ -75,6 +81,11 @@ impl ProcessSpec {
 
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+
+    pub fn max_captured_lines(mut self, limit: usize) -> Self {
+        self.max_captured_lines = Some(limit.max(1));
         self
     }
 }
@@ -250,8 +261,18 @@ where
     drop(tx);
 
     let deadline = spec.timeout.map(|d| tokio::time::Instant::now() + d);
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
+    let capture_limit = spec.max_captured_lines;
+    let mut stdout_lines: VecDeque<String> = VecDeque::new();
+    let mut stderr_lines: VecDeque<String> = VecDeque::new();
+
+    let push_bounded = |buf: &mut VecDeque<String>, line: String| {
+        if let Some(limit) = capture_limit
+            && buf.len() >= limit
+        {
+            buf.pop_front();
+        }
+        buf.push_back(line);
+    };
 
     let abort_readers = |stdout_t: &Option<tokio::task::JoinHandle<()>>,
                          stderr_t: &Option<tokio::task::JoinHandle<()>>| {
@@ -284,8 +305,8 @@ where
                 match maybe_line {
                     Some(item) => {
                         match item.stream {
-                            OutputStream::Stdout => stdout_lines.push(item.line.clone()),
-                            OutputStream::Stderr => stderr_lines.push(item.line.clone()),
+                            OutputStream::Stdout => push_bounded(&mut stdout_lines, item.line.clone()),
+                            OutputStream::Stderr => push_bounded(&mut stderr_lines, item.line.clone()),
                         }
                         on_line(item);
                     }
@@ -333,8 +354,8 @@ where
     Ok(ProcessOutput {
         exit_code: status.code(),
         success: status.success(),
-        stdout: stdout_lines,
-        stderr: stderr_lines,
+        stdout: stdout_lines.into_iter().collect(),
+        stderr: stderr_lines.into_iter().collect(),
     })
 }
 
@@ -796,6 +817,47 @@ wait
         assert!(
             marker.is_file(),
             "detached sync process should run to completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_with_max_captured_lines_bounds_memory_while_delivering_all_lines() {
+        #[cfg(windows)]
+        let spec = ProcessSpec::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "1..25 | ForEach-Object { [Console]::Out.WriteLine(\"line-$_\") }",
+            ])
+            .max_captured_lines(5);
+        #[cfg(unix)]
+        let spec = ProcessSpec::new("sh")
+            .args(["-c", "for i in $(seq 1 25); do echo \"line-$i\"; done"])
+            .max_captured_lines(5);
+
+        let mut streamed_count = 0usize;
+        let output = run_command_streaming(&spec, None, |item| {
+            if item.stream == OutputStream::Stdout && item.line.starts_with("line-") {
+                streamed_count += 1;
+            }
+        })
+        .await
+        .expect("bounded streaming runs cleanly");
+
+        assert!(output.success);
+        assert_eq!(
+            streamed_count, 25,
+            "callback must receive every emitted line"
+        );
+        assert_eq!(
+            output.stdout.len(),
+            5,
+            "captured tail must stay capped at 5"
+        );
+        assert_eq!(
+            output.stdout,
+            vec!["line-21", "line-22", "line-23", "line-24", "line-25"]
         );
     }
 }

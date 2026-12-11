@@ -34,8 +34,8 @@
 | **Faz 3** | Kalıcı paralel indirme kuyruğu (`1..4`), zamanlayıcı, HTML5/`ffplay` oynatıcı, sistem tepsisi & görev çubuğu ilerleme çubuğu | Tamamlandı |
 | **Faz 4** | Transkript arşivleme motoru Rust portu (`both`/`txt`/`md`, zaman damgaları, `metadata-only`, format-aware resume, ardışık kuyruk, önizleme & arama) | Tamamlandı |
 | **Faz 5** | 7 sayfalık modern Svelte 5 arayüzü (İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler), diyaloglar, Catppuccin Mocha/Latte + EN/TR i18n | Tamamlandı |
-| **Faz 6** | Uçtan uca doğrulama, canlı iptal/kuyruk/transkript duman testleri ve performans profilleme | Sırada |
-| **Faz 7** | Windows NSIS kurulum paketi dağıtımı ve son dokümantasyon | Planlandı |
+| **Faz 6** | Uçtan uca doğrulama, canlı iptal/kuyruk/transkript duman testleri ve performans profilleme | Tamamlandı |
+| **Faz 7** | Windows NSIS kurulum paketi dağıtımı, temiz ortam doğrulaması ve legacy temizliği | Sırada |
 
 ---
 
@@ -71,6 +71,9 @@ cd src-tauri
 cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings
+
+# Opsiyonel canlı internet duman testi matrisi (gerçek yt-dlp / ffmpeg / ffprobe / ffplay / deno)
+cargo test --test phase6_live_smoke -- --ignored --test-threads=1 --nocapture
 ```
 
 ---

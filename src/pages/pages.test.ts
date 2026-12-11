@@ -611,4 +611,58 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
       true
     );
   });
+
+  it("TranscriptPage Aa case-sensitive toggle re-runs active directory search", async () => {
+    const dirSearchCalls: { query: unknown; caseSensitive: unknown }[] = [];
+    setApiTransport({
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "list_transcript_files") return [] as T;
+        if (cmd === "search_transcripts") {
+          dirSearchCalls.push({
+            query: args?.query,
+            caseSensitive: args?.caseSensitive,
+          });
+          return {
+            root_dir: "C:/Transcripts",
+            query: String(args?.query ?? ""),
+            case_sensitive: Boolean(args?.caseSensitive),
+            files_scanned: 1,
+            total_matches: args?.caseSensitive ? 1 : 2,
+            hits: [],
+          } as T;
+        }
+        return {} as T;
+      },
+      createChannel<T>(onMessage: (e: T) => void): EventChannelLike<T> {
+        return { onmessage: onMessage };
+      },
+      isRuntimeAvailable: () => true,
+    });
+
+    transcriptsStore.previewRootDir = "C:/Transcripts";
+    transcriptsStore.activeTab = "preview";
+    transcriptsStore.dirSearchQuery = "İstanbul";
+
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(TranscriptPage, { target });
+    flushSync();
+
+    await transcriptsStore.searchDirectory();
+    flushSync();
+    expect(dirSearchCalls).toEqual([{ query: "İstanbul", caseSensitive: false }]);
+
+    const caseBtn = Array.from(target.querySelectorAll<HTMLButtonElement>("button")).find(
+      (b) => b.textContent?.trim() === "Aa"
+    );
+    expect(caseBtn).toBeDefined();
+    caseBtn?.click();
+
+    await vi.waitFor(() => {
+      expect(dirSearchCalls).toHaveLength(2);
+    });
+    expect(dirSearchCalls[1]).toEqual({ query: "İstanbul", caseSensitive: true });
+
+    unmount(comp);
+  });
 });

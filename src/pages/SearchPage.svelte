@@ -147,7 +147,7 @@
 
   <!-- Results Grid -->
   {#if searching}
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
       {#each [1, 2, 3, 4, 5, 6] as skeleton (skeleton)}
         <div class="panel-card animate-pulse space-y-3 p-3">
           <div class="aspect-video w-full rounded-lg" style="background-color: var(--surface-0);"></div>
@@ -157,7 +157,7 @@
       {/each}
     </div>
   {:else if results.length > 0}
-    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
       {#each results as item (item.id || item.url)}
         {@const thumb = item.thumbnail || item.thumbnails[0] || null}
         <article class="panel-card flex flex-col overflow-hidden transition-transform hover:-translate-y-0.5">
@@ -200,11 +200,11 @@
               </div>
             </div>
 
-            <div class="grid grid-cols-3 gap-1.5 pt-1">
+            <div class="flex flex-wrap gap-1.5 pt-1">
               <button
                 type="button"
                 onclick={() => sendToDownload(item)}
-                class="btn-primary flex items-center justify-center gap-1 px-2 py-1.5 text-xs"
+                class="btn-primary flex min-w-fit flex-1 items-center justify-center gap-1 whitespace-nowrap px-2.5 py-1.5 text-xs"
               >
                 <Icon name="download" size={12} />
                 <span>{t("search.download")}</span>
@@ -212,7 +212,7 @@
               <button
                 type="button"
                 onclick={() => void sendToQueue(item)}
-                class="btn-secondary flex items-center justify-center gap-1 px-2 py-1.5 text-xs"
+                class="btn-secondary flex min-w-fit flex-1 items-center justify-center gap-1 whitespace-nowrap px-2.5 py-1.5 text-xs"
               >
                 <Icon name="plus" size={12} />
                 <span>{t("search.enqueue")}</span>
@@ -220,7 +220,7 @@
               <button
                 type="button"
                 onclick={() => openInPlayer(item)}
-                class="btn-secondary flex items-center justify-center gap-1 px-2 py-1.5 text-xs"
+                class="btn-secondary flex min-w-fit flex-1 items-center justify-center gap-1 whitespace-nowrap px-2.5 py-1.5 text-xs"
               >
                 <Icon name="play" size={12} />
                 <span>{t("search.play")}</span>
