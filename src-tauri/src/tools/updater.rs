@@ -773,7 +773,10 @@ fn extract_zip_binaries_atomically(
         }
 
         // Strict filename-only matching prevents Zip-Slip path traversal completely.
-        let entry_name = entry.name().to_string();
+        let entry_name = entry
+            .name()
+            .inspect_err(|_| cleanup_staged(&staged))?
+            .into_owned();
         let base_name = entry_name.rsplit(['/', '\\']).next().unwrap_or(&entry_name);
 
         let Some(matched_target) = target_filenames
