@@ -18,6 +18,7 @@ pub const USER_AGENT: &str = "RPMsMediaTool/3.0 (+https://github.com/RPM147/YT-D
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_WEB_BASE: &str = "https://github.com";
 const MAX_CHECKSUM_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 /// How a downloaded release artifact should be unpacked and placed.
@@ -690,7 +691,22 @@ fn cleanup_stale_old_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') && name_str.ends_with(".old") {
+        let Some((binary, id)) = name_str
+            .strip_prefix('.')
+            .and_then(|name| name.strip_suffix(".old"))
+            .and_then(|name| name.rsplit_once('.'))
+        else {
+            continue;
+        };
+        // Leave unrelated files and the only remaining copy after a failed rollback intact.
+        if ToolKind::ALL
+            .iter()
+            .any(|tool| tool.binary_name() == binary)
+            && id.len() == 32
+            && Uuid::parse_str(id).is_ok_and(|uuid| uuid.get_version_num() == 4)
+            && dir.join(binary).is_file()
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -710,7 +726,7 @@ pub fn atomic_replace_file(staged_tmp: &Path, dest: &Path) -> AppResult<()> {
         Ok(()) => Ok(()),
         Err(initial_err) => {
             #[cfg(windows)]
-            if dest.exists() {
+            if dest.is_file() {
                 let backup = backup_path_for(dest);
                 if fs::rename(dest, &backup).is_ok() {
                     match fs::rename(staged_tmp, dest) {
@@ -749,7 +765,9 @@ fn extract_zip_binaries_atomically(
     };
 
     for idx in 0..archive.len() {
-        let entry = archive.by_index(idx)?;
+        let entry = archive
+            .by_index(idx)
+            .inspect_err(|_| cleanup_staged(&staged))?;
         if entry.is_dir() || entry.is_symlink() {
             continue;
         }
@@ -837,6 +855,14 @@ fn extract_zip_binaries_atomically(
         let stage_path = staged.remove(target).expect("verified staged binary");
         let final_path = managed_bin_dir.join(target);
 
+        if final_path.exists() && !final_path.is_file() {
+            let _ = fs::remove_file(&stage_path);
+            rollback(&committed, &staged);
+            return Err(AppError::Validation(format!(
+                "Cannot replace a non-file tool path: {}",
+                final_path.display()
+            )));
+        }
         let backup = if final_path.exists() {
             let old = backup_path_for(&final_path);
             if let Err(err) = fs::rename(&final_path, &old) {
@@ -901,12 +927,16 @@ pub async fn install_resolved_artifact(
             )));
         }
 
-        let mut file = tokio::fs::File::create(&download_tmp).await?;
+        let mut file = tokio::fs::File::create_new(&download_tmp).await?;
         let mut hasher = Sha256::new();
         let mut stream = response.bytes_stream();
+        let mut remaining = MAX_DOWNLOAD_BYTES;
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk?;
+            remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                AppError::Validation(format!("Tool download exceeds {MAX_DOWNLOAD_BYTES} bytes"))
+            })?;
             hasher.update(&bytes);
             file.write_all(&bytes).await?;
         }
@@ -1065,6 +1095,38 @@ mod tests {
         });
 
         (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn cleanup_only_removes_superseded_tool_backups() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join(ToolKind::YtDlp.binary_name());
+        let backup = backup_path_for(&dest);
+        let unrelated = dir.path().join(".notes.old");
+        let custom = backup_path_for(&dir.path().join("custom.exe"));
+        for path in [&backup, &unrelated, &custom] {
+            fs::write(path, b"keep").unwrap();
+        }
+        cleanup_stale_old_files(dir.path());
+        assert!(backup.is_file());
+        fs::write(&dest, b"current").unwrap();
+        cleanup_stale_old_files(dir.path());
+        assert!(!backup.exists());
+        assert!(unrelated.is_file() && custom.is_file() && dest.is_file());
+    }
+
+    #[test]
+    fn zip_install_rolls_back_without_moving_directories() {
+        let dir = tempdir().unwrap();
+        let zip = dir.path().join("tools.zip");
+        fs::write(&zip, build_test_zip(&[("one", b"new"), ("two", b"new")])).unwrap();
+        fs::write(dir.path().join("one"), b"original").unwrap();
+        fs::create_dir(dir.path().join("two")).unwrap();
+        let targets = ["one".to_string(), "two".to_string()];
+        assert!(extract_zip_binaries_atomically(&zip, dir.path(), &targets).is_err());
+        assert_eq!(fs::read(dir.path().join("one")).unwrap(), b"original");
+        assert!(dir.path().join("two").is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 
     #[test]
