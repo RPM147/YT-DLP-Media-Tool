@@ -6,12 +6,16 @@ Download video and audio, schedule a batch, preview streams and build searchable
 
 ## Install on Windows
 
-1. Run `RPM’s Media Tool_3.0.0_x64-setup.exe` from a trusted build. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
+1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.0.0/RPMs-Media-Tool_3.0.0_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.0.0/RPMs-Media-Tool_3.0.0_x64-setup.exe.sha256) from [v3.0.0](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.0.0). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
 2. Launch **RPM's Media Tool**. If the top banner lists missing tools, choose **Install All Missing**. Internet access is required for these downloads. The FFmpeg archive supplies `ffmpeg`, `ffprobe` and `ffplay` together.
 3. Open **Settings → Tools & Updates** to check the active paths and versions. Select **Reinstall / Update** next to `yt-dlp` to refresh its managed copy.
 4. Paste a URL into **Download**, select the format and output folder, then choose **Download Now** or **Add to Queue**.
 
-The v3.0.0 test build produced a 4.12 MiB installer and a 15.61 MiB application executable. The five external tools are separate and can require several hundred MiB of additional space. The local build is unsigned. You can [build from source](#build-from-source) and calculate your own SHA256 hashes below.
+The installer is unsigned. In PowerShell, run the following in the download folder and compare the hash with the first field in the checksum file. The five external tools are separate and can require several hundred MiB of additional space.
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.0.0_x64-setup.exe
+```
 
 ### How tools are selected
 
@@ -108,6 +112,7 @@ All phases are complete. The [Python v2.3 source](https://github.com/RPM147/YT-D
 | 5 | Seven Svelte workspaces, themes and English/Turkish UI | Complete |
 | 6 | End-to-end tests, error handling and profiling | Complete |
 | 7 | NSIS packaging, isolated installation and update tests, legacy cleanup | Complete |
+| 8 | Dependency audit, desktop hardening, search memory limits, UI race fixes and v3.0.0 release | Complete |
 
 ## Credits and license
 

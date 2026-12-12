@@ -6,12 +6,16 @@ Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınlar
 
 ## Windows kurulumu
 
-1. Güvendiğiniz bir derlemeden aldığınız `RPM’s Media Tool_3.0.0_x64-setup.exe` dosyasını çalıştırın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+1. [v3.0.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.0.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.0.0/RPMs-Media-Tool_3.0.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.0.0/RPMs-Media-Tool_3.0.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
 2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
 3. **Ayarlar → Araçlar & Güncelleme** bölümünden kullanılan yolları ve sürümleri kontrol edin. Uygulamanın yönettiği `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesine tıklayın.
 4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
 
-v3.0.0 test derlemesinde kurulum paketi 4,12 MiB, uygulamanın EXE dosyası 15,61 MiB boyutundaydı. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir. Yerel derleme dijital imza taşımaz. Aşağıdaki komutlarla [kaynak koddan derleme](#kaynak-koddan-derleme) yapabilir ve SHA256 özetlerini hesaplayabilirsiniz.
+Kurulum paketi dijital imza taşımaz. İndirme klasöründe aşağıdaki PowerShell komutunu çalıştırın ve sonucu özet dosyasındaki ilk değerle karşılaştırın. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir.
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.0.0_x64-setup.exe
+```
 
 ### Araçların seçim sırası
 
@@ -108,6 +112,7 @@ Tüm fazlar tamamlandı. [Python v2.3 kaynak koduna](https://github.com/RPM147/Y
 | 5 | Yedi Svelte sayfası, temalar ve İngilizce/Türkçe arayüz | Tamamlandı |
 | 6 | Uçtan uca testler, hata yönetimi ve performans ölçümü | Tamamlandı |
 | 7 | NSIS paketi, izole kurulum ve güncelleme testleri, eski dosyaların temizliği | Tamamlandı |
+| 8 | Bağımlılık denetimi, masaüstü güvenliği, aramada bellek sınırları, arayüz düzeltmeleri ve v3.0.0 yayını | Tamamlandı |
 
 ## Katkılar ve lisans
 
