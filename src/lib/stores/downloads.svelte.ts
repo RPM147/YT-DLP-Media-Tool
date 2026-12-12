@@ -50,6 +50,7 @@ class DownloadsStore {
   videoInfo = $state<VideoInfo | null>(null);
   fetchingInfo = $state<boolean>(false);
   fetchError = $state<string | null>(null);
+  private infoRequest = 0;
 
   status = $state<DownloadLifecycleStatus>("idle");
   activeDownloadId = $state<string | null>(null);
@@ -98,6 +99,11 @@ class DownloadsStore {
   }
 
   setUrl(url: string, options?: { autoFetch?: boolean }): void {
+    if (url.trim() !== this.options.url.trim()) {
+      this.infoRequest++;
+      this.fetchingInfo = false;
+      this.videoInfo = null;
+    }
     this.options.url = url;
     this.fetchError = null;
     if (options?.autoFetch && url.trim()) {
@@ -135,17 +141,19 @@ class DownloadsStore {
       return null;
     }
 
-    this.options.url = targetUrl;
+    this.setUrl(targetUrl);
+    const request = ++this.infoRequest;
     this.fetchingInfo = true;
-    this.fetchError = null;
     logsStore.append("download", "info", `Fetching info for ${targetUrl}`);
 
     try {
       const info = await getInfo(targetUrl, uiStore.cookieSource);
+      if (request !== this.infoRequest) return null;
       this.videoInfo = info;
       logsStore.append("download", "success", `Loaded metadata: ${info.title}`);
       return info;
     } catch (err) {
+      if (request !== this.infoRequest) return null;
       const parsed = parseAppError(err);
       this.fetchError = parsed.message;
       if (isCookieDbLockedError(err)) {
@@ -162,7 +170,7 @@ class DownloadsStore {
               ? parsed.details.detail
               : parsed.message,
           onRetry: async () => {
-            await this.fetchInfo(targetUrl);
+            if (request === this.infoRequest) await this.fetchInfo(targetUrl);
           },
         });
       } else {
@@ -171,7 +179,7 @@ class DownloadsStore {
       }
       return null;
     } finally {
-      this.fetchingInfo = false;
+      if (request === this.infoRequest) this.fetchingInfo = false;
     }
   }
 
@@ -189,9 +197,11 @@ class DownloadsStore {
       loading: true,
       error: null,
     });
+    const pendingModal = uiStore.playlistModal;
 
     try {
       const entries = await getPlaylistEntries(targetUrl, uiStore.cookieSource);
+      if (uiStore.playlistModal !== pendingModal) return;
       uiStore.openPlaylistModal({
         url: targetUrl,
         title: this.videoInfo?.title || targetUrl,
@@ -200,6 +210,7 @@ class DownloadsStore {
         error: null,
       });
     } catch (err) {
+      if (uiStore.playlistModal !== pendingModal) return;
       const parsed = parseAppError(err);
       if (isCookieDbLockedError(err)) {
         uiStore.closePlaylistModal();
@@ -441,6 +452,7 @@ class DownloadsStore {
   }
 
   reset(): void {
+    this.infoRequest++;
     this.options = createDefaultDownloadOptions();
     this.videoInfo = null;
     this.fetchingInfo = false;

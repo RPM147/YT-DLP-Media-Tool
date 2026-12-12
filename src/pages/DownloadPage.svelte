@@ -94,7 +94,8 @@
           type="url"
           class="input-field min-w-60 flex-1 px-3.5 py-2.5 text-sm"
           placeholder={t("download.urlPlaceholder")}
-          bind:value={downloadsStore.options.url}
+          value={downloadsStore.options.url}
+          oninput={(event) => downloadsStore.setUrl(event.currentTarget.value)}
           disabled={downloadsStore.isActive}
         />
 

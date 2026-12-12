@@ -49,6 +49,45 @@ describe("Svelte 5 Runes stores", () => {
     resetAllStores();
   });
 
+  it("ignores stale metadata and errors when the URL changes mid-request", async () => {
+    const pending: Array<{ resolve: (value: unknown) => void; reject: (err: Error) => void }> = [];
+    setApiTransport({
+      invoke: <T>() => new Promise<T>((resolve, reject) => {
+        pending.push({ resolve: (value) => resolve(value as T), reject });
+      }),
+      createChannel: (onmessage) => ({ onmessage }),
+      isRuntimeAvailable: () => true,
+    });
+    const first = downloadsStore.fetchInfo("https://example.com/first");
+    const second = downloadsStore.fetchInfo("https://example.com/second");
+    const third = downloadsStore.fetchInfo("https://example.com/third");
+    pending[0].reject(new Error("old failure"));
+    await first;
+    expect(downloadsStore.fetchError).toBeNull();
+    expect(downloadsStore.fetchingInfo).toBe(true);
+    pending[2].resolve({ title: "current" });
+    await third;
+    pending[1].resolve({ title: "stale" });
+    await second;
+    expect(downloadsStore.videoInfo?.title).toBe("current");
+    downloadsStore.setUrl("https://example.com/new");
+    expect(downloadsStore.videoInfo).toBeNull();
+    expect(downloadsStore.fetchingInfo).toBe(false);
+  });
+
+  it("does not reopen a dismissed playlist when its request finishes", async () => {
+    setApiTransport({
+      invoke: async <T>() => [] as T,
+      createChannel: (onmessage) => ({ onmessage }),
+      isRuntimeAvailable: () => true,
+    });
+    const loading = downloadsStore.openPlaylistSelector("https://example.com/list");
+    expect(uiStore.playlistModal?.loading).toBe(true);
+    uiStore.closePlaylistModal();
+    await loading;
+    expect(uiStore.playlistModal).toBeNull();
+  });
+
   it("settingsStore loads, saves, syncs theme/accent tokens and EN/TR language", async () => {
     const backendSettings: AppSettings = {
       ...createDefaultSettings(),
