@@ -154,13 +154,15 @@ impl AppState {
     }
 
     /// Initializes production application state under `%APPDATA%/RPMsMediaTool`
-    /// (or `RPMS_DATA_DIR` when explicitly overridden for isolated/portable runs).
+    /// Isolated runs skip legacy import unless a separate source is explicitly supplied.
     pub fn initialize_default() -> AppResult<Self> {
-        let env_override = std::env::var_os("RPMS_DATA_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
-        let (data_dir, legacy_home) = match env_override {
-            Some(dir) => (dir, None),
+        let env_path = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let (data_dir, legacy_home) = match env_path("RPMS_DATA_DIR") {
+            Some(dir) => (dir, env_path("RPMS_LEGACY_HOME")),
             None => (default_app_data_dir(), Some(default_home_dir())),
         };
         Self::initialize(data_dir, legacy_home.as_deref())
@@ -538,6 +540,18 @@ mod tests {
         let tools_report = state.get_tools_status().await.expect("tools status");
         assert_eq!(tools_report.tools.len(), 5);
         assert_eq!(tools_report.managed_bin_dir, data.path().join("bin"));
+
+        // The v2 files still exist. Restarting must keep v3 edits and the cleared history.
+        drop(state);
+        let reopened = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
+            .expect("reopen state");
+        assert_eq!(reopened.get_settings().expect("saved settings"), saved);
+        assert!(
+            reopened
+                .list_history(None, None)
+                .expect("history")
+                .is_empty()
+        );
     }
 
     #[test]

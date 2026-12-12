@@ -105,6 +105,7 @@ pub struct ToolSearchConfig {
     pub system_path_dirs: Vec<PathBuf>,
 }
 
+#[cfg(any(debug_assertions, test))]
 fn is_repo_root(dir: &Path) -> bool {
     dir.join("src-tauri").is_dir() && dir.join("package.json").is_file()
 }
@@ -144,6 +145,7 @@ impl ToolSearchConfig {
 
             // During development/tests (`.../src-tauri/target/{debug|release}[/deps]`),
             // walk up to detect the repository root where local sidecar binaries may live.
+            #[cfg(any(debug_assertions, test))]
             for ancestor in exe_dir.ancestors() {
                 if is_repo_root(ancestor) {
                     push_unique(ancestor.to_path_buf());
@@ -152,8 +154,8 @@ impl ToolSearchConfig {
             }
         }
 
-        // Only consider `current_dir` when it actually identifies this repository root
-        // (or its `src-tauri/` directory), avoiding CWD binary-hijacking in production.
+        // A release must never trust the working directory based on project filenames.
+        #[cfg(any(debug_assertions, test))]
         if let Ok(cwd) = std::env::current_dir() {
             if is_repo_root(&cwd) {
                 push_unique(cwd);
