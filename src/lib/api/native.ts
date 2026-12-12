@@ -1,7 +1,7 @@
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { isTauriRuntime } from "./client";
+import { isTauriRuntime, openLocalOutput } from "./client";
 
 export interface FileFilter {
   name: string;
@@ -61,7 +61,7 @@ const defaultBridge: NativeBridge = {
     const trimmed = path.trim();
     if (!trimmed) return;
     if (!isTauriRuntime()) return;
-    await openPath(trimmed);
+    await openLocalOutput(trimmed);
   },
 
   async revealInFolder(path: string): Promise<void> {

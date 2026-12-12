@@ -88,6 +88,10 @@ export function getAppInfo(): Promise<AppInfo> {
   return call<AppInfo>("get_app_info");
 }
 
+export function openLocalOutput(path: string): Promise<void> {
+  return call<void>("open_local_output", { path });
+}
+
 export function getToolsStatus(): Promise<ToolsStatusReport> {
   return call<ToolsStatusReport>("get_tools_status");
 }

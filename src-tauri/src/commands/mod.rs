@@ -24,6 +24,7 @@ pub use ytdlp::{
     search_youtube,
 };
 
+use std::path::{Path, PathBuf};
 use tauri::State;
 
 use crate::error::AppResult;
@@ -32,6 +33,43 @@ use crate::storage::db::HistoryEntry;
 use crate::tools::updater::ToolInstallResult;
 use crate::tools::{ToolKind, ToolsStatusReport};
 use crate::{AppInfo, AppState, build_app_info};
+
+// Output folders are user-selectable. Resolve links before checking the actual file type.
+fn checked_output_path(path: &Path) -> AppResult<PathBuf> {
+    use crate::ytdlp::models::{AUDIO_FORMATS, VIDEO_FORMATS};
+    let target = dunce::canonicalize(path)?;
+    let metadata = target.metadata()?;
+    let ext = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if metadata.is_dir()
+        || (metadata.is_file()
+            && (VIDEO_FORMATS.contains(&ext.as_str())
+                || AUDIO_FORMATS.contains(&ext.as_str())
+                || matches!(
+                    ext.as_str(),
+                    "ogg" | "m4v" | "mov" | "avi" | "ts" | "mka" | "txt" | "md" | "json" | "csv"
+                )))
+    {
+        return Ok(target);
+    }
+    Err(crate::error::AppError::Validation(
+        "Only directories, media files and transcript outputs can be opened.".into(),
+    ))
+}
+
+#[tauri::command]
+pub async fn open_local_output(path: String) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || {
+        let target = checked_output_path(Path::new(path.trim()))?;
+        tauri_plugin_opener::open_path(target, None::<&str>)
+            .map_err(|err| crate::error::AppError::Io(std::io::Error::other(err)))
+    })
+    .await
+    .map_err(|err| crate::error::AppError::Internal(err.to_string()))?
+}
 
 #[tauri::command]
 pub fn get_app_info() -> AppInfo {
@@ -76,4 +114,35 @@ pub async fn list_history(
 #[tauri::command]
 pub async fn clear_history(state: State<'_, AppState>) -> AppResult<usize> {
     state.clear_history()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_output_accepts_media_reports_and_folders_but_rejects_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Özel Klasör");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(checked_output_path(&folder).is_ok());
+        for file in [
+            "İstanbul.MP4",
+            "ses.opus",
+            "report.json",
+            "index.md",
+            "videos.csv",
+            "a.txt",
+        ] {
+            let path = folder.join(file);
+            std::fs::write(&path, b"sample").unwrap();
+            assert!(checked_output_path(&path).is_ok());
+        }
+        for file in ["a.mp4.exe", "a.cmd", "a.lnk", "a.url", "a.ps1", "a"] {
+            let path = folder.join(file);
+            std::fs::write(&path, b"sample").unwrap();
+            assert!(checked_output_path(&path).is_err());
+        }
+        assert!(checked_output_path(&folder.join("missing.mp4")).is_err());
+    }
 }
