@@ -16,6 +16,7 @@ const MAX_WALK_DEPTH: usize = 4;
 const MAX_MATCHES_PER_FILE_PREVIEW: usize = 200;
 const MAX_MATCHES_PER_DIR_HIT: usize = 20;
 const SNIPPET_RADIUS_CHARS: usize = 60;
+const MAX_MATCH_CONTEXT_CHARS: usize = 256;
 
 fn transcript_extension(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
@@ -313,7 +314,9 @@ fn fold_char_1to1(ch: char) -> char {
 
 fn make_snippet(chars: &[char], col_start: usize, col_end: usize) -> String {
     let start = col_start.saturating_sub(SNIPPET_RADIUS_CHARS);
-    let end = (col_end + SNIPPET_RADIUS_CHARS).min(chars.len());
+    let end = (col_end + SNIPPET_RADIUS_CHARS)
+        .min(chars.len())
+        .min(start + MAX_MATCH_CONTEXT_CHARS);
     let mut snippet = String::new();
     if start > 0 {
         snippet.push_str("...");
@@ -395,11 +398,18 @@ pub fn find_text_matches(
                         col_end += 1;
                     }
                     let snippet = make_snippet(&orig_chars, col_start, col_end);
+                    // Offsets refer to the original body. Do not duplicate a multi-MiB
+                    // caption line for every match in the IPC response.
+                    let line_text = if orig_chars.len() > MAX_MATCH_CONTEXT_CHARS {
+                        snippet.clone()
+                    } else {
+                        line_text.to_owned()
+                    };
                     matches.push(TranscriptSearchMatch {
                         line_number: line_idx + 1,
                         column_start: col_start,
                         column_end: col_end,
-                        line_text: line_text.to_string(),
+                        line_text,
                         snippet,
                     });
                 }
@@ -561,7 +571,8 @@ pub fn search_transcripts_in_dir(
         .collect();
 
     let files_scanned = filtered.len();
-    let mut hits = Vec::new();
+    let hit_limit = max_hits.unwrap_or(200).clamp(1, 2_000);
+    let mut hits: Vec<TranscriptDirectorySearchHit> = Vec::with_capacity(hit_limit);
     let mut total_matches = 0usize;
 
     for file in filtered {
@@ -582,22 +593,27 @@ pub fn search_transcripts_in_dir(
         );
         if count > 0 {
             total_matches += count;
-            hits.push(TranscriptDirectorySearchHit {
-                file,
-                match_count: count,
-                matches,
+            // Keep only the best results while still counting every file and match.
+            let rank = hits.partition_point(|hit| {
+                hit.match_count > count
+                    || (hit.match_count == count && hit.file.relative_path < file.relative_path)
             });
+            if rank >= hit_limit {
+                continue;
+            }
+            if hits.len() == hit_limit {
+                hits.pop();
+            }
+            hits.insert(
+                rank,
+                TranscriptDirectorySearchHit {
+                    file,
+                    match_count: count,
+                    matches,
+                },
+            );
         }
     }
-
-    hits.sort_by(|a, b| {
-        b.match_count
-            .cmp(&a.match_count)
-            .then_with(|| a.file.relative_path.cmp(&b.file.relative_path))
-    });
-
-    let hit_limit = max_hits.unwrap_or(200).clamp(1, 2_000);
-    hits.truncate(hit_limit);
 
     Ok(TranscriptDirectorySearchResult {
         root_dir: root_dir.to_string_lossy().into_owned(),
@@ -661,6 +677,33 @@ mod tests {
             ),
         )
         .expect("write md 2");
+    }
+
+    #[test]
+    fn long_line_matches_keep_offsets_without_copying_the_entire_line() {
+        let text = format!("{}{}", "x".repeat(100_000), "İzmir ".repeat(300));
+        let (matches, count) = find_text_matches(&text, "izmir", false, 200);
+        assert_eq!((matches.len(), count), (200, 300));
+        assert_eq!(matches[0].column_start, 100_000);
+        assert_eq!(matches[199].column_end, 101_199);
+        assert!(
+            matches
+                .iter()
+                .all(|m| m.line_text.len() < 512 && m.snippet.contains("İzmir"))
+        );
+    }
+
+    #[test]
+    fn directory_limit_preserves_total_and_ranks_late_hits_and_ties() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, n) in [("a", 1), ("b", 2), ("c", 2), ("d", 3), ("e", 1)] {
+            fs::write(dir.path().join(format!("{name}.txt")), "hit ".repeat(n)).unwrap();
+        }
+        let result = search_transcripts_in_dir(dir.path(), "hit", true, None, Some(2)).unwrap();
+        assert_eq!((result.files_scanned, result.total_matches), (5, 9));
+        assert_eq!(result.hits.len(), 2);
+        assert_eq!(result.hits[0].file.basename, "d");
+        assert_eq!(result.hits[1].file.basename, "b");
     }
 
     #[test]
