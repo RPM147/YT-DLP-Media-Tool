@@ -13,8 +13,7 @@ ffprobe.exe
 yt-dlp.exe
 deno.exe
 
-# Python / Legacy
-legacy-python/
+# Python tooling
 __pycache__/
 *.pyc
 .pytest_cache/

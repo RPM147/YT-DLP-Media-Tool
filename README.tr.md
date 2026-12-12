@@ -1,128 +1,116 @@
-# RPM's Media Tool (v3)
+# RPM's Media Tool v3.0
 
 [English](README.md) | **Türkçe**
 
-![Rust](https://img.shields.io/badge/Rust-2024-orange?style=for-the-badge&logo=rust)
-![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=for-the-badge&logo=tauri)
-![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?style=for-the-badge&logo=svelte)
-![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
+Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.0.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
-**RPM's Media Tool**, YouTube ve `yt-dlp` destekli yüzlerce platformdan yüksek kalitede video/ses indirme, oynatma listesi yönetimi ve transkript arşivleme için geliştirilen modern bir masaüstü uygulamasıdır.
+## Windows kurulumu
 
-> **Geliştirme Durumu (v3.0 — Aktif Geçiş):** Proje, eski Python + PyQt6 sürümünden **Rust + Tauri v2 + Svelte 5** mimarisine yeniden yazılmaktadır. Eski Python sürümüne [`legacy-python-v2.3`](https://github.com/RPM147/YT-DLP-Media-Tool/tree/legacy-python-v2.3) git etiketinden ulaşabilirsiniz.
+1. Güvendiğiniz bir derlemeden aldığınız `RPM’s Media Tool_3.0.0_x64-setup.exe` dosyasını çalıştırın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
+3. **Ayarlar → Araçlar & Güncelleme** bölümünden kullanılan yolları ve sürümleri kontrol edin. Uygulamanın yönettiği `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesine tıklayın.
+4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
 
----
+v3.0.0 test derlemesinde kurulum paketi 4,12 MiB, uygulamanın EXE dosyası 15,61 MiB boyutundaydı. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir. Yerel derleme dijital imza taşımaz. Aşağıdaki komutlarla [kaynak koddan derleme](#kaynak-koddan-derleme) yapabilir ve SHA256 özetlerini hesaplayabilirsiniz.
 
-## Mimari & Teknoloji Yığını
+### Araçların seçim sırası
 
-- **Masaüstü Kabuğu & Backend:** Rust (edition 2024) + Tauri v2 + Tokio
-- **Arayüz (Frontend):** Svelte 5 (Runes) + TypeScript + Tailwind CSS v4 + Vite
-- **Tema & Dil:** Catppuccin Mocha (koyu) / Latte (açık) + özel vurgu rengi + **EN (varsayılan) / TR** i18n
-- **Kalıcılık:** SQLite (`rusqlite` bundled, WAL modu) + atomik `settings.json` (eski `~/.mediafetch_*` ayar ve geçmiş verilerinden otomatik içe aktarma)
-- **Süreç Yönetimi:** Shell çağrısı olmadan doğrudan `tokio::process` yürütme + Windows Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ile süreç ağacını anında temiz sonlandırma
-- **Hibrit Araç Yönetimi:** `yt-dlp`, `ffmpeg`, `ffprobe`, `ffplay` ve `deno` yerel/PATH keşfi + eksik araçları `%APPDATA%/RPMsMediaTool/bin` altına SHA256 doğrulamasıyla indirme ve güncelleme
+Uygulama aşağıdaki sırayla arar ve bulduğu ilk çalıştırılabilir dosyayı kullanır.
 
----
+1. **Araçlar & Güncelleme** bölümünde belirtilen özel yol
+2. Uygulamanın EXE dosyasının bulunduğu klasör
+3. `%APPDATA%\RPMsMediaTool\bin`
+4. Sistem `PATH` değişkenindeki klasörler
 
-## Geçiş Yol Haritası & Mevcut Durum
+Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan önce SHA256 özetini doğrular. Güncelleme, özel yoldaki veya uygulama yanındaki kopyaları değiştirmez. Görünen sürüm değişmediyse etkin yolu kontrol edin. Yalnızca güvendiğiniz dosya ve klasörleri kullanın.
 
-| Faz | Kapsam | Durum |
-|---|---|---|
-| **Faz 0** | Git arşivi (`legacy-python-v2.3`), MSVC toolchain, Tauri v2 + Svelte 5 + Tailwind v4 iskeleti | Tamamlandı |
-| **Faz 1** | `error`, Win32 Job Object `process`, hibrit `tools`/`updater` (SHA256), SQLite `storage` ve legacy import | Tamamlandı |
-| **Faz 2** | `yt-dlp` çekirdek motoru (format/kırpma/altyazı/metadata argümanları, `--progress-template` ayrıştırıcı, tarayıcı çerezleri & `COOKIE_DB_LOCKED`, `Channel` akışı, arama & playlist) | Tamamlandı |
-| **Faz 3** | Kalıcı paralel indirme kuyruğu (`1..4`), zamanlayıcı, HTML5/`ffplay` oynatıcı, sistem tepsisi & görev çubuğu ilerleme çubuğu | Tamamlandı |
-| **Faz 4** | Transkript arşivleme motoru Rust portu (`both`/`txt`/`md`, zaman damgaları, `metadata-only`, format-aware resume, ardışık kuyruk, önizleme & arama) | Tamamlandı |
-| **Faz 5** | 7 sayfalık modern Svelte 5 arayüzü (İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler), diyaloglar, Catppuccin Mocha/Latte + EN/TR i18n | Tamamlandı |
-| **Faz 6** | Uçtan uca doğrulama, canlı iptal/kuyruk/transkript duman testleri ve performans profilleme | Tamamlandı |
-| **Faz 7** | Windows NSIS kurulum paketi dağıtımı, temiz ortam doğrulaması ve legacy temizliği | Sırada |
+## Özellikler
 
----
+| Sayfa | İşlevler |
+| --- | --- |
+| İndir | Medya bilgilerini inceleyin, oynatma listelerini süzün ve öğe veya aralık seçin. MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus veya M4A kaydedin. Kaliteyi, bit hızını, eşzamanlı parça sayısını ve kırpma aralığını ayarlayın. Desteklenen altyazıları, üst verileri ve kapak görsellerini gömün. Açıklamayı kaydedin, hızı ve kalan süreyi izleyin veya indirmeyi iptal edin. |
+| Kuyruk | Toplu bağlantı yapıştırın, metin dosyası alın veya bağlantıları sürükleyip bırakın. İşleri sıralayın, iptal edin, yeniden deneyin veya temizleyin. Aynı anda 1–4 indirme çalıştırın (varsayılan 2). Yerel saatle `HH:mm` veya `YYYY-MM-DD HH:mm` biçiminde başlangıç planlayın. Başlangıç saatine kadar uygulamayı açık tutun. |
+| Arama | YouTube'da arayın ve sonuçları İndir, Kuyruk veya Oynatıcı sayfasına gönderin. |
+| Transkriptler | Video, oynatma listesi ve kanalları ayrı bir kuyrukta sırayla arşivleyin. Dil önceliği belirleyin, elle hazırlanmış altyazıları veya gerekirse otomatik altyazıları kullanın. Zaman damgalarını ve altyazı satırlarını koruyup TXT, Markdown veya iki biçimi birlikte kaydedin. |
+| Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya ffplay'de açın. Harici oynatma sırasında FFmpeg, ayrı DASH ses ve görüntü akışlarını birleştirir. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
+| Geçmiş | Başlık, bağlantı veya uzantıyla arayın. Dosyayı açın, klasörde gösterin, yerel olarak oynatın, bağlantıyı kopyalayın veya yeniden kuyruğa ekleyin. |
+| Günlükler | Canlı kayıtları metin, kaynak ve seviyeye göre süzün. Eski kayıtları görüntüleyin, otomatik kaydırmayı açın ve günlükleri kopyalayın. |
 
-## Geliştirme Ortamı Kurulumu (Windows)
+**Transkript seçenekleri** arasında aralık sınırları, yeniden deneme, gecikme, dosya yazmadan deneme, yalnızca üst veri alma, yeniden işleme, kaldığı yerden sürdürme ve eksik biçimleri onarma bulunur. İş geçmişini inceleyebilir, dosyaları önizleyebilir, içeriklerinde arama yapabilir ve raporları, Markdown dizinini veya JSON/CSV kataloglarını açabilirsiniz.
 
-### Gereksinimler
+**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar.
 
-- **Rust** (`rustup` — proje kökündeki `rust-toolchain.toml` ile `stable-x86_64-pc-windows-msvc` otomatik seçilir)
-- **Visual Studio 2022 Build Tools** (*Desktop development with C++* — `MSVC v143` + Windows 10/11 SDK)
-- **Node.js** (v20+ / npm)
-- **WebView2 Runtime** (Windows 10/11'de yerleşik gelir)
-- *(Opsiyonel)* Sistem `PATH`'inde veya repo kökünde `yt-dlp`, `ffmpeg`, `ffprobe`, `ffplay`, `deno` — uygulama yoksa yönetilen AppData klasörüne indirip doğrulayabilir.
+## Veriler ve geçiş
 
-### Kurulum ve Çalıştırma
+`%APPDATA%\RPMsMediaTool` altında `settings.json` tercihleri, `app.db` kuyrukları ve geçmişi, `bin\` ise yönetilen araçları tutar. Medya ve transkriptler seçtiğiniz çıktı klasörlerine kaydedilir.
 
-```bash
+İlk açılışta v3, kullanıcı profilindeki `~/.mediafetch_settings.json` ve `~/.mediafetch_history.json` dosyalarını okur. Mevcut v3 ayarları önceliklidir. Geçmişin aktarıldığı SQLite'a kaydedilir. Geçmişi temizleyip uygulamayı yeniden açtığınızda eski kayıtlar geri gelmez. Özgün v2 dosyaları korunur.
+
+İzole çalıştırmak için uygulamayı açmadan önce `RPMS_DATA_DIR` değişkenini boş bir klasöre ayarlayın. Bu durumda normal profilden içe aktarma atlanır. Geçiş testi için ayrıca `RPMS_LEGACY_HOME` değişkenini iki örnek dosyanın bulunduğu klasöre ayarlayın. İkinci değişken yalnızca `RPMS_DATA_DIR` ile birlikte geçerlidir. Çıktı klasörlerini ayrıca seçin.
+
+## Mimari
+
+- **Arayüz** — Svelte 5 Runes, TypeScript, Tailwind CSS v4 ve Vite. `src/lib/api` altında tip tanımlı Tauri komutları ile ilerleme, günlük ve transkript olaylarını ileten kanallar bulunur.
+- **Arka uç** — Rust 2024, Tauri v2 ve Tokio. `src-tauri/src` altında araç yönetimi, yt-dlp argümanları, indirme ve transkript kuyrukları, oynatıcı ve sistem tepsisi bulunur. Windows Job Objects, iptal sırasında alt süreçleri birlikte sonlandırmayı sağlar.
+- **Depolama** — `rusqlite` ile derlemeye dahil edilen SQLite, WAL modunda çalışır. Uygulama açılışta yarım kalan işleri kurtarır ve ayarları atomik olarak yazar.
+
+## Kaynak koddan derleme
+
+Windows x64, npm ile Node.js 26, rustup, C++ ile masaüstü geliştirme bileşenini içeren Visual Studio 2022 Build Tools, Windows SDK ve WebView2 gerekir. `rust-toolchain.toml`, `stable-x86_64-pc-windows-msvc` araç zincirini seçer. İlk derlemede bağımlılıkları ve paketleme araçlarını indirmek için internet bağlantısı gerekir.
+
+```powershell
 git clone https://github.com/RPM147/YT-DLP-Media-Tool.git
 cd YT-DLP-Media-Tool
-npm install
+npm ci
 npm run tauri dev
 ```
 
-### Doğrulama ve Test Komutları
+Kurulum paketini oluşturmadan önce geliştirme oturumunu durdurun. Geliştirme sürümü depo kökündeki araçları da bulabilir. Dağıtım sürümü yukarıdaki seçim sırasını izler.
 
-```bash
-# Frontend tip kontrolü, birim testleri ve üretim derlemesi
+```powershell
+npm run tauri build
+Get-FileHash -Algorithm SHA256 .\src-tauri\target\release\bundle\nsis\*-setup.exe
+Get-FileHash -Algorithm SHA256 .\src-tauri\target\release\rpms-media-tool.exe
+```
+
+Kurulum paketi `src-tauri/target/release/bundle/nsis/` klasöründedir. Tauri ürün adındaki tipografik kesme işaretini koruyun. Düz kesme işareti NSIS kısayol makrolarında derleme hatasına neden olur. Tauri paketlenen EXE'ye paket türünü yazdığı için SHA256 özeti bağımsız EXE'den farklı olabilir.
+
+### Doğrulama
+
+```powershell
 npm run check
 npm run test
 npm run build
-
-# Rust biçimlendirme, birim/IPC testleri ve Clippy (src-tauri içinde)
 cd src-tauri
 cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings
+```
 
-# Opsiyonel canlı internet duman testi matrisi (gerçek yt-dlp / ffmpeg / ffprobe / ffplay / deno)
+İsteğe bağlı canlı testler internet bağlantısı kullanır. İlk komut yt-dlp ve Deno'yu geçici bir klasöre indirir. İkincisi yerel araçlarla medya testlerini çalıştırır.
+
+```powershell
+cargo test --lib live_github_install_verifies_and_probes_ytdlp_and_deno -- --ignored --nocapture
 cargo test --test phase6_live_smoke -- --ignored --test-threads=1 --nocapture
 ```
 
----
+## Geçiş durumu
 
-## Proje Yapısı
+Tüm fazlar tamamlandı. [Python v2.3 kaynak koduna](https://github.com/RPM147/YT-DLP-Media-Tool/tree/legacy-python-v2.3) `legacy-python-v2.3` etiketiyle erişebilirsiniz.
 
-```text
-YT-DLP-Media-Tool/
-├── src/                        # Svelte 5 + TypeScript + Tailwind CSS v4 arayüzü
-│   ├── App.svelte              # Kabuk, pencere geneli sürükle-bırak, tekil abonelik yönetimi
-│   ├── app.css                 # Catppuccin Mocha/Latte değişkenleri + dinamik vurgu rengi
-│   ├── lib/
-│   │   ├── api/                # %100 tip-güvenli Tauri v2 invoke/Channel IPC & yerel köprü
-│   │   ├── i18n/               # EN (varsayılan) / TR sözlükleri & reaktif t() yardımcısı
-│   │   ├── stores/             # Svelte 5 Runes store'ları (settings, tools, downloads, queue, transcripts, history, logs, toast, ui)
-│   │   └── components/         # Sidebar, ToolStatusBanner, OptionsCard, SpeedGraph, ToastHost & 4 diyalog
-│   └── pages/                  # İndir, Kuyruk, Arama, Transkriptler, Oynatıcı, Geçmiş, Günlükler
-├── src-tauri/
-│   ├── tauri.conf.json         # Tauri v2 uygulama ve bundler yapılandırması
-│   ├── capabilities/           # Minimum yetkili Tauri v2 izinleri
-│   └── src/
-│       ├── error.rs            # Serileştirilebilir AppError sözleşmesi
-│       ├── process/            # Async alt süreç akışı & Win32 Job Object koruması
-│       ├── tools/              # yt-dlp / ffmpeg / deno keşif ve SHA256 güncelleyici
-│       ├── storage/            # Atomik settings.json + SQLite (WAL) + legacy import
-│       ├── ytdlp/              # Güvenli argüman üretici, progress parser, çerezler
-│       ├── queue/              # Kalıcı paralel indirme havuzu, toplu içe aktarma, zamanlayıcı
-│       ├── player/             # HTML5 akış seçici & harici ffplay başlatıcı
-│       ├── transcripts/        # VTT/SRT ayrıştırıcı, resume/repair IO, servis, ardışık kuyruk & önizleme/arama
-│       ├── tray.rs             # Sistem tepsisi, tepsiye küçültme, görev çubuğu ilerlemesi, bildirimler
-│       └── commands/           # Tauri IPC komut katmanı
-├── rust-toolchain.toml         # Sabitlenmiş MSVC Rust araç zinciri
-├── README.md                   # İngilizce ana dokümantasyon
-└── LICENSE                     # MIT Lisansı
-```
+| Faz | Kapsam | Durum |
+| --- | --- | --- |
+| 0 | Python arşivi, MSVC araç zinciri ve uygulama iskeleti | Tamamlandı |
+| 1 | Süreç yönetimi, araç keşfi ve kurulumu, depolama ve içe aktarma | Tamamlandı |
+| 2 | yt-dlp entegrasyonu, üst veri, oynatma listeleri, arama ve çerezler | Tamamlandı |
+| 3 | Kalıcı kuyruk, zamanlama, oynatma ve masaüstü entegrasyonu | Tamamlandı |
+| 4 | Transkript motoru, iş kuyruğu, önizleme ve arama | Tamamlandı |
+| 5 | Yedi Svelte sayfası, temalar ve İngilizce/Türkçe arayüz | Tamamlandı |
+| 6 | Uçtan uca testler, hata yönetimi ve performans ölçümü | Tamamlandı |
+| 7 | NSIS paketi, izole kurulum ve güncelleme testleri, eski dosyaların temizliği | Tamamlandı |
 
----
+## Katkılar ve lisans
 
-## Teşekkürler
+Uygulama [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/) ve [Deno](https://deno.com/) kullanır. Transkript arşivleme tasarımında Ali Yasin Özyüksel'in [yt-dlp-video-transcripts](https://github.com/aliyasinozyuksel/yt-dlp-video-transcripts) projesinden yararlanılmıştır.
 
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — video/ses indirme, meta veri ve alt yazı çıkarma motoru.
-- **[FFmpeg](https://ffmpeg.org/)** — medya birleştirme, dönüştürme, kırpma ve `ffplay` oynatma altyapısı.
-- **[Deno](https://deno.com/)** — `yt-dlp` YouTube JS runtime desteği.
-- **[yt-dlp-video-transcripts](https://github.com/aliyasinozyuksel/yt-dlp-video-transcripts)** (Ali Yasin Özyüksel) — transkript arşivleme akışının temel mantığı ve referansı.
-
----
-
-## Lisans & Yasal Uyarı
-
-Bu proje [MIT Lisansı](LICENSE) altında dağıtılmaktadır.
-
-Bu araç yalnızca kişisel kullanım, eğitim ve açık kaynak geliştirme amacıyla tasarlanmıştır. İndirme veya transkript arşivleme işlemlerini yalnızca kendi içerikleriniz, kullanım izniniz olan içerikler veya ilgili platformun hizmet şartları ve yerel mevzuatın izin verdiği kapsamda gerçekleştirin. Tüm sorumluluk son kullanıcıya aittir.
+Uygulama [MIT Lisansı](LICENSE) kapsamındadır. Harici araçlar kendi lisanslarına tabidir. Yalnızca yürürlükteki mevzuat ve platform koşulları kapsamında kullanım izniniz olan içerikleri indirin veya arşivleyin.

@@ -1,128 +1,116 @@
-# RPM's Media Tool (v3)
+# RPM's Media Tool v3.0
 
 **English** | [Türkçe](README.tr.md)
 
-![Rust](https://img.shields.io/badge/Rust-2024-orange?style=for-the-badge&logo=rust)
-![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?style=for-the-badge&logo=tauri)
-![Svelte](https://img.shields.io/badge/Svelte-5-FF3E00?style=for-the-badge&logo=svelte)
-![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)
+Download video and audio, schedule a batch, preview streams and build searchable transcript archives on Windows x64. Version 3.0.0 uses Rust, Tauri v2 and Svelte 5. English is the default language. Turkish is available in Settings.
 
-**RPM's Media Tool** is a modern desktop application for downloading high-quality video and audio, managing playlists, and archiving transcripts from YouTube and hundreds of `yt-dlp`-supported platforms.
+## Install on Windows
 
-> **Development Status (v3.0 — Active Rewrite):** The project is being rewritten from the legacy Python + PyQt6 version into a **Rust + Tauri v2 + Svelte 5** architecture. The archived Python version remains available at the [`legacy-python-v2.3`](https://github.com/RPM147/YT-DLP-Media-Tool/tree/legacy-python-v2.3) git tag.
+1. Run `RPM’s Media Tool_3.0.0_x64-setup.exe` from a trusted build. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
+2. Launch **RPM's Media Tool**. If the top banner lists missing tools, choose **Install All Missing**. Internet access is required for these downloads. The FFmpeg archive supplies `ffmpeg`, `ffprobe` and `ffplay` together.
+3. Open **Settings → Tools & Updates** to check the active paths and versions. Select **Reinstall / Update** next to `yt-dlp` to refresh its managed copy.
+4. Paste a URL into **Download**, select the format and output folder, then choose **Download Now** or **Add to Queue**.
 
----
+The v3.0.0 test build produced a 4.12 MiB installer and a 15.61 MiB application executable. The five external tools are separate and can require several hundred MiB of additional space. The local build is unsigned. You can [build from source](#build-from-source) and calculate your own SHA256 hashes below.
 
-## Architecture & Tech Stack
+### How tools are selected
 
-- **Desktop Shell & Backend:** Rust (edition 2024) + Tauri v2 + Tokio
-- **Frontend:** Svelte 5 (Runes) + TypeScript + Tailwind CSS v4 + Vite
-- **Theme & Localization:** Catppuccin Mocha (dark) / Latte (light) + custom accent color + **EN (default) / TR** i18n
-- **Persistence:** SQLite (`rusqlite` bundled, WAL mode) + atomic `settings.json` (automatic one-time import from legacy `~/.mediafetch_*` settings and history)
-- **Process Management:** Direct `tokio::process` execution (zero shell invocation) + Windows Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for instant, clean process-tree termination
-- **Hybrid Tool Management:** Local/PATH discovery for `yt-dlp`, `ffmpeg`, `ffprobe`, `ffplay`, and `deno` + SHA256-verified in-app installation and updates into `%APPDATA%/RPMsMediaTool/bin`
+The first matching executable wins, in this order.
 
----
+1. A custom path configured in **Tools & Updates**
+2. The folder containing the application executable
+3. `%APPDATA%\RPMsMediaTool\bin`
+4. Directories on the system `PATH`
 
-## Migration Roadmap & Status
+The app verifies the SHA256 of each downloaded executable or ZIP before installing it in the managed folder. Updating a managed copy leaves custom and adjacent executables in place. If the displayed version stays the same, check the active path. Only use trusted executables and directories.
 
-| Phase | Scope | Status |
-|---|---|---|
-| **Phase 0** | Git archive (`legacy-python-v2.3`), MSVC toolchain, Tauri v2 + Svelte 5 + Tailwind v4 scaffold | Completed |
-| **Phase 1** | `error`, Win32 Job Object `process`, hybrid `tools`/`updater` (SHA256), SQLite `storage`, and legacy import | Completed |
-| **Phase 2** | `yt-dlp` core engine (format/trim/subtitles/metadata args, `--progress-template` parser, browser cookies & `COOKIE_DB_LOCKED`, `Channel` streaming, search & playlists) | Completed |
-| **Phase 3** | Persistent parallel download queue (`1..4`), scheduler, HTML5/`ffplay` player, system tray & Windows taskbar progress | Completed |
-| **Phase 4** | Transcript archiving engine Rust port (`both`/`txt`/`md`, timestamps, `metadata-only`, format-aware resume, sequential queue, preview & search) | Completed |
-| **Phase 5** | 7-page modern Svelte 5 UI (Download, Queue, Search, Transcripts, Player, History, Logs), modals, Catppuccin Mocha/Latte + EN/TR i18n | Completed |
-| **Phase 6** | End-to-end verification, live cancellation/queue/transcript smoke tests, and performance profiling | Completed |
-| **Phase 7** | Windows NSIS installer packaging, clean-room verification, and legacy cleanup | Up Next |
+## Features
 
----
+| Workspace | What you can do |
+| --- | --- |
+| Download | Inspect metadata, filter playlists and select entries or ranges. Save MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus or M4A. Set quality, bitrate, concurrent fragments and clip boundaries. Embed supported subtitles, metadata and thumbnails, save descriptions, track speed and ETA, or cancel. |
+| Queue | Paste batches, import text files or drop links. Reorder, cancel, retry or clear jobs. Run 1–4 downloads in parallel (default 2). Schedule a local start with `HH:mm` or `YYYY-MM-DD HH:mm`. Keep the app running until the start time. |
+| Search | Search YouTube and send results to Download, Queue or Player. |
+| Transcripts | Archive videos, playlists or channels in a separate sequential queue. Prioritize languages, use manual captions or automatic fallback, retain cues and timestamps, and save TXT, Markdown or both. |
+| Player | Preview compatible streams in HTML5 or launch ffplay. FFmpeg combines separate DASH audio and video for external playback. Queue the current URL directly. |
+| History | Search downloads by title, URL or extension. Open or reveal files, play locally, copy URLs and queue items again. |
+| Logs | Filter live events by text, source and severity, inspect older entries, auto-scroll and copy logs. |
 
-## Development Setup (Windows)
+**Transcript controls** include range limits, retries, delays, dry runs, metadata-only runs, forced processing, resume and repair of missing formats. Browse job history, preview files, search their contents and open reports, the Markdown index and JSON/CSV catalogs.
 
-### Prerequisites
+**Desktop integration** includes tray controls, optional close-to-tray, Windows taskbar progress and completion notifications. Choose Catppuccin Mocha or Latte and a custom accent. For authorized private media, select a browser profile or a Netscape `cookies.txt` file. A locked browser database prompts you to retry or switch sources.
 
-- **Rust** (`rustup` — automatically pinned to `stable-x86_64-pc-windows-msvc` via `rust-toolchain.toml`)
-- **Visual Studio 2022 Build Tools** (*Desktop development with C++* — `MSVC v143` + Windows 10/11 SDK)
-- **Node.js** (v20+ / npm)
-- **WebView2 Runtime** (preinstalled on Windows 10/11)
-- *(Optional)* `yt-dlp`, `ffmpeg`, `ffprobe`, `ffplay`, `deno` on `PATH` or beside the executable — missing tools can be downloaded and SHA256-verified into the managed AppData directory.
+## Data and migration
 
-### Install & Run
+Under `%APPDATA%\RPMsMediaTool`, `settings.json` stores preferences, `app.db` stores queues and history, and `bin\` holds managed tools. Media and transcripts go to the output folders you choose.
 
-```bash
+On first launch, v3 reads `~/.mediafetch_settings.json` and `~/.mediafetch_history.json` from your user profile. Existing v3 settings take precedence. The history import is recorded in SQLite, so clearing history and restarting keeps it empty. The original v2 files remain intact.
+
+For an isolated run, set `RPMS_DATA_DIR` to a fresh folder before starting the executable. This skips the normal profile import. To test migration, also set `RPMS_LEGACY_HOME` to a folder containing both sample files. This second variable only applies with `RPMS_DATA_DIR`. Configure output folders separately.
+
+## Architecture
+
+- **Frontend** — Svelte 5 Runes, TypeScript, Tailwind CSS v4 and Vite. `src/lib/api` provides typed Tauri commands and channels for progress, logs and transcript events.
+- **Backend** — Rust 2024, Tauri v2 and Tokio. `src-tauri/src` contains the tool manager, yt-dlp argument builder, download and transcript queues, player and tray. Windows Job Objects group subprocesses for cancellation.
+- **Storage** — Bundled SQLite via `rusqlite` in WAL mode, startup recovery for interrupted jobs and atomic settings writes.
+
+## Build from source
+
+Use Windows x64, Node.js 26 with npm, rustup, Visual Studio 2022 Build Tools with Desktop development with C++ and a Windows SDK, and WebView2. `rust-toolchain.toml` selects `stable-x86_64-pc-windows-msvc`. The first build needs network access for dependencies and packaging tools.
+
+```powershell
 git clone https://github.com/RPM147/YT-DLP-Media-Tool.git
 cd YT-DLP-Media-Tool
-npm install
+npm ci
 npm run tauri dev
 ```
 
-### Verification & Test Commands
+Stop the development session before building the installer. Development builds can also discover tools in the repository root. Release builds use the search order above.
 
-```bash
-# Frontend typecheck, unit tests, and production build
+```powershell
+npm run tauri build
+Get-FileHash -Algorithm SHA256 .\src-tauri\target\release\bundle\nsis\*-setup.exe
+Get-FileHash -Algorithm SHA256 .\src-tauri\target\release\rpms-media-tool.exe
+```
+
+The installer is in `src-tauri/target/release/bundle/nsis/`. Keep the typographic apostrophe in the Tauri product name. A straight apostrophe breaks the NSIS shortcut macros. Tauri marks the packaged executable with the bundle type, so its hash can differ from the standalone executable.
+
+### Verification
+
+```powershell
 npm run check
 npm run test
 npm run build
-
-# Rust formatting, unit/IPC tests, and Clippy (inside src-tauri)
 cd src-tauri
 cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings
+```
 
-# Optional live internet smoke matrix (real yt-dlp / ffmpeg / ffprobe / ffplay / deno)
+Optional live tests use the network. The first downloads yt-dlp and Deno into a temporary directory. The second runs the media smoke suite with local tools.
+
+```powershell
+cargo test --lib live_github_install_verifies_and_probes_ytdlp_and_deno -- --ignored --nocapture
 cargo test --test phase6_live_smoke -- --ignored --test-threads=1 --nocapture
 ```
 
----
+## Migration status
 
-## Project Structure
+All phases are complete. The [Python v2.3 source](https://github.com/RPM147/YT-DLP-Media-Tool/tree/legacy-python-v2.3) remains available under the `legacy-python-v2.3` tag.
 
-```text
-YT-DLP-Media-Tool/
-├── src/                        # Svelte 5 + TypeScript + Tailwind CSS v4 frontend
-│   ├── App.svelte              # Shell, global drag & drop, single app-wide subscriptions
-│   ├── app.css                 # Catppuccin Mocha/Latte tokens + dynamic accent CSS vars
-│   ├── lib/
-│   │   ├── api/                # 100% typed Tauri v2 invoke/Channel IPC & native bridge
-│   │   ├── i18n/               # EN (default) / TR dictionaries & reactive t() helper
-│   │   ├── stores/             # Svelte 5 Runes stores (settings, tools, downloads, queue, transcripts, history, logs, toast, ui)
-│   │   └── components/         # Sidebar, ToolStatusBanner, OptionsCard, SpeedGraph, ToastHost & 4 modals
-│   └── pages/                  # Download, Queue, Search, Transcripts, Player, History, Logs
-├── src-tauri/
-│   ├── tauri.conf.json         # Tauri v2 app and bundler configuration
-│   ├── capabilities/           # Least-privilege Tauri v2 permissions
-│   └── src/
-│       ├── error.rs            # Serializable AppError contract
-│       ├── process/            # Async subprocess streaming & Win32 Job Object guard
-│       ├── tools/              # yt-dlp / ffmpeg / deno discovery & SHA256 updater
-│       ├── storage/            # Atomic settings.json + SQLite (WAL) + legacy import
-│       ├── ytdlp/              # Safe arg builder, progress parser, cookie detection
-│       ├── queue/              # Persistent parallel download pool, batch import, scheduler
-│       ├── player/             # HTML5 preview stream resolver & detached ffplay launcher
-│       ├── transcripts/        # VTT/SRT parser, resume/repair IO, service, sequential queue & preview/search
-│       ├── tray.rs             # System tray menu, minimize-to-tray, taskbar progress, notifications
-│       └── commands/           # Tauri IPC command handlers
-├── rust-toolchain.toml         # Pinned MSVC Rust toolchain
-├── README.tr.md                # Turkish documentation
-└── LICENSE                     # MIT License
-```
+| Phase | Delivered | Status |
+| --- | --- | --- |
+| 0 | Python archive, MSVC toolchain and app scaffold | Complete |
+| 1 | Process control, tool discovery and installation, storage and import | Complete |
+| 2 | yt-dlp integration, metadata, playlists, search and cookies | Complete |
+| 3 | Persistent queue, scheduling, playback and desktop integration | Complete |
+| 4 | Transcript engine, job queue, preview and search | Complete |
+| 5 | Seven Svelte workspaces, themes and English/Turkish UI | Complete |
+| 6 | End-to-end tests, error handling and profiling | Complete |
+| 7 | NSIS packaging, isolated installation and update tests, legacy cleanup | Complete |
 
----
+## Credits and license
 
-## Credits
+Powered by [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/) and [Deno](https://deno.com/). Transcript archiving draws on Ali Yasin Özyüksel's [yt-dlp-video-transcripts](https://github.com/aliyasinozyuksel/yt-dlp-video-transcripts).
 
-- **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** — video/audio downloading, metadata extraction, and subtitle fetching engine.
-- **[FFmpeg](https://ffmpeg.org/)** — media muxing, conversion, trimming, and `ffplay` playback engine.
-- **[Deno](https://deno.com/)** — JavaScript runtime support for `yt-dlp` YouTube extractors.
-- **[yt-dlp-video-transcripts](https://github.com/aliyasinozyuksel/yt-dlp-video-transcripts)** (Ali Yasin Özyüksel) — core reference and design inspiration for transcript archiving.
-
----
-
-## License & Legal Notice
-
-This project is licensed under the [MIT License](LICENSE).
-
-This tool is intended solely for personal use, education, and open-source development. Only download media or archive transcripts for content you own, are licensed to use, or are permitted to access under the relevant platform's Terms of Service and applicable law. All responsibility rests with the end user.
+The application uses the [MIT License](LICENSE). External tools retain their own licenses. Only download or archive content you have permission to use under applicable law and platform terms.
