@@ -14,7 +14,7 @@ import {
   type TranscriptEvent,
   type TranscriptQueueSnapshot,
 } from "../api";
-import { getLanguage } from "../i18n/index.svelte";
+import { getLanguage, setLanguage, t } from "../i18n/index.svelte";
 import {
   downloadsStore,
   historyStore,
@@ -47,6 +47,31 @@ describe("Svelte 5 Runes stores", () => {
 
   afterEach(() => {
     resetAllStores();
+  });
+
+  it("rejects invalid media URLs locally in both interface languages", async () => {
+    const invoke = vi.fn();
+    setApiTransport({
+      invoke,
+      createChannel: (onmessage) => ({ onmessage }),
+      isRuntimeAvailable: () => true,
+    });
+    try {
+      for (const lang of ["tr", "en"] as const) {
+        setLanguage(lang);
+        for (const url of ["invalid-url", "https://", "http://bad host", "file:///movie"]) {
+          await downloadsStore.fetchInfo(url);
+          expect(downloadsStore.fetchError).toBe(t("download.invalidUrl"));
+          await downloadsStore.openPlaylistSelector();
+          await downloadsStore.startDownload();
+        }
+      }
+      expect(invoke).not.toHaveBeenCalled();
+      expect(downloadsStore.validateUrl("https://example.com/şarkı")).toBe(true);
+      expect(downloadsStore.fetchError).toBeNull();
+    } finally {
+      setLanguage("en");
+    }
   });
 
   it("ignores stale metadata and errors when the URL changes mid-request", async () => {

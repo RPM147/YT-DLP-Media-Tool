@@ -115,6 +115,16 @@ class DownloadsStore {
     this.options.playlist_items = expr && expr.trim() ? expr.trim() : null;
   }
 
+  validateUrl(url: string): boolean {
+    if (/^https?:\/\/[^/?#\s]/i.test(url) && !/\s/.test(url) && URL.canParse(url)) {
+      this.fetchError = null;
+      return true;
+    }
+    this.fetchError = t(url ? "download.invalidUrl" : "download.enterUrlFirst");
+    toastStore.warning(this.fetchError);
+    return false;
+  }
+
   buildCurrentOptions(urlOverride?: string): DownloadOptions {
     const cleanSubtitleLangs = this.options.subtitle_langs
       .map((l) => l.trim())
@@ -136,12 +146,8 @@ class DownloadsStore {
 
   async fetchInfo(urlOverride?: string): Promise<VideoInfo | null> {
     const targetUrl = (urlOverride ?? this.options.url).trim();
-    if (!targetUrl) {
-      toastStore.warning(t("download.enterUrlFirst"));
-      return null;
-    }
-
     this.setUrl(targetUrl);
+    if (!this.validateUrl(targetUrl)) return null;
     const request = ++this.infoRequest;
     this.fetchingInfo = true;
     logsStore.append("download", "info", `Fetching info for ${targetUrl}`);
@@ -185,10 +191,7 @@ class DownloadsStore {
 
   async openPlaylistSelector(urlOverride?: string): Promise<void> {
     const targetUrl = (urlOverride ?? this.options.url).trim();
-    if (!targetUrl) {
-      toastStore.warning(t("download.enterUrlFirst"));
-      return;
-    }
+    if (!this.validateUrl(targetUrl)) return;
 
     uiStore.openPlaylistModal({
       url: targetUrl,
@@ -245,10 +248,7 @@ class DownloadsStore {
   async startDownload(): Promise<DownloadResult | null> {
     if (this.isActive) return null;
     const url = this.options.url.trim();
-    if (!url) {
-      toastStore.warning(t("download.enterUrlFirst"));
-      return null;
-    }
+    if (!this.validateUrl(url)) return null;
 
     const downloadId = generateId("dl");
     const requestOptions: DownloadOptions = {

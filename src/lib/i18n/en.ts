@@ -151,6 +151,7 @@ export const en = {
   "download.cancelledToast": "Download cancelled",
   "download.addedToQueueToast": "Added to download queue",
   "download.enterUrlFirst": "Enter a media URL first",
+  "download.invalidUrl": "Enter a valid media URL starting with http:// or https://.",
 
   // Queue Page
   "queue.title": "Download Queue",

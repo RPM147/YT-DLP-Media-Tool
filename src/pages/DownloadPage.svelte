@@ -43,7 +43,7 @@
 
   async function addCurrentToQueue() {
     const opts = downloadsStore.buildCurrentOptions();
-    if (!opts.url) return;
+    if (!downloadsStore.validateUrl(opts.url)) return;
     await queueStore.addItem({
       url: opts.url,
       title: downloadsStore.videoInfo?.title ?? null,

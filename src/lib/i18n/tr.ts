@@ -153,6 +153,7 @@ export const tr: Record<TranslationKey, string> = {
   "download.cancelledToast": "İndirme iptal edildi",
   "download.addedToQueueToast": "İndirme kuyruğuna eklendi",
   "download.enterUrlFirst": "Önce bir medya URL'si girin",
+  "download.invalidUrl": "http:// veya https:// ile başlayan geçerli bir medya bağlantısı girin.",
 
   // Queue Page
   "queue.title": "İndirme Kuyruğu",
