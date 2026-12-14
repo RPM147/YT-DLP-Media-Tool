@@ -1,0 +1,67 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag against all manifests
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $package = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $tauri = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $cargoManifest = Get-Content -Raw src-tauri/Cargo.toml
+          $packageSection = [regex]::Match($cargoManifest, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)').Groups[1].Value
+          $cargo = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (!$version -or $version -cne $package -or $version -cne $cargo -or $version -cne $tauri) {
+            throw "Tag $env:GITHUB_REF_NAME must match package.json ($package), Cargo.toml ($cargo) and tauri.conf.json ($tauri)."
+          }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test
+      - run: npm run build
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: cargo fmt --check
+        working-directory: src-tauri
+      - run: cargo test
+        working-directory: src-tauri
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: src-tauri
+      - run: npm run tauri build
+      - name: Stage installer and SHA256 checksum
+        run: |
+          $version = $env:GITHUB_REF_NAME -creplace '^v', ''
+          $installers = @(Get-ChildItem -File src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one NSIS installer, found $($installers.Count)."
+          }
+          $name = "RPMs-Media-Tool_${version}_x64-setup.exe"
+          if (Test-Path -LiteralPath release-assets) {
+            Remove-Item -LiteralPath release-assets -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path release-assets -Force | Out-Null
+          Copy-Item -LiteralPath $installers[0].FullName -Destination "release-assets/$name"
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "release-assets/$name").Hash.ToLowerInvariant()
+          $checksum = Join-Path $PWD "release-assets/$name.sha256"
+          [IO.File]::WriteAllText($checksum, "$hash  $name`n", [Text.UTF8Encoding]::new($false))
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::tools::{MANAGED_APP_DIR_NAME, ToolKind};
+use crate::ytdlp::cookies::normalize_browser_name;
+use crate::ytdlp::models::CookieSource;
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DATABASE_FILENAME: &str = "app.db";
@@ -67,6 +69,7 @@ pub struct AppSettings {
     pub transcript_delay: f64,
 
     // New v3 fields
+    pub cookie_source: CookieSource,
     pub theme_mode: ThemeMode,
     pub language: AppLanguage,
     pub max_concurrent_downloads: u32,
@@ -103,6 +106,7 @@ impl Default for AppSettings {
             transcript_retry_delay: 2.0,
             transcript_progress_interval: 10,
             transcript_delay: 0.5,
+            cookie_source: CookieSource::None,
             theme_mode: ThemeMode::Dark,
             language: AppLanguage::En,
             max_concurrent_downloads: 2,
@@ -173,6 +177,24 @@ impl AppSettings {
         } else {
             self.transcript_delay = self.transcript_delay.min(3_600.0);
         }
+
+        let clean_cookie_field = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty() && !raw.chars().any(char::is_control)).then(|| trimmed.to_owned())
+        };
+        self.cookie_source = match &self.cookie_source {
+            CookieSource::None => CookieSource::None,
+            CookieSource::Browser { browser, profile } => match normalize_browser_name(browser) {
+                Ok(browser) => CookieSource::Browser {
+                    browser,
+                    profile: profile.as_deref().and_then(clean_cookie_field),
+                },
+                Err(_) => CookieSource::None,
+            },
+            CookieSource::File { path } => clean_cookie_field(path)
+                .map(|path| CookieSource::File { path })
+                .unwrap_or_default(),
+        };
 
         self.custom_tool_paths.retain(|_, value| {
             let trimmed = value.trim();
@@ -585,11 +607,73 @@ mod tests {
         .expect("write partial settings");
 
         let loaded = load_or_init_settings(data.path(), None).expect("load partial");
+        assert_eq!(loaded.cookie_source, CookieSource::None);
         assert_eq!(loaded.download_path, "E:/Media");
         assert_eq!(loaded.language, AppLanguage::Tr);
         assert_eq!(loaded.theme_mode, ThemeMode::Dark);
         assert_eq!(loaded.max_concurrent_downloads, 2);
         assert_eq!(loaded.default_format, "mp4");
+    }
+
+    #[test]
+    fn cookie_selections_round_trip_without_requiring_a_local_file() {
+        let data = tempdir().unwrap();
+        for source in [
+            CookieSource::Browser {
+                browser: "firefox".into(),
+                profile: Some("Work".into()),
+            },
+            CookieSource::Browser {
+                browser: "edge".into(),
+                profile: None,
+            },
+            CookieSource::File {
+                path: "C:/Missing/cookies.txt".into(),
+            },
+            CookieSource::None,
+        ] {
+            let settings = AppSettings {
+                cookie_source: source.clone(),
+                ..Default::default()
+            };
+            save_settings_to_path(&data.path().join(SETTINGS_FILENAME), &settings).unwrap();
+            assert_eq!(
+                load_or_init_settings(data.path(), None)
+                    .unwrap()
+                    .cookie_source,
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn sanitizes_cookie_browser_profile_and_path() {
+        let sanitize = |cookie_source| {
+            let mut settings = AppSettings {
+                cookie_source,
+                ..Default::default()
+            };
+            settings.sanitize();
+            settings.cookie_source
+        };
+        let browser = |name: &str, profile: Option<&str>| CookieSource::Browser {
+            browser: name.into(),
+            profile: profile.map(str::to_owned),
+        };
+        let file = |path: &str| CookieSource::File { path: path.into() };
+        assert_eq!(
+            sanitize(browser(" ChRoMe ", Some(" Work "))),
+            browser("chrome", Some("Work"))
+        );
+        assert_eq!(sanitize(browser("unknown", None)), CookieSource::None);
+        assert_eq!(sanitize(file(" cookies.txt ")), file("cookies.txt"));
+        for invalid in ["", "  ", "bad\nprofile", "abc\0", "\rfile", "x\u{85}y"] {
+            assert_eq!(
+                sanitize(browser("edge", Some(invalid))),
+                browser("edge", None)
+            );
+            assert_eq!(sanitize(file(invalid)), CookieSource::None);
+        }
     }
 
     #[test]

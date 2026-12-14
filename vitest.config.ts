@@ -9,6 +9,7 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    pool: "threads",
     include: ["src/**/*.test.ts"],
     restoreMocks: true,
     clearMocks: true,

@@ -155,6 +155,7 @@
       const settings = await settingsStore.load();
       if (disposed) return;
 
+      uiStore.applySettingsDefaults(settings);
       downloadsStore.applySettingsDefaults(settings);
       transcriptsStore.applySettingsDefaults(settings);
 

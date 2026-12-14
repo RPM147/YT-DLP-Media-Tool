@@ -71,7 +71,7 @@
     }
   }
 
-  function applyCookies() {
+  async function applyCookies() {
     let next: CookieSource;
     if (mode === "browser") {
       next = {
@@ -90,12 +90,14 @@
       next = { kind: "none" };
     }
 
-    uiStore.setCookieSource(next);
-    toastStore.success(
-      t("cookies.savedToast", {
-        label: next.kind === "none" ? t("common.none") : uiStore.cookieLabel,
-      })
-    );
+    const ok = await uiStore.setCookieSource(next);
+    if (ok) {
+      toastStore.success(
+        t("cookies.savedToast", {
+          label: next.kind === "none" ? t("common.none") : uiStore.cookieLabel,
+        })
+      );
+    }
     uiStore.closeCookieModal();
   }
 </script>

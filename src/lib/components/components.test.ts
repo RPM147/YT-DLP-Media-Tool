@@ -372,7 +372,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it("CookieLockedModal triggers Retry Now and Retry Without Cookies callbacks", async () => {
     const retrySpy = vi.fn();
-    uiStore.setCookieSource({ kind: "browser", browser: "chrome" });
+    const invoke = vi.fn().mockResolvedValue({});
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    settingsStore.data.cookie_source = { kind: "browser", browser: "chrome" };
+    uiStore.applySettingsDefaults(settingsStore.data);
     uiStore.openCookieLocked({
       browser: "chrome",
       detail: "database is locked",
@@ -396,7 +399,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
     expect(uiStore.cookieSource).toEqual({ kind: "none" });
     expect(uiStore.cookieLocked).toBeNull();
-    expect(retrySpy).toHaveBeenCalledWith({ withoutCookies: true });
+    expect(invoke).toHaveBeenCalledWith("save_settings", {
+      settings: expect.objectContaining({ cookie_source: { kind: "none" } }),
+    });
+    await vi.waitFor(() => expect(retrySpy).toHaveBeenCalledWith({ withoutCookies: true }));
 
     unmount(comp);
   });
@@ -448,8 +454,13 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it("CookieModal preserves user selection when browser profile scan resolves asynchronously", async () => {
     let resolveProfiles!: (profiles: unknown) => void;
+    const saved = vi.fn();
     setApiTransport({
-      async invoke<T>(cmd: string): Promise<T> {
+      async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        if (cmd === "save_settings") {
+          saved(args?.settings);
+          return args?.settings as T;
+        }
         if (cmd === "detect_browser_profiles") {
           return new Promise<T>((resolve) => {
             resolveProfiles = resolve as (profiles: unknown) => void;
@@ -503,7 +514,23 @@ describe("Svelte 5 component rendering and user interactions", () => {
       browser: "firefox",
       profile: null,
     });
+    await vi.waitFor(() => expect(uiStore.cookieModalOpen).toBe(false));
+    expect(saved).toHaveBeenCalledWith(expect.objectContaining({ cookie_source: uiStore.cookieSource }));
+    expect(toastStore.items.map((item) => item.variant)).toEqual(["success"]);
 
+    unmount(comp);
+  });
+
+  it("CookieModal does not report success if saving fails", async () => {
+    const invoke = vi.fn().mockRejectedValue(new Error("Save failed"));
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.cookieModalOpen = true;
+    const target = document.createElement("div");
+    const comp = mount(CookieModal, { target });
+    flushSync();
+    Array.from(target.querySelectorAll("button")).find((b) => b.textContent?.trim() === "Apply")?.click();
+    await vi.waitFor(() => expect(uiStore.cookieModalOpen).toBe(false));
+    expect(toastStore.items.map((item) => item.variant)).toEqual(["error"]);
     unmount(comp);
   });
 
@@ -546,6 +573,8 @@ describe("Svelte 5 component rendering and user interactions", () => {
   });
 
   it("SettingsModal switches between all 4 tabs and persists updated settings", async () => {
+    settingsStore.data.cookie_source = { kind: "file", path: "cookies.txt" };
+    uiStore.applySettingsDefaults(settingsStore.data);
     let savedPayload: unknown = null;
     setApiTransport({
       async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -586,14 +615,17 @@ describe("Svelte 5 component rendering and user interactions", () => {
     flushSync();
     expect(target.textContent).toContain("Managed Binaries Folder");
 
-    // Save settings
+    Array.from(target.querySelectorAll("button")).find((b) => b.textContent?.includes("Reset Defaults"))?.click();
+    flushSync();
+    expect(uiStore.cookieSource.kind).toBe("file");
     const saveBtn = Array.from(target.querySelectorAll("button")).find(
       (b) => b.textContent?.trim() === "Save"
     );
     saveBtn?.click();
 
     await vi.waitFor(() => {
-      expect(savedPayload).not.toBeNull();
+      expect(savedPayload).toMatchObject({ cookie_source: { kind: "none" } });
+      expect(uiStore.cookieSource).toEqual({ kind: "none" });
       expect(uiStore.settingsOpen).toBe(false);
     });
 
@@ -602,6 +634,8 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it("App shell bootstraps, navigates across all 7 pages, and switches EN <-> TR live", async () => {
     const defaults = createDefaultSettings();
+    defaults.cookie_source = { kind: "browser", browser: "edge", profile: "Work" };
+    const saved = vi.fn();
     setNativeBridge({
       listenNativeFileDrop: async () => () => {},
     });
@@ -618,6 +652,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
           case "get_settings":
             return defaults as T;
           case "save_settings":
+            saved();
             return (args?.settings ?? defaults) as T;
           case "get_tools_status":
             return { managed_bin_dir: "C:/bin", all_available: true, tools: [] } as T;
@@ -676,7 +711,9 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
     await vi.waitFor(() => {
       expect(settingsStore.loaded).toBe(true);
+      expect(uiStore.cookieSource).toEqual(defaults.cookie_source);
     });
+    expect(saved).not.toHaveBeenCalled();
 
     const expectedPages: [string, string][] = [
       ["Download", "Media Downloader"],

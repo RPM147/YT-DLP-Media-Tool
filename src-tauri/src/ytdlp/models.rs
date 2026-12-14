@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::storage::db::HistoryEntry;
@@ -52,6 +54,8 @@ pub struct BrowserProfileStatus {
 /// Single media stream/format entry reported by `yt-dlp`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FormatOption {
+    #[serde(default, skip_serializing)]
+    pub http_headers: BTreeMap<String, String>,
     pub format_id: String,
     pub ext: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +108,8 @@ pub struct PlaylistEntry {
 /// Extracted metadata for a single media item or playlist.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoInfo {
+    #[serde(default, skip_serializing)]
+    pub http_headers: BTreeMap<String, String>,
     pub id: String,
     pub title: String,
     pub webpage_url: String,

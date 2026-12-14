@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -5,10 +6,93 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::process::{ProcessSpec, spawn_detached, spawn_detached_piped};
 use crate::ytdlp::args::validate_media_url;
+use crate::ytdlp::canonical_http_header;
 use crate::ytdlp::models::{CookieSource, FormatOption, VideoInfo};
 
 const DEFAULT_PLAYER_WINDOW_TITLE: &str = "RPM's Media Tool Player";
 const MAX_WINDOW_TITLE_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FfplayHttpHeaders {
+    pub user_agent: Option<String>,
+    pub referer: Option<String>,
+    pub cookie: Option<String>,
+}
+
+impl FfplayHttpHeaders {
+    pub fn is_empty(&self) -> bool {
+        self.user_agent.is_none() && self.referer.is_none() && self.cookie.is_none()
+    }
+
+    fn checked_value(raw: &str) -> AppResult<Option<String>> {
+        if raw.chars().any(char::is_control) {
+            return Err(AppError::Validation(
+                "HTTP header contains control characters".into(),
+            ));
+        }
+        let value = raw.trim();
+        Ok((!value.is_empty()).then(|| value.to_owned()))
+    }
+
+    fn insert(&mut self, key: &str, value: &str) -> AppResult<()> {
+        let field = match canonical_http_header(key) {
+            Some("User-Agent") => &mut self.user_agent,
+            Some("Referer") => &mut self.referer,
+            Some("Cookie") => &mut self.cookie,
+            _ => return Ok(()),
+        };
+        if let Some(clean) = Self::checked_value(value)? {
+            *field = Some(clean);
+        }
+        Ok(())
+    }
+
+    pub fn from_map(raw: &BTreeMap<String, String>) -> AppResult<Self> {
+        let mut headers = Self::default();
+        for (key, value) in raw {
+            headers.insert(key, value)?;
+        }
+        Ok(headers)
+    }
+
+    pub fn from_map_sanitized(raw: &BTreeMap<String, String>) -> Self {
+        let mut headers = Self::default();
+        for (key, value) in raw {
+            let _ = headers.insert(key, value);
+        }
+        headers
+    }
+
+    pub fn validate(&self) -> AppResult<Self> {
+        let clean =
+            |value: &Option<String>| Self::checked_value(value.as_deref().unwrap_or_default());
+        Ok(Self {
+            user_agent: clean(&self.user_agent)?,
+            referer: clean(&self.referer)?,
+            cookie: clean(&self.cookie)?,
+        })
+    }
+
+    pub fn merged(&self, overlay: &Self) -> Self {
+        Self {
+            user_agent: overlay
+                .user_agent
+                .as_ref()
+                .or(self.user_agent.as_ref())
+                .cloned(),
+            referer: overlay.referer.as_ref().or(self.referer.as_ref()).cloned(),
+            cookie: overlay.cookie.as_ref().or(self.cookie.as_ref()).cloned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedFfplayStreams {
+    pub video_url: Option<String>,
+    pub video_headers: FfplayHttpHeaders,
+    pub audio_url: Option<String>,
+    pub audio_headers: FfplayHttpHeaders,
+}
 
 /// Kind of stream resolved for the embedded HTML5 `<video>` / `<audio>` preview player.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,8 +172,15 @@ pub fn resolve_html5_preview(
     info: &VideoInfo,
     cookie_source: &CookieSource,
 ) -> PlayerPreviewResolution {
+    resolve_html5_preview_with_headers(info, cookie_source).0
+}
+
+pub fn resolve_html5_preview_with_headers(
+    info: &VideoInfo,
+    cookie_source: &CookieSource,
+) -> (PlayerPreviewResolution, ResolvedFfplayStreams) {
     if info.is_playlist {
-        return PlayerPreviewResolution {
+        let preview = PlayerPreviewResolution {
             title: info.title.clone(),
             webpage_url: info.webpage_url.clone(),
             thumbnail: info.thumbnail.clone(),
@@ -105,6 +196,7 @@ pub fn resolve_html5_preview(
                     .to_string(),
             ),
         };
+        return (preview, ResolvedFfplayStreams::default());
     }
 
     let mut best_progressive: Option<(u64, SelectedStream)> = None;
@@ -180,7 +272,7 @@ pub fn resolve_html5_preview(
         preview_stream = evaluate_top_level_stream_url(info, &direct_url);
     }
 
-    let (ffplay_stream_url, ffplay_audio_url) = select_best_ffplay_streams(info);
+    let streams = select_best_ffplay_streams_with_headers(info);
     let uses_cookies = !matches!(cookie_source, CookieSource::None);
 
     let (html5_compatible, recommend_ffplay, warning_code, warning_message) =
@@ -205,7 +297,7 @@ pub fn resolve_html5_preview(
             ),
             Some(_) => (true, false, None, None),
             None => {
-                let recommend = ffplay_stream_url.is_some();
+                let recommend = streams.video_url.is_some();
                 if any_split_format && any_playable_format {
                     (
                         false,
@@ -237,19 +329,20 @@ pub fn resolve_html5_preview(
             }
         };
 
-    PlayerPreviewResolution {
+    let preview = PlayerPreviewResolution {
         title: info.title.clone(),
         webpage_url: info.webpage_url.clone(),
         thumbnail: info.thumbnail.clone(),
         duration: info.duration,
         html5_compatible,
         preview_stream,
-        ffplay_stream_url,
-        ffplay_audio_url,
+        ffplay_stream_url: streams.video_url.clone(),
+        ffplay_audio_url: streams.audio_url.clone(),
         recommend_ffplay,
         warning_code,
         warning_message,
-    }
+    };
+    (preview, streams)
 }
 
 /// Selects the highest quality stream URL(s) suitable for external `ffplay` playback.
@@ -260,14 +353,19 @@ pub fn resolve_html5_preview(
 ///   returns `(Some(best_video), Some(best_audio))` so `ffmpeg` can remux both tracks live into
 ///   `ffplay` without losing audio.
 pub fn select_best_ffplay_streams(info: &VideoInfo) -> (Option<String>, Option<String>) {
+    let streams = select_best_ffplay_streams_with_headers(info);
+    (streams.video_url, streams.audio_url)
+}
+
+pub fn select_best_ffplay_streams_with_headers(info: &VideoInfo) -> ResolvedFfplayStreams {
     if info.is_playlist {
-        return (None, None);
+        return ResolvedFfplayStreams::default();
     }
 
-    let mut best_muxed: Option<(u64, String)> = None;
-    let mut best_video_only: Option<(u64, String)> = None;
-    let mut best_audio_only: Option<(u64, String)> = None;
-    let mut best_any: Option<(u64, String)> = None;
+    let mut best_muxed: Option<(u64, String, &FormatOption)> = None;
+    let mut best_video_only: Option<(u64, String, &FormatOption)> = None;
+    let mut best_audio_only: Option<(u64, String, &FormatOption)> = None;
+    let mut best_any: Option<(u64, String, &FormatOption)> = None;
 
     for fmt in &info.formats {
         if is_non_media_format(fmt) {
@@ -297,15 +395,15 @@ pub fn select_best_ffplay_streams(info: &VideoInfo) -> (Option<String>, Option<S
         let has_video = format_has_video(fmt);
         let has_audio = format_has_audio(fmt);
         if has_video && has_audio {
-            if best_muxed.as_ref().is_none_or(|(best, _)| score >= *best) {
-                best_muxed = Some((score, url.clone()));
+            if best_muxed.as_ref().is_none_or(|(best, ..)| score >= *best) {
+                best_muxed = Some((score, url.clone(), fmt));
             }
         } else if has_video && !has_audio {
             if best_video_only
                 .as_ref()
-                .is_none_or(|(best, _)| score >= *best)
+                .is_none_or(|(best, ..)| score >= *best)
             {
-                best_video_only = Some((score, url.clone()));
+                best_video_only = Some((score, url.clone(), fmt));
             }
         } else if !has_video && has_audio {
             let abr = fmt
@@ -325,29 +423,39 @@ pub fn select_best_ffplay_streams(info: &VideoInfo) -> (Option<String>, Option<S
                 .saturating_add(non_drc_bonus);
             if best_audio_only
                 .as_ref()
-                .is_none_or(|(best, _)| audio_score >= *best)
+                .is_none_or(|(best, ..)| audio_score >= *best)
             {
-                best_audio_only = Some((audio_score, url.clone()));
+                best_audio_only = Some((audio_score, url.clone(), fmt));
             }
         }
 
-        if best_any.as_ref().is_none_or(|(best, _)| score >= *best) {
-            best_any = Some((score, url));
+        if best_any.as_ref().is_none_or(|(best, ..)| score >= *best) {
+            best_any = Some((score, url, fmt));
         }
     }
 
-    if let Some((_, muxed)) = best_muxed {
-        return (Some(muxed), None);
+    let base = FfplayHttpHeaders::from_map_sanitized(&info.http_headers);
+    let effective =
+        |fmt: &FormatOption| base.merged(&FfplayHttpHeaders::from_map_sanitized(&fmt.http_headers));
+    let mut streams = ResolvedFfplayStreams::default();
+    if let Some((_, url, fmt)) = best_muxed {
+        streams.video_url = Some(url);
+        streams.video_headers = effective(fmt);
+    } else if let Some((_, url, fmt)) = best_video_only {
+        streams.video_url = Some(url);
+        streams.video_headers = effective(fmt);
+        if let Some((_, audio, audio_fmt)) = best_audio_only {
+            streams.audio_url = Some(audio);
+            streams.audio_headers = effective(audio_fmt);
+        }
+    } else if let Some(url) = valid_format_url(info.stream_url.as_deref()) {
+        streams.video_url = Some(url);
+        streams.video_headers = base;
+    } else if let Some((_, url, fmt)) = best_audio_only.or(best_any) {
+        streams.video_url = Some(url);
+        streams.video_headers = effective(fmt);
     }
-
-    if let Some((_, video)) = best_video_only {
-        return (Some(video), best_audio_only.map(|(_, a)| a));
-    }
-
-    let fallback = valid_format_url(info.stream_url.as_deref())
-        .or_else(|| best_audio_only.map(|(_, a)| a))
-        .or_else(|| best_any.map(|(_, u)| u));
-    (fallback, None)
+    streams
 }
 
 /// Selects the highest quality primary stream URL suitable for external `ffplay` playback.
@@ -373,12 +481,68 @@ fn push_http_reconnect_args(args: &mut Vec<String>) {
     ]);
 }
 
+fn push_http_header_args(args: &mut Vec<String>, headers: &FfplayHttpHeaders) {
+    if let Some(ua) = &headers.user_agent {
+        args.extend(["-user_agent".into(), ua.clone()]);
+    }
+    let mut header_block = String::new();
+    if let Some(cookie) = &headers.cookie {
+        header_block.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    if let Some(referer) = &headers.referer {
+        header_block.push_str(&format!("Referer: {referer}\r\n"));
+    }
+    if !header_block.is_empty() {
+        args.extend(["-headers".into(), header_block]);
+    }
+}
+
+fn push_input_args(
+    args: &mut Vec<String>,
+    target: String,
+    headers: Option<&FfplayHttpHeaders>,
+) -> AppResult<()> {
+    let validated = headers.map(FfplayHttpHeaders::validate).transpose()?;
+    if is_http_target(&target) {
+        push_http_reconnect_args(args);
+        if let Some(headers) = validated {
+            push_http_header_args(args, &headers);
+        }
+    }
+    args.extend(["-i".into(), target]);
+    Ok(())
+}
+
+fn redact_sensitive_ffplay_args(args: &[String]) -> Vec<String> {
+    let mut redacted = args.to_vec();
+    for (flag, value) in args.iter().zip(redacted.iter_mut().skip(1)) {
+        if flag == "-headers" {
+            *value = value
+                .split("\r\n")
+                .map(|line| {
+                    if line
+                        .split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                    {
+                        "Cookie: <redacted>"
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\r\n");
+        }
+    }
+    redacted
+}
+
 /// Builds a shell-free `ProcessSpec` to launch an external `ffplay` playback window.
 /// Accepts either a validated `http://`/`https://` stream URL or an existing local file path.
 pub fn build_ffplay_spec(
     ffplay_path: &Path,
     target: &str,
     window_title: Option<&str>,
+    http_headers: Option<&FfplayHttpHeaders>,
 ) -> AppResult<ProcessSpec> {
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
@@ -390,11 +554,7 @@ pub fn build_ffplay_spec(
         "-loglevel".to_string(),
         "warning".to_string(),
     ];
-    if is_http_target(&validated_target) {
-        push_http_reconnect_args(&mut args);
-    }
-    args.push("-i".to_string());
-    args.push(validated_target);
+    push_input_args(&mut args, validated_target, http_headers)?;
 
     Ok(ProcessSpec::new(ffplay_path).args(args).no_window(true))
 }
@@ -408,23 +568,16 @@ pub fn build_ffplay_split_specs(
     video_target: &str,
     audio_target: &str,
     window_title: Option<&str>,
+    video_headers: Option<&FfplayHttpHeaders>,
+    audio_headers: Option<&FfplayHttpHeaders>,
 ) -> AppResult<(ProcessSpec, ProcessSpec)> {
     let validated_video = validate_ffplay_target(video_target)?;
     let validated_audio = validate_ffplay_target(audio_target)?;
     let sanitized_title = sanitize_window_title(window_title);
 
     let mut ffmpeg_args = vec!["-v".to_string(), "error".to_string()];
-    if is_http_target(&validated_video) {
-        push_http_reconnect_args(&mut ffmpeg_args);
-    }
-    ffmpeg_args.push("-i".to_string());
-    ffmpeg_args.push(validated_video);
-
-    if is_http_target(&validated_audio) {
-        push_http_reconnect_args(&mut ffmpeg_args);
-    }
-    ffmpeg_args.push("-i".to_string());
-    ffmpeg_args.push(validated_audio);
+    push_input_args(&mut ffmpeg_args, validated_video, video_headers)?;
+    push_input_args(&mut ffmpeg_args, validated_audio, audio_headers)?;
 
     ffmpeg_args.extend([
         "-map".to_string(),
@@ -463,16 +616,22 @@ pub fn launch_ffplay(
     ffplay_path: &Path,
     target: &str,
     window_title: Option<&str>,
+    http_headers: Option<&FfplayHttpHeaders>,
 ) -> AppResult<FfplayLaunchResult> {
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
-    let spec = build_ffplay_spec(ffplay_path, &validated_target, Some(&sanitized_title))?;
+    let spec = build_ffplay_spec(
+        ffplay_path,
+        &validated_target,
+        Some(&sanitized_title),
+        http_headers,
+    )?;
     let pid = spawn_detached(&spec)?;
 
     Ok(FfplayLaunchResult {
         pid,
         program: spec.program.to_string_lossy().into_owned(),
-        args: spec.args,
+        args: redact_sensitive_ffplay_args(&spec.args),
         target: validated_target,
         audio_target: None,
         split_muxed: false,
@@ -488,6 +647,8 @@ pub fn launch_ffplay_split(
     video_target: &str,
     audio_target: &str,
     window_title: Option<&str>,
+    video_headers: Option<&FfplayHttpHeaders>,
+    audio_headers: Option<&FfplayHttpHeaders>,
 ) -> AppResult<FfplayLaunchResult> {
     let validated_video = validate_ffplay_target(video_target)?;
     let validated_audio = validate_ffplay_target(audio_target)?;
@@ -498,6 +659,8 @@ pub fn launch_ffplay_split(
         &validated_video,
         &validated_audio,
         Some(&sanitized_title),
+        video_headers,
+        audio_headers,
     )?;
     let pid = spawn_detached_piped(&ffmpeg_spec, &ffplay_spec)?;
 
@@ -901,6 +1064,7 @@ mod tests {
 
     fn base_video(formats: Vec<FormatOption>) -> VideoInfo {
         VideoInfo {
+            http_headers: BTreeMap::new(),
             id: "vid1".into(),
             title: "Sample Video".into(),
             webpage_url: "https://example.com/watch?v=vid1".into(),
@@ -932,6 +1096,7 @@ mod tests {
         url: &str,
     ) -> FormatOption {
         FormatOption {
+            http_headers: BTreeMap::new(),
             format_id: id.into(),
             ext: ext.into(),
             format_note: height.map(|h| format!("{h}p")),
@@ -1222,12 +1387,125 @@ mod tests {
     }
 
     #[test]
+    fn header_maps_and_specs_reject_control_characters_even_at_the_edges() {
+        let path = Path::new("ffplay.exe");
+        let url = "https://cdn.example/video";
+        for invalid in [
+            "\rvalue",
+            "value\n",
+            "bad\0value",
+            "x\r\nOther: x",
+            "a\u{85}b",
+        ] {
+            for key in ["CoOkie", "User-agent", "REFERER"] {
+                let raw = BTreeMap::from([(key.to_string(), invalid.to_string())]);
+                assert_eq!(
+                    FfplayHttpHeaders::from_map(&raw).unwrap_err().code(),
+                    "VALIDATION_ERROR"
+                );
+                assert!(FfplayHttpHeaders::from_map_sanitized(&raw).is_empty());
+            }
+            let bad = FfplayHttpHeaders {
+                cookie: Some(invalid.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                build_ffplay_spec(path, url, None, Some(&bad))
+                    .unwrap_err()
+                    .code(),
+                "VALIDATION_ERROR"
+            );
+            for (video, audio) in [(Some(&bad), None), (None, Some(&bad))] {
+                assert_eq!(
+                    build_ffplay_split_specs(path, path, url, url, None, video, audio)
+                        .unwrap_err()
+                        .code(),
+                    "VALIDATION_ERROR"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_http_input_has_one_header_block_and_only_ipc_args_are_redacted() {
+        let headers = FfplayHttpHeaders::from_map(&BTreeMap::from([
+            ("USER-agent".into(), " Test Agent ".into()),
+            ("cookie".into(), " sid=secret ".into()),
+            ("Referer".into(), " https://page.example/ ".into()),
+            ("Authorization".into(), "ignored\n".into()),
+            ("COOKIE".into(), " ".into()),
+        ]))
+        .unwrap();
+        let path = Path::new("ffplay.exe");
+        let url = "https://cdn.example/video";
+        let spec = build_ffplay_spec(path, url, None, Some(&headers)).unwrap();
+        let redacted = redact_sensitive_ffplay_args(&spec.args);
+        assert_eq!(
+            &spec.args[spec.args.len() - 6..],
+            [
+                "-user_agent",
+                "Test Agent",
+                "-headers",
+                "Cookie: sid=secret\r\nReferer: https://page.example/\r\n",
+                "-i",
+                url
+            ]
+        );
+        assert!(!spec.args.iter().any(|arg| arg == "-cookies"));
+        assert!(
+            redacted
+                .iter()
+                .any(|arg| arg == "Cookie: <redacted>\r\nReferer: https://page.example/\r\n")
+        );
+        assert!(!redacted.join(" ").contains("secret"));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let local = file.path().to_string_lossy();
+        let spec = build_ffplay_spec(path, &local, None, Some(&headers)).unwrap();
+        assert_eq!(
+            spec.args,
+            build_ffplay_spec(path, &local, None, None).unwrap().args
+        );
+        let (mixed, _) = build_ffplay_split_specs(
+            path,
+            path,
+            &local,
+            url,
+            None,
+            Some(&headers),
+            Some(&headers),
+        )
+        .unwrap();
+        assert_eq!(&mixed.args[..4], ["-v", "error", "-i", &local]);
+        assert_eq!(
+            mixed.args.iter().filter(|arg| *arg == "-headers").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn top_level_fallback_uses_base_headers_and_skips_invalid_values() {
+        let mut info = base_video(vec![]);
+        info.stream_url = Some("https://cdn.example/video.mp4".into());
+        info.http_headers = BTreeMap::from([
+            ("COOKIE".into(), " sid=base ".into()),
+            ("Referer".into(), "invalid\r".into()),
+        ]);
+        let streams = select_best_ffplay_streams_with_headers(&info);
+        assert_eq!(streams.video_url, info.stream_url);
+        assert_eq!(streams.video_headers.cookie.as_deref(), Some("sid=base"));
+        assert!(streams.video_headers.referer.is_none());
+        assert!(streams.audio_headers.is_empty());
+    }
+
+    #[test]
     fn build_ffplay_spec_validates_inputs_and_avoids_option_injection() {
         let ffplay = PathBuf::from("ffplay.exe");
         let spec = build_ffplay_spec(
             &ffplay,
             "https://cdn.example/video.mp4",
             Some("My\nVideo\tTitle"),
+            None,
         )
         .expect("valid spec");
 
@@ -1257,8 +1535,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let local_clip = dir.path().join("local.mp4");
         fs::write(&local_clip, b"mp4").expect("write clip");
-        let local_spec = build_ffplay_spec(&ffplay, &local_clip.to_string_lossy(), Some("Local"))
-            .expect("valid local spec");
+        let local_spec =
+            build_ffplay_spec(&ffplay, &local_clip.to_string_lossy(), Some("Local"), None)
+                .expect("valid local spec");
         assert!(
             !local_spec.args.iter().any(|a| a == "-reconnect"),
             "local files must not receive HTTP reconnect flags"
@@ -1272,8 +1551,8 @@ mod tests {
             "https://cdn.example/a\nb",
             "ftp://x/a.mp4",
         ] {
-            let err =
-                build_ffplay_spec(&ffplay, bad, None).expect_err(&format!("must reject '{bad}'"));
+            let err = build_ffplay_spec(&ffplay, bad, None, None)
+                .expect_err(&format!("must reject '{bad}'"));
             assert_eq!(err.code(), "VALIDATION_ERROR");
         }
     }
@@ -1313,7 +1592,7 @@ mod tests {
             p
         };
 
-        let launched = launch_ffplay(&stub, &media.to_string_lossy(), Some("Clip Title"))
+        let launched = launch_ffplay(&stub, &media.to_string_lossy(), Some("Clip Title"), None)
             .expect("launch local clip");
         assert!(launched.pid.is_some_and(|p| p > 0));
         assert_eq!(launched.window_title, "Clip Title");
@@ -1437,7 +1716,7 @@ mod tests {
         );
         std_audio.abr = Some(130.0);
 
-        let info = base_video(vec![
+        let mut info = base_video(vec![
             make_fmt(
                 "399",
                 "mp4",
@@ -1451,6 +1730,21 @@ mod tests {
             drc_audio,
         ]);
 
+        info.http_headers = BTreeMap::from([
+            ("User-Agent".into(), "Base".into()),
+            ("Cookie".into(), "sid=base".into()),
+            ("Referer".into(), "https://page.example/".into()),
+        ]);
+        info.formats[0]
+            .http_headers
+            .insert("Cookie".into(), "sid=video".into());
+        info.formats[1]
+            .http_headers
+            .insert("User-Agent".into(), "Audio".into());
+        info.formats[2]
+            .http_headers
+            .insert("Cookie".into(), "sid=unused".into());
+        let streams = select_best_ffplay_streams_with_headers(&info);
         let (v, a) = select_best_ffplay_streams(&info);
         assert_eq!(v.as_deref(), Some("https://cdn.example/1080_av1.mp4"));
         assert_eq!(a.as_deref(), Some("https://cdn.example/audio_std.m4a"));
@@ -1461,10 +1755,39 @@ mod tests {
             v.as_deref().unwrap(),
             a.as_deref().unwrap(),
             Some("4K\nSplit Title"),
+            Some(&streams.video_headers),
+            Some(&streams.audio_headers),
         )
         .expect("build split specs");
 
         assert_eq!(ffmpeg_spec.program, PathBuf::from("ffmpeg.exe"));
+        for (url, agent, block) in [
+            (
+                v.unwrap(),
+                "Base",
+                "Cookie: sid=video\r\nReferer: https://page.example/\r\n",
+            ),
+            (
+                a.unwrap(),
+                "Audio",
+                "Cookie: sid=base\r\nReferer: https://page.example/\r\n",
+            ),
+        ] {
+            assert!(
+                ffmpeg_spec
+                    .args
+                    .windows(6)
+                    .any(|w| w == ["-user_agent", agent, "-headers", block, "-i", &url])
+            );
+        }
+        assert_eq!(
+            ffmpeg_spec
+                .args
+                .iter()
+                .filter(|arg| *arg == "-reconnect")
+                .count(),
+            2
+        );
         assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-c", "copy"]));
         assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-f", "matroska"]));
         assert!(ffmpeg_spec.args.windows(2).any(|w| w == ["-map", "0:v:0"]));
@@ -1491,6 +1814,8 @@ mod tests {
             &PathBuf::from("ffmpeg.exe"),
             "https://cdn.example/v.mp4",
             "-malicious",
+            None,
+            None,
             None,
         )
         .expect_err("must reject leading dash audio target");

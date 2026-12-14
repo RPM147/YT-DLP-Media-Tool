@@ -60,7 +60,7 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 
 ## Kaynak koddan derleme
 
-Windows x64, npm ile Node.js 26, rustup, C++ ile masaüstü geliştirme bileşenini içeren Visual Studio 2022 Build Tools, Windows SDK ve WebView2 gerekir. `rust-toolchain.toml`, `stable-x86_64-pc-windows-msvc` araç zincirini seçer. İlk derlemede bağımlılıkları ve paketleme araçlarını indirmek için internet bağlantısı gerekir.
+Windows x64, npm ile Node.js 20+ (26 üzerinde test edildi), rustup, C++ ile masaüstü geliştirme bileşenini içeren Visual Studio 2022 Build Tools, Windows SDK ve WebView2 gerekir. Node.js 20 kullanıyorsanız Vite için en az 20.19 gerekir. Vitest için Node.js 22.12+ (22.x), 24.x veya 26+ gerekir. CI, Node.js 24 kullanır. `rust-toolchain.toml`, `stable-x86_64-pc-windows-msvc` araç zincirini seçer. İlk derlemede bağımlılıkları ve paketleme araçlarını indirmek için internet bağlantısı gerekir.
 
 ```powershell
 git clone https://github.com/RPM147/YT-DLP-Media-Tool.git

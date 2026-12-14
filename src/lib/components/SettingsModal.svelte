@@ -46,6 +46,7 @@
         const current = untrack(() => settingsStore.data);
         draft = {
           ...current,
+          cookie_source: { ...current.cookie_source },
           custom_tool_paths: { ...current.custom_tool_paths },
         };
         initializedForOpen = true;
@@ -101,6 +102,7 @@
   async function saveAll() {
     const saved = await settingsStore.save(draft);
     if (saved) {
+      uiStore.applySettingsDefaults(saved);
       downloadsStore.applySettingsDefaults(saved);
       transcriptsStore.applySettingsDefaults(saved);
       void toolsStore.refresh();

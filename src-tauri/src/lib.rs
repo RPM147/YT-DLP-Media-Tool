@@ -9,15 +9,20 @@ pub mod transcripts;
 pub mod tray;
 pub mod ytdlp;
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use serde::Serialize;
 use tauri::Manager;
 
 use crate::error::{AppError, AppResult};
-use crate::player::{FfplayLaunchResult, PlayerPreviewResolution, resolve_html5_preview};
+use crate::player::{
+    FfplayHttpHeaders, FfplayLaunchResult, PlayerPreviewResolution, ResolvedFfplayStreams,
+    resolve_html5_preview_with_headers,
+};
 use crate::queue::QueueManager;
 use crate::storage::db::{Database, HistoryEntry};
 use crate::storage::{
@@ -58,6 +63,52 @@ pub fn build_app_info() -> AppInfo {
     }
 }
 
+fn resolve_startup_paths_with<F>(
+    get_env: F,
+    default_data_dir: PathBuf,
+    default_home: PathBuf,
+) -> (PathBuf, Option<PathBuf>)
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let env_path = |key: &str| {
+        get_env(key)
+            .filter(|value| !value.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+    };
+    match env_path("RPMS_DATA_DIR") {
+        Some(dir) => (dir, env_path("RPMS_LEGACY_HOME")),
+        None => (default_data_dir, Some(default_home)),
+    }
+}
+
+#[derive(Default)]
+struct StreamHeaderCache {
+    entries: VecDeque<(String, FfplayHttpHeaders)>,
+}
+
+impl StreamHeaderCache {
+    const CAPACITY: usize = 32;
+
+    fn update(&mut self, url: &str, headers: &FfplayHttpHeaders) {
+        self.entries.retain(|(key, _)| key != url);
+        if headers.is_empty() {
+            return;
+        }
+        if self.entries.len() == Self::CAPACITY {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((url.to_owned(), headers.clone()));
+    }
+
+    fn get(&self, url: &str) -> Option<FfplayHttpHeaders> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key == url)
+            .map(|(_, headers)| headers.clone())
+    }
+}
+
 /// Shared application state managed by Tauri across all IPC commands.
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -66,6 +117,7 @@ pub struct AppState {
     pub db: Database,
     pub http_client: reqwest::Client,
     tool_install_lock: tokio::sync::Mutex<()>,
+    stream_headers: Mutex<StreamHeaderCache>,
     pub active_downloads: ActiveDownloads,
     os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     is_quitting: Arc<AtomicBool>,
@@ -112,6 +164,7 @@ impl AppState {
             db,
             http_client,
             tool_install_lock: tokio::sync::Mutex::new(()),
+            stream_headers: Mutex::default(),
             active_downloads,
             os_sink,
             is_quitting: Arc::new(AtomicBool::new(false)),
@@ -156,15 +209,11 @@ impl AppState {
     /// Initializes production application state under `%APPDATA%/RPMsMediaTool`
     /// Isolated runs skip legacy import unless a separate source is explicitly supplied.
     pub fn initialize_default() -> AppResult<Self> {
-        let env_path = |key: &str| {
-            std::env::var_os(key)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let (data_dir, legacy_home) = match env_path("RPMS_DATA_DIR") {
-            Some(dir) => (dir, env_path("RPMS_LEGACY_HOME")),
-            None => (default_app_data_dir(), Some(default_home_dir())),
-        };
+        let (data_dir, legacy_home) = resolve_startup_paths_with(
+            |key| std::env::var_os(key),
+            default_app_data_dir(),
+            default_home_dir(),
+        );
         Self::initialize(data_dir, legacy_home.as_deref())
     }
 
@@ -321,9 +370,34 @@ impl AppState {
         url: &str,
         cookie_source: Option<CookieSource>,
     ) -> AppResult<PlayerPreviewResolution> {
+        Ok(self
+            .resolve_preview_with_headers(url, cookie_source)
+            .await?
+            .0)
+    }
+
+    fn header_cache(&self) -> AppResult<MutexGuard<'_, StreamHeaderCache>> {
+        self.stream_headers
+            .lock()
+            .map_err(|_| AppError::Internal("Stream header cache lock poisoned".into()))
+    }
+
+    async fn resolve_preview_with_headers(
+        &self,
+        url: &str,
+        cookie_source: Option<CookieSource>,
+    ) -> AppResult<(PlayerPreviewResolution, ResolvedFfplayStreams)> {
         let cookies = cookie_source.unwrap_or_default();
         let info = self.get_info(url, Some(cookies.clone())).await?;
-        Ok(resolve_html5_preview(&info, &cookies))
+        let (preview, streams) = resolve_html5_preview_with_headers(&info, &cookies);
+        let mut cache = self.header_cache()?;
+        if let Some(url) = &streams.video_url {
+            cache.update(url, &streams.video_headers);
+        }
+        if let Some(url) = &streams.audio_url {
+            cache.update(url, &streams.audio_headers);
+        }
+        Ok((preview, streams))
     }
 
     pub async fn launch_ffplay(
@@ -337,47 +411,64 @@ impl AppState {
         let trimmed = target.trim();
         let config = self.tool_search_config()?;
         let ffplay_path = require_tool(ToolKind::Ffplay, &config)?;
-        let ffmpeg_path = require_tool(ToolKind::Ffmpeg, &config).ok();
         let explicit_audio = audio_url.map(str::trim).filter(|s| !s.is_empty());
-
-        if is_direct_stream || (!trimmed.is_empty() && Path::new(trimmed).is_file()) {
-            if let (Some(audio), Some(ffmpeg)) = (explicit_audio, ffmpeg_path.as_deref()) {
-                return player::launch_ffplay_split(
-                    &ffplay_path,
-                    ffmpeg,
-                    trimmed,
-                    audio,
-                    window_title,
-                );
-            }
-            return player::launch_ffplay(&ffplay_path, trimmed, window_title);
-        }
-
-        let preview = self.resolve_player_preview(trimmed, cookie_source).await?;
-        let stream_url = preview.ffplay_stream_url.ok_or_else(|| {
+        let local = !trimmed.is_empty() && Path::new(trimmed).is_file();
+        let (mut streams, preview) = if local || is_direct_stream {
+            let streams = ResolvedFfplayStreams {
+                video_url: Some(trimmed.to_owned()),
+                ..Default::default()
+            };
+            (streams, None)
+        } else {
+            let (preview, streams) = self
+                .resolve_preview_with_headers(trimmed, cookie_source)
+                .await?;
+            (streams, Some(preview))
+        };
+        let stream_url = streams.video_url.as_deref().ok_or_else(|| {
             AppError::Validation(
                 preview
-                    .warning_message
+                    .as_ref()
+                    .and_then(|p| p.warning_message.clone())
                     .unwrap_or_else(|| "No playable stream URL found for ffplay".to_string()),
             )
         })?;
-        let effective_title = window_title
+        if let Some(url) = explicit_audio {
+            streams.audio_url = Some(url.to_owned());
+        }
+        if !local && (is_direct_stream || explicit_audio.is_some()) {
+            let cache = self.header_cache()?;
+            if is_direct_stream {
+                streams.video_headers = cache.get(stream_url).unwrap_or_default();
+            }
+            if let Some(url) = explicit_audio {
+                streams.audio_headers = cache.get(url).unwrap_or_default();
+            }
+        }
+        let title = window_title
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or(Some(preview.title.as_str()));
-
-        let paired_audio = explicit_audio.or(preview.ffplay_audio_url.as_deref());
-        if let (Some(audio), Some(ffmpeg)) = (paired_audio, ffmpeg_path.as_deref()) {
+            .or_else(|| preview.as_ref().map(|p| p.title.as_str()));
+        if let Some(audio) = streams.audio_url.as_deref()
+            && let Ok(ffmpeg) = require_tool(ToolKind::Ffmpeg, &config)
+        {
             return player::launch_ffplay_split(
                 &ffplay_path,
-                ffmpeg,
-                &stream_url,
+                &ffmpeg,
+                stream_url,
                 audio,
-                effective_title,
+                title,
+                Some(&streams.video_headers),
+                Some(&streams.audio_headers),
             );
         }
 
-        player::launch_ffplay(&ffplay_path, &stream_url, effective_title)
+        player::launch_ffplay(
+            &ffplay_path,
+            stream_url,
+            title,
+            Some(&streams.video_headers),
+        )
     }
 }
 
@@ -489,12 +580,251 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn startup_paths_ignore_blank_overrides() {
+        let data = PathBuf::from("data");
+        let home = PathBuf::from("home");
+        for blank in ["", "  ", "\t\n"] {
+            let resolve = |dir: &str, legacy: &str| {
+                resolve_startup_paths_with(
+                    |name| Some(if name == "RPMS_DATA_DIR" { dir } else { legacy }.into()),
+                    data.clone(),
+                    home.clone(),
+                )
+            };
+            assert_eq!(resolve(blank, "other"), (data.clone(), Some(home.clone())));
+            assert_eq!(
+                resolve("isolated", blank),
+                (PathBuf::from("isolated"), None)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_imports_only_the_selected_legacy_settings_and_history() {
+        for (isolated, explicit_home) in
+            [(false, false), (true, false), (true, true), (false, true)]
+        {
+            let root = tempdir().unwrap();
+            let data = root.path().join("data");
+            let other_data = root.path().join("isolated");
+            let home = root.path().join("home");
+            let other_home = root.path().join("other");
+            for (dir, label) in [(&home, "default"), (&other_home, "custom")] {
+                fs::create_dir(dir).unwrap();
+                fs::write(
+                    dir.join(LEGACY_SETTINGS_FILENAME),
+                    serde_json::json!({"download_path": label}).to_string(),
+                )
+                .unwrap();
+                fs::write(
+                    dir.join(LEGACY_HISTORY_FILENAME),
+                    serde_json::json!([{"title": label, "url": "https://example.com/video"}])
+                        .to_string(),
+                )
+                .unwrap();
+            }
+            let (dir, legacy) = resolve_startup_paths_with(
+                |key| match key {
+                    "RPMS_DATA_DIR" if isolated => Some(other_data.clone().into_os_string()),
+                    "RPMS_LEGACY_HOME" if explicit_home => {
+                        Some(other_home.clone().into_os_string())
+                    }
+                    _ => None,
+                },
+                data.clone(),
+                home.clone(),
+            );
+            assert_eq!(dir, if isolated { other_data } else { data });
+            let expected = match (isolated, explicit_home) {
+                (false, _) => Some((home, "default")),
+                (true, true) => Some((other_home, "custom")),
+                (true, false) => None,
+            };
+            assert_eq!(legacy.as_ref(), expected.as_ref().map(|(path, _)| path));
+            let state = AppState::initialize(dir, legacy.as_deref()).unwrap();
+            let settings = state.get_settings().unwrap();
+            assert_eq!(settings.cookie_source, CookieSource::None);
+            let history = state.list_history(None, None).unwrap();
+            if let Some((_, label)) = expected {
+                assert_eq!(settings.download_path, label);
+                assert_eq!(history.len(), 1);
+                assert_eq!(history[0].title, label);
+            } else {
+                assert_eq!(settings, AppSettings::default());
+                assert!(history.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stream_header_cache_is_bounded_and_clears_stale_entries() {
+        let mut cache = StreamHeaderCache::default();
+        let headers = FfplayHttpHeaders {
+            cookie: Some("sid=a".into()),
+            ..Default::default()
+        };
+        for i in 0..=32 {
+            cache.update(&i.to_string(), &headers);
+        }
+        assert_eq!(cache.entries.len(), 32);
+        assert_eq!(cache.get("0"), None);
+        assert_eq!(cache.get("1"), Some(headers));
+        cache.update("1", &FfplayHttpHeaders::default());
+        assert_eq!(cache.get("1"), None);
+    }
+
+    #[test]
     fn app_info_has_expected_metadata() {
         let info = build_app_info();
         assert_eq!(info.name, "RPM's Media Tool");
         assert_eq!(info.version, "3.0.0");
         assert_eq!(info.app_id, "rpms.mediatool.downloader.3.0");
         assert!(!info.platform.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_and_page_launch_forward_private_headers_to_native_player_inputs() {
+        // Batch files cannot faithfully receive CRLF-delimited arguments on Windows.
+        let work = tempdir().unwrap();
+        let stub = work
+            .path()
+            .join(format!("player_stub{}", std::env::consts::EXE_SUFFIX));
+        let status = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/player_stub.rs"
+            ))
+            .arg("-o")
+            .arg(&stub)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let state = AppState::initialize(work.path().join("data"), None).unwrap();
+        let mut settings = state.get_settings().unwrap();
+        for tool in [ToolKind::YtDlp, ToolKind::Ffplay, ToolKind::Ffmpeg] {
+            settings
+                .custom_tool_paths
+                .insert(tool, stub.to_string_lossy().into_owned());
+        }
+        state.save_settings(settings).unwrap();
+
+        async fn read_record(stub: &Path) -> String {
+            let log = stub.with_extension("log");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !log.is_file() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("native player did not write argv");
+            let record = fs::read_to_string(&log).unwrap();
+            fs::remove_file(log).unwrap();
+            record
+        }
+
+        let page = "https://example.com/page";
+        let video = "https://cdn.example/video";
+        let audio = "https://cdn.example/audio";
+        let video_block = "Cookie: sid=video&x=y\r\nReferer: https://example.com/page\r\n";
+        let audio_block = "Cookie: sid=base\r\nReferer: https://example.com/audio\r\n";
+        for split in [false, true] {
+            let mut formats = vec![serde_json::json!({
+                "format_id": "v", "ext": "mp4", "url": video, "vcodec": "avc1",
+                "acodec": if split { "none" } else { "mp4a" },
+                "http_headers": { "Cookie": "sid=video&x=y" }
+            })];
+            if split {
+                formats.push(serde_json::json!({
+                    "format_id": "a", "url": audio, "vcodec": "none", "acodec": "mp4a",
+                    "http_headers": { "User-Agent": "Audio Agent", "Referer": "https://example.com/audio" }
+                }));
+            }
+            let info = serde_json::json!({
+                "title": "Page", "webpage_url": page, "formats": formats,
+                "http_headers": { "cookie": "sid=base", "referer": page, "user-agent": "Base Agent" }
+            });
+            fs::write(stub.with_extension("json"), info.to_string()).unwrap();
+            let preview = state.resolve_player_preview(page, None).await.unwrap();
+            assert_eq!(preview.ffplay_stream_url.as_deref(), Some(video));
+            assert_eq!(preview.ffplay_audio_url.as_deref(), split.then_some(audio));
+            assert!(!serde_json::to_string(&preview).unwrap().contains("sid="));
+
+            for direct in [true, false] {
+                let target = if direct { video } else { page };
+                let paired = if direct {
+                    preview.ffplay_audio_url.as_deref()
+                } else {
+                    None
+                };
+                let launched = state
+                    .launch_ffplay(target, None, None, direct, paired)
+                    .await
+                    .unwrap();
+                assert_eq!(launched.split_muxed, split);
+                assert!(!serde_json::to_string(&launched).unwrap().contains("sid="));
+                let record = read_record(&stub).await;
+                let inputs = if split {
+                    let (consumer, producer) = record.split_once("\0\0").unwrap();
+                    assert!(consumer.ends_with("-i\0pipe:0"));
+                    assert!(!consumer.contains("Agent") && !consumer.contains("-headers"));
+                    assert!(producer.contains(&format!(
+                        "-user_agent\0Audio Agent\0-headers\0{audio_block}\0-i\0{audio}"
+                    )));
+                    producer
+                } else {
+                    assert!(launched.args.iter().any(
+                        |s| s == "Cookie: <redacted>\r\nReferer: https://example.com/page\r\n"
+                    ));
+                    &record
+                };
+                assert!(inputs.contains(&format!(
+                    "-user_agent\0Base Agent\0-headers\0{video_block}\0-i\0{video}"
+                )));
+            }
+        }
+
+        // An explicit audio URL must never inherit a different track's credentials.
+        let other = "https://cdn.example/other";
+        state
+            .launch_ffplay(page, None, None, false, Some(other))
+            .await
+            .unwrap();
+        let record = read_record(&stub).await;
+        assert!(record.ends_with("pipe:1"));
+        assert!(record.contains(&format!("-i\0{other}")));
+        assert!(!record.contains("sid=base"));
+
+        // A previously resolved override uses its own headers, not the page's paired audio.
+        let page_info = fs::read(stub.with_extension("json")).unwrap();
+        fs::write(
+            stub.with_extension("json"),
+            serde_json::json!({"url": other, "http_headers": {"Cookie": "sid=other"}}).to_string(),
+        )
+        .unwrap();
+        state.resolve_player_preview(page, None).await.unwrap();
+        fs::write(stub.with_extension("json"), page_info).unwrap();
+        state
+            .launch_ffplay(page, None, None, false, Some(other))
+            .await
+            .unwrap();
+        let record = read_record(&stub).await;
+        assert!(record.contains(&format!("-headers\0Cookie: sid=other\r\n\0-i\0{other}")));
+        assert!(!record.contains("sid=base"));
+
+        // The same URL may later be resolved without authentication.
+        fs::write(
+            stub.with_extension("json"),
+            serde_json::json!({"url": video}).to_string(),
+        )
+        .unwrap();
+        state.resolve_player_preview(page, None).await.unwrap();
+        state
+            .launch_ffplay(video, None, None, true, None)
+            .await
+            .unwrap();
+        let record = read_record(&stub).await;
+        assert!(!record.contains("-headers") && !record.contains("-user_agent"));
     }
 
     #[tokio::test]

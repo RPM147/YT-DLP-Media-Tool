@@ -47,7 +47,16 @@ class SettingsStore {
     return themeSignal.revision;
   }
 
-  async load(): Promise<AppSettings> {
+  private loadPromise: Promise<AppSettings> | null = null;
+
+  load(): Promise<AppSettings> {
+    this.loadPromise ??= this.loadSettings().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
+  }
+
+  private async loadSettings(): Promise<AppSettings> {
     if (!isTauriRuntime()) {
       this.applyVisuals(this.data);
       this.loaded = true;
@@ -78,7 +87,13 @@ class SettingsStore {
     try {
       let persisted: AppSettings;
       if (isTauriRuntime()) {
-        persisted = await saveSettings(next);
+        const saved = await saveSettings(next);
+        persisted = {
+          ...next,
+          ...saved,
+          custom_tool_paths: saved?.custom_tool_paths ?? next.custom_tool_paths,
+          cookie_source: saved?.cookie_source ?? next.cookie_source,
+        };
       } else {
         persisted = {
           ...next,
@@ -108,6 +123,7 @@ class SettingsStore {
     patch: Partial<AppSettings>,
     options?: { silent?: boolean }
   ): Promise<AppSettings | null> {
+    if (this.loadPromise) await this.loadPromise;
     const merged: AppSettings = {
       ...this.data,
       ...patch,

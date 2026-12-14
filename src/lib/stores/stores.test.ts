@@ -113,6 +113,41 @@ describe("Svelte 5 Runes stores", () => {
     expect(uiStore.playlistModal).toBeNull();
   });
 
+  it("waits for startup before saving a cloned cookie selection and merges partial responses", async () => {
+    let resolveLoad!: (settings: AppSettings) => void;
+    const invoke = vi.fn()
+      .mockReturnValueOnce(new Promise<AppSettings>((resolve) => { resolveLoad = resolve; }))
+      .mockResolvedValueOnce({ max_history: 30 })
+      .mockResolvedValueOnce({});
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+
+    const loaded = settingsStore.load().then((settings) => uiStore.applySettingsDefaults(settings));
+    const source = { kind: "file" as const, path: "cookies.txt" };
+    const saving = uiStore.setCookieSource(source);
+    source.path = "changed.txt";
+    expect(uiStore.cookieLabel).toBe("cookies.txt");
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const settings = {
+      ...createDefaultSettings(),
+      download_path: "D:/Videos",
+      custom_tool_paths: { ffmpeg: "D:/Tools/ffmpeg.exe" },
+    };
+    resolveLoad(settings);
+    await loaded;
+    expect(await saving).toBe(true);
+    const expected = { ...settings, cookie_source: { kind: "file", path: "cookies.txt" } };
+    expect(invoke).toHaveBeenCalledWith("save_settings", { settings: expected });
+    expect(uiStore.cookieSource).toEqual(expected.cookie_source);
+    expect(settingsStore.data).toEqual({ ...expected, max_history: 30 });
+
+    await settingsStore.updatePartial({ language: "tr" });
+    expect(settingsStore.data).toEqual({ ...expected, max_history: 30, language: "tr" });
+    uiStore.applySettingsDefaults(settingsStore.data);
+    expect(uiStore.cookieSource).not.toBe(settingsStore.data.cookie_source);
+    expect(await uiStore.setCookieSource({ kind: "none" }, { persist: false })).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
   it("settingsStore loads, saves, syncs theme/accent tokens and EN/TR language", async () => {
     const backendSettings: AppSettings = {
       ...createDefaultSettings(),
@@ -258,7 +293,7 @@ describe("Svelte 5 Runes stores", () => {
       isRuntimeAvailable: () => true,
     });
 
-    uiStore.setCookieSource({ kind: "browser", browser: "chrome" });
+    await uiStore.setCookieSource({ kind: "browser", browser: "chrome" }, { persist: false });
     downloadsStore.setUrl("https://example.com/v");
 
     // Attempt 1 fails with COOKIE_DB_LOCKED and opens CookieLockedModal with retry callback
@@ -604,7 +639,7 @@ describe("Svelte 5 Runes stores", () => {
       isRuntimeAvailable: () => true,
     });
 
-    uiStore.setCookieSource({ kind: "browser", browser: "chrome" });
+    await uiStore.setCookieSource({ kind: "browser", browser: "chrome" }, { persist: false });
     transcriptsStore.request.output_dir = "C:/Transcripts";
     transcriptsStore.request.url = "https://youtube.com/@c1";
 

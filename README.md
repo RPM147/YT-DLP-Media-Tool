@@ -60,7 +60,7 @@ For an isolated run, set `RPMS_DATA_DIR` to a fresh folder before starting the e
 
 ## Build from source
 
-Use Windows x64, Node.js 26 with npm, rustup, Visual Studio 2022 Build Tools with Desktop development with C++ and a Windows SDK, and WebView2. `rust-toolchain.toml` selects `stable-x86_64-pc-windows-msvc`. The first build needs network access for dependencies and packaging tools.
+Use Windows x64, Node.js 20+ (tested on 26) with npm, rustup, Visual Studio 2022 Build Tools with Desktop development with C++ and a Windows SDK, and WebView2. For Node.js 20, Vite requires at least 20.19. Vitest requires Node.js 22.12+ (22.x), 24.x, or 26+. CI uses Node.js 24. `rust-toolchain.toml` selects `stable-x86_64-pc-windows-msvc`. The first build needs network access for dependencies and packaging tools.
 
 ```powershell
 git clone https://github.com/RPM147/YT-DLP-Media-Tool.git

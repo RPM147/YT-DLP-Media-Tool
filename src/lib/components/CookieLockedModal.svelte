@@ -15,8 +15,9 @@
 
   async function handleRetryWithoutCookies() {
     const callback = locked?.onRetry;
-    uiStore.setCookieSource({ kind: "none" });
+    const saving = uiStore.setCookieSource({ kind: "none" });
     uiStore.closeCookieLocked();
+    await saving;
     if (callback) {
       await callback({ withoutCookies: true });
     }

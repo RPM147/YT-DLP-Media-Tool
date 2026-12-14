@@ -3,7 +3,7 @@ pub mod cookies;
 pub mod models;
 pub mod progress;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -333,12 +333,39 @@ fn resolve_entry_url(obj: &serde_json::Map<String, Value>, id: &str) -> String {
     }
 }
 
+pub(crate) fn canonical_http_header(name: &str) -> Option<&'static str> {
+    ["Cookie", "Referer", "User-Agent"]
+        .into_iter()
+        .find(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+fn extract_allowlisted_http_headers(
+    obj: &serde_json::Map<String, Value>,
+) -> BTreeMap<String, String> {
+    let Some(headers) = obj.get("http_headers").and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let key = canonical_http_header(name)?;
+            let raw = value.as_str()?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || raw.chars().any(char::is_control) {
+                return None;
+            }
+            Some((key.to_owned(), trimmed.to_owned()))
+        })
+        .collect()
+}
+
 fn parse_format_option(val: &Value) -> Option<FormatOption> {
     let obj = val.as_object()?;
     let format_id = read_str(obj, "format_id")?;
     let ext = read_str(obj, "ext").unwrap_or_default();
 
     Some(FormatOption {
+        http_headers: extract_allowlisted_http_headers(obj),
         format_id,
         ext,
         format_note: read_str(obj, "format_note"),
@@ -435,6 +462,7 @@ pub fn parse_video_info_json(raw: &str) -> AppResult<VideoInfo> {
     };
 
     Ok(VideoInfo {
+        http_headers: extract_allowlisted_http_headers(obj),
         id,
         title,
         webpage_url,
@@ -1025,6 +1053,49 @@ mod tests {
     use super::*;
     use crate::ytdlp::models::PostProcessStage;
     use tempfile::tempdir;
+
+    #[test]
+    fn parses_only_safe_http_headers_and_never_serializes_them_to_ipc() {
+        let info = parse_video_info_json(
+            r#"{
+            "http_headers": {
+                "coOKIE": "  sid=base  ", "refERer": " https://page.example/ ",
+                "USER-AGENT": " Agent ", "Authorization": "secret", "X-Cookie": "no"
+            },
+            "formats": [
+                {"format_id":"1", "http_headers": {
+                    "cookie":"sid=override", "Referer":"bad\r\nX-Injected: true",
+                    "User-Agent":"\u0000bad", "Accept":"ignored"
+                }},
+                {"format_id":"2", "http_headers": {
+                    "Cookie":"x\n", "Referer":"  ", "User-Agent": 1
+                }},
+                {"format_id":"3","http_headers":false}
+            ]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            info.http_headers,
+            BTreeMap::from([
+                ("Cookie".into(), "sid=base".into()),
+                ("Referer".into(), "https://page.example/".into()),
+                ("User-Agent".into(), "Agent".into()),
+            ])
+        );
+        assert_eq!(
+            info.formats[0].http_headers,
+            BTreeMap::from([("Cookie".into(), "sid=override".into())])
+        );
+        assert!(info.formats[1].http_headers.is_empty());
+        assert!(info.formats[2].http_headers.is_empty());
+        let serialized = serde_json::to_string(&info).unwrap();
+        assert!(!serialized.contains("http_headers"));
+        assert!(!serialized.contains("sid="));
+        let decoded: VideoInfo = serde_json::from_str(&serialized).unwrap();
+        assert!(decoded.http_headers.is_empty());
+        assert!(decoded.formats[0].http_headers.is_empty());
+    }
 
     #[test]
     fn parses_single_video_info_json_with_formats_and_metadata() {

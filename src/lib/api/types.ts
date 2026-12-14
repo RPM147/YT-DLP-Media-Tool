@@ -139,6 +139,7 @@ export interface AppSettings {
   max_concurrent_downloads: number;
   minimize_to_tray: boolean;
   notify_on_complete: boolean;
+  cookie_source: CookieSource;
   custom_tool_paths: Partial<Record<ToolKind, string>>;
 }
 
@@ -832,6 +833,7 @@ export function createDefaultSettings(): AppSettings {
     max_concurrent_downloads: 2,
     minimize_to_tray: false,
     notify_on_complete: true,
+    cookie_source: { kind: "none" },
     custom_tool_paths: {},
   };
 }

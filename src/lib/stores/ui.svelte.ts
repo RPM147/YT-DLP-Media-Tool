@@ -6,12 +6,14 @@ import {
   parseAppError,
   revealInFolder,
   type AppInfo,
+  type AppSettings,
   type BrowserProfileStatus,
   type CookieSource,
   type PlaylistEntry,
 } from "../api";
 import { t } from "../i18n/index.svelte";
 import { logsStore } from "./logs.svelte";
+import { settingsStore } from "./settings.svelte";
 import { toastStore } from "./toast.svelte";
 
 export type PageId =
@@ -37,6 +39,10 @@ export interface PlaylistModalState {
   entries: PlaylistEntry[];
   loading: boolean;
   error: string | null;
+}
+
+function cloneCookieSource(source: CookieSource): CookieSource {
+  return { ...source };
 }
 
 class UiStore {
@@ -104,13 +110,38 @@ class UiStore {
     this.cookieModalOpen = false;
   }
 
-  setCookieSource(source: CookieSource): void {
-    this.cookieSource = source;
+  private pendingCookieSave: CookieSource | null = null;
+
+  applySettingsDefaults(settings: Pick<AppSettings, "cookie_source">): void {
+    // Startup hydration must not undo a selection made while settings were loading.
+    if (!this.pendingCookieSave) {
+      this.cookieSource = cloneCookieSource(settings.cookie_source ?? { kind: "none" });
+    }
+  }
+
+  async setCookieSource(source: CookieSource, options?: { persist?: boolean }): Promise<boolean> {
+    this.cookieSource = cloneCookieSource(source);
     logsStore.append(
       "app",
       "info",
       `Cookie source updated: ${source.kind === "none" ? "none" : this.cookieLabel}`
     );
+    if (options?.persist === false) return true;
+
+    const selected = cloneCookieSource(source);
+    this.pendingCookieSave = selected;
+    try {
+      const saved = await settingsStore.updatePartial(
+        { cookie_source: selected },
+        { silent: true }
+      );
+      if (saved && this.pendingCookieSave === selected) {
+        this.cookieSource = cloneCookieSource(saved.cookie_source ?? selected);
+      }
+      return Boolean(saved);
+    } finally {
+      if (this.pendingCookieSave === selected) this.pendingCookieSave = null;
+    }
   }
 
   openCookieLocked(state: CookieLockedModalState): void {
@@ -232,6 +263,7 @@ class UiStore {
   }
 
   reset(): void {
+    this.pendingCookieSave = null;
     this.activePage = "download";
     this.appInfo = null;
     this.isTauri = false;
