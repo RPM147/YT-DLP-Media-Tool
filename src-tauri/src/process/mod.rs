@@ -573,11 +573,43 @@ pub fn spawn_detached_piped(
 mod tests {
     use super::*;
     use crate::process::job_object::is_process_alive;
-    use std::sync::Arc;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, OnceLock};
 
-    async fn wait_until_dead(pid: u32, max_wait: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + max_wait;
+    const POLL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn process_stub_exe() -> &'static Path {
+        static STUB: OnceLock<PathBuf> = OnceLock::new();
+        STUB.get_or_init(|| {
+            // Each test binary owns a fresh directory, even if the OS reuses a PID.
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("rpms-process-{}-", std::process::id()))
+                .tempdir()
+                .expect("create process stub directory");
+            let exe = dir
+                .path()
+                .join(format!("process_stub{}", std::env::consts::EXE_SUFFIX));
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .args(["--edition=2024", "-C", "debuginfo=0"])
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/process_stub.rs"
+                ))
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("run rustc for process stub");
+            assert!(status.success(), "failed to compile process stub: {status}");
+            // The executable must outlive the test that initialized the OnceLock.
+            let _ = dir.keep();
+            exe
+        })
+    }
+
+    async fn wait_until_dead(pid: u32) -> bool {
+        let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
             if !is_process_alive(pid) {
                 return true;
@@ -587,53 +619,13 @@ mod tests {
         !is_process_alive(pid)
     }
 
-    #[cfg(windows)]
     fn build_tree_spawner_spec() -> ProcessSpec {
-        // Starts a real child powershell.exe which spawns a real grandchild powershell.exe,
-        // reports both PIDs on stdout, and waits for 60 seconds.
-        let script = r#"
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = 'powershell.exe'
-$psi.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
-$psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
-$child = [System.Diagnostics.Process]::Start($psi)
-[Console]::Out.WriteLine("PARENT_PID=$PID")
-[Console]::Out.WriteLine("GRANDCHILD_PID=$($child.Id)")
-[Console]::Out.Flush()
-Start-Sleep -Seconds 60
-"#;
-        ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-    }
-
-    #[cfg(unix)]
-    fn build_tree_spawner_spec() -> ProcessSpec {
-        let script = r#"
-sleep 60 &
-GC=$!
-echo "PARENT_PID=$$"
-echo "GRANDCHILD_PID=$GC"
-wait
-"#;
-        ProcessSpec::new("sh").args(["-c", script])
+        ProcessSpec::new(process_stub_exe()).args(["tree"])
     }
 
     #[tokio::test]
     async fn streams_stdout_and_stderr_lines_without_shell() {
-        #[cfg(windows)]
-        let spec = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::Out.WriteLine('hello-out'); [Console]::Error.WriteLine('hello-err')",
-        ]);
-        #[cfg(unix)]
-        let spec = ProcessSpec::new("sh").args(["-c", "echo hello-out; echo hello-err >&2"]);
+        let spec = ProcessSpec::new(process_stub_exe()).args(["echo-both"]);
 
         let mut streamed = Vec::new();
         let output = run_command_streaming(&spec, None, |line| streamed.push(line))
@@ -700,11 +692,11 @@ wait
         assert!(gc_pid > 0, "expected grandchild PID to be captured");
 
         assert!(
-            wait_until_dead(p_pid, Duration::from_secs(3)).await,
+            wait_until_dead(p_pid).await,
             "parent process {p_pid} was still alive after cancellation"
         );
         assert!(
-            wait_until_dead(gc_pid, Duration::from_secs(3)).await,
+            wait_until_dead(gc_pid).await,
             "grandchild process {gc_pid} survived cancellation"
         );
     }
@@ -720,7 +712,7 @@ wait
         let mut grandchild_pid = 0u32;
         let mut line = String::new();
 
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(POLL_TIMEOUT, async {
             while parent_pid == 0 || grandchild_pid == 0 {
                 line.clear();
                 let n = reader.read_line(&mut line).await.expect("read line");
@@ -744,11 +736,11 @@ wait
         drop(managed);
 
         assert!(
-            wait_until_dead(parent_pid, Duration::from_secs(3)).await,
+            wait_until_dead(parent_pid).await,
             "parent process {parent_pid} survived RAII drop"
         );
         assert!(
-            wait_until_dead(grandchild_pid, Duration::from_secs(3)).await,
+            wait_until_dead(grandchild_pid).await,
             "grandchild process {grandchild_pid} survived RAII drop"
         );
     }
@@ -775,15 +767,7 @@ wait
 
     #[tokio::test]
     async fn nonzero_exit_code_is_reported_accurately() {
-        #[cfg(windows)]
-        let spec = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "exit 42",
-        ]);
-        #[cfg(unix)]
-        let spec = ProcessSpec::new("sh").args(["-c", "exit 42"]);
+        let spec = ProcessSpec::new(process_stub_exe()).args(["exit", "42"]);
 
         let output = run_command_capture(&spec, None)
             .await
@@ -799,8 +783,7 @@ wait
         let p_cb = Arc::clone(&parent_pid);
         let gc_cb = Arc::clone(&grandchild_pid);
 
-        // Give the script enough time to print PIDs (~1s), then trigger timeout at 3.5s.
-        let spec = build_tree_spawner_spec().timeout(Duration::from_millis(3500));
+        let spec = build_tree_spawner_spec().timeout(Duration::from_secs(2));
 
         let err = run_command_streaming(&spec, None, move |item| {
             if let Some(raw) = item.line.trim().strip_prefix("PARENT_PID=")
@@ -831,11 +814,11 @@ wait
             "expected grandchild PID before timeout so tree termination is actually verified"
         );
         assert!(
-            wait_until_dead(p_pid, Duration::from_secs(3)).await,
+            wait_until_dead(p_pid).await,
             "parent {p_pid} survived timeout"
         );
         assert!(
-            wait_until_dead(gc_pid, Duration::from_secs(3)).await,
+            wait_until_dead(gc_pid).await,
             "grandchild {gc_pid} survived timeout"
         );
     }
@@ -869,26 +852,13 @@ wait
 
     #[tokio::test]
     async fn lossy_utf8_output_does_not_abort_stream() {
-        #[cfg(windows)]
-        let spec = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$s = [Console]::OpenStandardOutput(); $b = [byte[]](0x61, 0xFF, 0xFE, 0x62, 0x0A); $s.Write($b, 0, $b.Length); $s.Flush()",
-        ]);
-        #[cfg(unix)]
-        let spec = ProcessSpec::new("sh").args(["-c", "printf 'a\\377\\376b\\n'"]);
+        let spec = ProcessSpec::new(process_stub_exe()).args(["lossy-utf8"]);
 
         let output = run_command_capture(&spec, None)
             .await
             .expect("non-UTF8 bytes must decode lossily");
         assert!(output.success);
-        assert!(
-            output
-                .stdout
-                .iter()
-                .any(|line| line.starts_with('a') && line.ends_with('b'))
-        );
+        assert_eq!(output.stdout, ["a\u{fffd}\u{fffd}b"]);
     }
 
     #[tokio::test]
@@ -900,31 +870,23 @@ wait
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("detached_ok.txt");
 
-        #[cfg(windows)]
-        let spec = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("Set-Content -Path '{}' -Value 'ok'", marker.display()),
+        let spec = ProcessSpec::new(process_stub_exe()).args([
+            "write-marker",
+            marker.to_str().unwrap(),
+            "ok",
         ]);
-        #[cfg(unix)]
-        let spec =
-            ProcessSpec::new("sh").args(["-c", &format!("printf ok > '{}'", marker.display())]);
 
         let pid = spawn_detached(&spec).expect("spawn detached succeeds");
         assert!(pid.is_some_and(|p| p > 0));
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
             if marker.is_file() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(
-            marker.is_file(),
-            "detached process should run to completion"
-        );
+        assert_eq!(std::fs::read_to_string(&marker).expect("read marker"), "ok");
     }
 
     #[test]
@@ -932,44 +894,26 @@ wait
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("detached_sync_ok.txt");
 
-        #[cfg(windows)]
-        let spec = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!("Set-Content -Path '{}' -Value 'ok'", marker.display()),
+        let spec = ProcessSpec::new(process_stub_exe()).args([
+            "write-marker",
+            marker.to_str().unwrap(),
+            "ok",
         ]);
-        #[cfg(unix)]
-        let spec =
-            ProcessSpec::new("sh").args(["-c", &format!("printf ok > '{}'", marker.display())]);
 
         let pid = spawn_detached(&spec).expect("spawn detached outside tokio succeeds");
         assert!(pid.is_some_and(|p| p > 0));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + POLL_TIMEOUT;
         while std::time::Instant::now() < deadline && !marker.is_file() {
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(
-            marker.is_file(),
-            "detached sync process should run to completion"
-        );
+        assert_eq!(std::fs::read_to_string(&marker).expect("read marker"), "ok");
     }
 
     #[tokio::test]
     async fn streaming_with_max_captured_lines_bounds_memory_while_delivering_all_lines() {
-        #[cfg(windows)]
-        let spec = ProcessSpec::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "1..25 | ForEach-Object { [Console]::Out.WriteLine(\"line-$_\") }",
-            ])
-            .max_captured_lines(5);
-        #[cfg(unix)]
-        let spec = ProcessSpec::new("sh")
-            .args(["-c", "for i in $(seq 1 25); do echo \"line-$i\"; done"])
+        let spec = ProcessSpec::new(process_stub_exe())
+            .args(["burst", "25"])
             .max_captured_lines(5);
 
         let mut streamed_count = 0usize;
@@ -1003,52 +947,17 @@ wait
         let received_file = dir.path().join("piped.txt");
         let producer_pid_file = dir.path().join("producer_pid.txt");
 
-        // Producer writes its PID to a file, streams a greeting on stdout, then sleeps 60s.
-        // Consumer reads one line from stdin, saves it to received_file, and exits immediately.
-        #[cfg(windows)]
-        let producer = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "Set-Content -Path '{}' -Value $PID; [Console]::Out.WriteLine('split-mux-ok'); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
-                producer_pid_file.display()
-            ),
-        ]);
-        #[cfg(unix)]
-        let producer = ProcessSpec::new("sh").args([
-            "-c",
-            &format!(
-                "echo $$ > '{}'; echo 'split-mux-ok'; sleep 60",
-                producer_pid_file.display()
-            ),
-        ]);
-
-        #[cfg(windows)]
-        let consumer = ProcessSpec::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &format!(
-                "$line = [Console]::In.ReadLine(); Set-Content -Path '{}' -Value $line",
-                received_file.display()
-            ),
-        ]);
-        #[cfg(unix)]
-        let consumer = ProcessSpec::new("sh").args([
-            "-c",
-            &format!(
-                "read line; printf '%s\\n' \"$line\" > '{}'",
-                received_file.display()
-            ),
-        ]);
+        let producer = ProcessSpec::new(process_stub_exe())
+            .args(["pipe-producer", producer_pid_file.to_str().unwrap()]);
+        let consumer = ProcessSpec::new(process_stub_exe())
+            .args(["pipe-consumer", received_file.to_str().unwrap()]);
 
         let consumer_pid = spawn_detached_piped(&producer, &consumer)
             .expect("piped detached spawn succeeds")
             .expect("consumer pid present");
         assert!(consumer_pid > 0);
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
             if received_file.is_file() && producer_pid_file.is_file() {
                 break;
@@ -1057,7 +966,7 @@ wait
         }
 
         let piped_text = std::fs::read_to_string(&received_file).expect("read piped payload");
-        assert_eq!(piped_text.trim(), "split-mux-ok");
+        assert_eq!(piped_text, "split-mux-ok");
 
         let prod_pid: u32 = std::fs::read_to_string(&producer_pid_file)
             .expect("read producer pid")
@@ -1066,7 +975,7 @@ wait
             .expect("valid producer pid");
 
         assert!(
-            wait_until_dead(prod_pid, Duration::from_secs(5)).await,
+            wait_until_dead(prod_pid).await,
             "producer process {prod_pid} must be terminated immediately after consumer exits"
         );
     }
