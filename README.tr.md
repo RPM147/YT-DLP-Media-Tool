@@ -1,20 +1,20 @@
-# RPM's Media Tool v3.0
+# RPM's Media Tool v3.1
 
 [English](README.md) | **Türkçe**
 
-Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.0.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
+Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.1.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
 ## Windows kurulumu
 
-1. [v3.0.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.0.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.0.0/RPMs-Media-Tool_3.0.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.0.0/RPMs-Media-Tool_3.0.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+1. [v3.1.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.1.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
 2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
-3. **Ayarlar → Araçlar & Güncelleme** bölümünden kullanılan yolları ve sürümleri kontrol edin. Uygulamanın yönettiği `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesine tıklayın.
+3. **Ayarlar → Araçlar & Güncelleme** bölümünden araç yollarını ve sürümlerini kontrol edin. Uygulamanın sürümünü GitHub'daki son sürümle karşılaştırmak için **Güncellemeleri Denetle** düğmesine tıklayın. Yönetilen `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesini kullanın.
 4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
 
 Kurulum paketi dijital imza taşımaz. İndirme klasöründe aşağıdaki PowerShell komutunu çalıştırın ve sonucu özet dosyasındaki ilk değerle karşılaştırın. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.0.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.1.0_x64-setup.exe
 ```
 
 ### Araçların seçim sırası
@@ -32,17 +32,19 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 
 | Sayfa | İşlevler |
 | --- | --- |
-| İndir | Medya bilgilerini inceleyin, oynatma listelerini süzün ve öğe veya aralık seçin. MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus veya M4A kaydedin. Kaliteyi, bit hızını, eşzamanlı parça sayısını ve kırpma aralığını ayarlayın. Desteklenen altyazıları, üst verileri ve kapak görsellerini gömün. Açıklamayı kaydedin, hızı ve kalan süreyi izleyin veya indirmeyi iptal edin. |
-| Kuyruk | Toplu bağlantı yapıştırın, metin dosyası alın veya bağlantıları sürükleyip bırakın. İşleri sıralayın, iptal edin, yeniden deneyin veya temizleyin. Aynı anda 1–4 indirme çalıştırın (varsayılan 2). Yerel saatle `HH:mm` veya `YYYY-MM-DD HH:mm` biçiminde başlangıç planlayın. Başlangıç saatine kadar uygulamayı açık tutun. |
+| İndir | Medya bilgilerini inceleyin, oynatma listelerini süzün ve öğe veya aralık seçin. MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus veya M4A kaydedin. Kaliteyi, bit hızını, eşzamanlı parça sayısını ve kırpma aralığını ayarlayın. Özel dosya adı şablonu belirleyin, indirme hızını sınırlayın veya HTTP ya da SOCKS vekil sunucusu kullanın. Bölümleri, desteklenen altyazıları, üst verileri ve kapak görsellerini gömün. Açıklamayı kaydedin. Seçtiğiniz SponsorBlock kategorilerindeki kısımları işaretleyin veya çıkarın. Hızı ve kalan süreyi izleyin veya indirmeyi iptal edin. |
+| Kuyruk | Bağlantıları topluca yapıştırın, sürükleyip bırakın veya metin dosyasından alın. Her öğenin hedef klasörünü, biçimini ve seçeneklerini görün. Bekleyen işleri tek tek duraklatıp sürdürün. İşleri sıralayın, iptal edin, yeniden deneyin veya temizleyin. Bekleyen ve başarısız olanlar dahil tamamlanmamış işlerin bağlantılarını yeniden içe aktarabileceğiniz bir `.txt` dosyasına kaydedin. |
 | Arama | YouTube'da arayın ve sonuçları İndir, Kuyruk veya Oynatıcı sayfasına gönderin. |
 | Transkriptler | Video, oynatma listesi ve kanalları ayrı bir kuyrukta sırayla arşivleyin. Dil önceliği belirleyin, elle hazırlanmış altyazıları veya gerekirse otomatik altyazıları kullanın. Zaman damgalarını ve altyazı satırlarını koruyup TXT, Markdown veya iki biçimi birlikte kaydedin. |
-| Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya ffplay'de açın. Harici oynatma sırasında FFmpeg, ayrı DASH ses ve görüntü akışlarını birleştirir. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
+| Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya `ffplay` ile açın. DASH ses ve görüntü akışları ayrıysa `ffmpeg` bunları birleştirip `ffplay`'e iletir. Uygulama her iki harici oynatma yönteminde de komut kabuğu kullanmadan çalışır. `yt-dlp` HTTP başlıklarından yalnızca `Cookie`, `Referer` ve `User-Agent` değerlerini doğrulayıp aktarır. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
 | Geçmiş | Başlık, bağlantı veya uzantıyla arayın. Dosyayı açın, klasörde gösterin, yerel olarak oynatın, bağlantıyı kopyalayın veya yeniden kuyruğa ekleyin. |
 | Günlükler | Canlı kayıtları metin, kaynak ve seviyeye göre süzün. Eski kayıtları görüntüleyin, otomatik kaydırmayı açın ve günlükleri kopyalayın. |
 
+**Kuyruk ayarları** aynı anda 1–4 indirme çalıştırmanıza izin verir (varsayılan 2). Yerel saatle `HH:mm` veya `YYYY-MM-DD HH:mm` biçiminde başlangıç planlayın. Başlangıç saatine kadar uygulamayı açık tutun.
+
 **Transkript seçenekleri** arasında aralık sınırları, yeniden deneme, gecikme, dosya yazmadan deneme, yalnızca üst veri alma, yeniden işleme, kaldığı yerden sürdürme ve eksik biçimleri onarma bulunur. İş geçmişini inceleyebilir, dosyaları önizleyebilir, içeriklerinde arama yapabilir ve raporları, Markdown dizinini veya JSON/CSV kataloglarını açabilirsiniz.
 
-**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar.
+**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Uygulama çerez kaynağı seçiminizi `settings.json` dosyasına kaydeder ve her açılışta geri yükler. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar.
 
 ## Veriler ve geçiş
 
@@ -81,6 +83,8 @@ Kurulum paketi `src-tauri/target/release/bundle/nsis/` klasöründedir. Tauri ü
 
 ### Doğrulama
 
+[GitHub Actions iş akışları](.github/workflows/), `main` dalına gönderilen değişiklikler ve bu dala açılan çekme istekleri için Windows üzerinde CI kontrollerini çalıştırır. Uygulama sürümüyle eşleşen bir `v*` etiketi gönderildiğinde aşağıdaki kontroller çalışır, NSIS kurulum paketi oluşturulur ve SHA256 özetiyle birlikte GitHub Releases üzerinde yayımlanır.
+
 ```powershell
 npm run check
 npm run test
@@ -113,6 +117,7 @@ Tüm fazlar tamamlandı. [Python v2.3 kaynak koduna](https://github.com/RPM147/Y
 | 6 | Uçtan uca testler, hata yönetimi ve performans ölçümü | Tamamlandı |
 | 7 | NSIS paketi, izole kurulum ve güncelleme testleri, eski dosyaların temizliği | Tamamlandı |
 | 8 | Bağımlılık denetimi, masaüstü güvenliği, aramada bellek sınırları, arayüz düzeltmeleri ve v3.0.0 yayını | Tamamlandı |
+| v3.1 | Gelişmiş indirme seçenekleri, kuyruk dışa aktarımı ve öğe bazında duraklatma, oynatıcıda HTTP başlıkları, kalıcı çerez kaynağı, güncelleme denetimi, Windows CI ve otomatik NSIS yayını | Tamamlandı |
 
 ## Katkılar ve lisans
 

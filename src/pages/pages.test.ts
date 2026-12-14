@@ -567,7 +567,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
         if (cmd === "get_app_info") {
           return {
             name: "RPM's Media Tool",
-            version: "3.0.0",
+            version: "3.1.0",
             app_id: "rpms.mediatool.downloader.3.0",
             platform: "windows",
           } as T;

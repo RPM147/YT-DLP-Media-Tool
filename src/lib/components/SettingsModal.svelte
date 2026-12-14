@@ -606,7 +606,7 @@
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-2">
                   <h3 class="font-semibold">{t("tools.appUpdates")}</h3>
-                  <span style="color: var(--text-muted);">v{uiStore.appInfo?.version ?? update?.current_version ?? "3.0.0"}</span>
+                  <span style="color: var(--text-muted);">v{uiStore.appInfo?.version ?? update?.current_version ?? "3.1.0"}</span>
                   {#if update?.update_available}
                     <span class="badge-accent rounded-full px-2 py-1">
                       {t("tools.newVersion")} · v{update.latest_version}

@@ -14,7 +14,11 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::tools::{ToolKind, probe_tool_version};
 
-pub const USER_AGENT: &str = "RPMsMediaTool/3.0 (+https://github.com/RPM147/YT-DLP-Media-Tool)";
+pub const USER_AGENT: &str = concat!(
+    "RPMsMediaTool/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/RPM147/YT-DLP-Media-Tool)"
+);
 pub const APP_GITHUB_OWNER: &str = "RPM147";
 pub const APP_GITHUB_REPO: &str = "YT-DLP-Media-Tool";
 const MAX_APP_RELEASE_BYTES: usize = 2 * 1024 * 1024;
