@@ -5,7 +5,9 @@ import {
   cancelDownload,
   cancelQueueItem,
   cancelTranscriptRun,
+  checkAppUpdate,
   clearQueue,
+  exportQueueBatchFile,
   createDefaultDownloadOptions,
   createDefaultTranscriptRequest,
   downloadMedia,
@@ -35,6 +37,19 @@ import {
 describe("typed IPC client & single app-wide Channel subscription manager", () => {
   afterEach(() => {
     resetApiTransport();
+  });
+
+  it("exports pending URLs by default and checks app updates without version input", async () => {
+    const invoke = vi.fn();
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await exportQueueBatchFile("pending.txt");
+    await exportQueueBatchFile("all.txt", true);
+    await checkAppUpdate();
+    expect(invoke.mock.calls).toEqual([
+      ["export_queue_batch_file", { path: "pending.txt", includeCompleted: false }],
+      ["export_queue_batch_file", { path: "all.txt", includeCompleted: true }],
+      ["check_app_update", undefined],
+    ]);
   });
 
   it("maps all command arguments to exact Tauri v2 camelCase IPC keys", async () => {

@@ -1,9 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
 use crate::ytdlp::cookies::normalize_browser_name;
 use crate::ytdlp::models::{
-    CookieSource, DownloadOptions, THUMBNAIL_EMBED_SUPPORTED, VALID_AUDIO_CODECS, VIDEO_FORMATS,
+    CookieSource, DEFAULT_OUTPUT_TEMPLATE, DownloadOptions, SPONSORBLOCK_CATEGORIES,
+    SponsorBlockMode, THUMBNAIL_EMBED_SUPPORTED, VALID_AUDIO_CODECS, VIDEO_FORMATS,
 };
 
 const MAX_SECTION_SECONDS: f64 = 31_536_000.0; // 365 days; prevents u64 millisecond overflow
@@ -28,6 +29,137 @@ pub const FFMPEG_SECTION_RECONNECT_ARGS: &str = "ffmpeg_i:-reconnect 1 -reconnec
 pub struct YtDlpRuntimePaths {
     pub ffmpeg_location: Option<PathBuf>,
     pub deno_path: Option<PathBuf>,
+}
+
+pub fn validate_output_template(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_OUTPUT_TEMPLATE.to_string());
+    }
+    let path = Path::new(trimmed);
+    if contains_control_chars(raw)
+        || trimmed.starts_with(['-', '/', '\\'])
+        || trimmed.chars().count() > 240
+        || path.is_absolute()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+        || trimmed.split(['/', '\\']).any(|part| {
+            matches!(part, "." | "..")
+                || matches!(part.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+        })
+    {
+        return Err(AppError::Validation(
+            "Use a relative output template of at most 240 characters without traversal or control characters".into(),
+        ));
+    }
+
+    // yt-dlp interprets a leading TYPE: separately. Allow colons only in expressions.
+    let mut chars = trimmed.chars().peekable();
+    let mut depth = 0;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' if chars.next_if_eq(&'%').is_some() => {}
+            '%' if chars.next_if_eq(&'(').is_some() => depth += 1,
+            '(' if depth > 0 => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => {
+                return Err(AppError::Validation(
+                    "Unexpected colon in output template".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(AppError::Validation(
+            "Unclosed output template expression".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_rate_limit(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let limit = raw.trim().to_ascii_uppercase();
+    let number = limit
+        .strip_suffix(['B', 'K', 'M', 'G', 'T'])
+        .unwrap_or(&limit);
+    if contains_control_chars(raw)
+        || number.split('.').count() > 2
+        || !number
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        || !number
+            .parse::<f64>()
+            .is_ok_and(|n| n.is_finite() && n > 0.0)
+    {
+        return Err(AppError::Validation(
+            "Rate limit must be a positive number with an optional B, K, M, G or T suffix".into(),
+        ));
+    }
+    Ok(Some(limit))
+}
+
+pub fn validate_proxy_url(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    let invalid = || {
+        AppError::Validation(
+            "Expected a valid HTTP, HTTPS, SOCKS4, SOCKS5 or SOCKS5H proxy URL with a host".into(),
+        )
+    };
+    if contains_control_chars(raw)
+        || raw.chars().any(char::is_whitespace)
+        || trimmed.starts_with('-')
+    {
+        return Err(invalid());
+    }
+    let url = url::Url::parse(trimmed).map_err(|_| invalid())?;
+    // The URL parser can repair malformed HTTP authorities like http:///path.
+    if !matches!(
+        url.scheme(),
+        "http" | "https" | "socks4" | "socks5" | "socks5h"
+    ) || !url.host_str().is_some_and(|host| !host.is_empty())
+        || !trimmed.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case(url.scheme()) && !rest.starts_with('/')
+        })
+        || trimmed.contains('\\')
+    {
+        return Err(invalid());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn validate_sponsorblock_categories(raw: &[String]) -> AppResult<Vec<String>> {
+    normalize_sponsorblock_categories(raw, true)
+}
+
+pub(crate) fn normalize_sponsorblock_categories(
+    raw: &[String],
+    strict: bool,
+) -> AppResult<Vec<String>> {
+    let mut categories = Vec::new();
+    for entry in raw {
+        let name = entry.trim().to_ascii_lowercase();
+        if contains_control_chars(entry)
+            || (!name.is_empty() && !SPONSORBLOCK_CATEGORIES.contains(&name.as_str()))
+        {
+            if strict {
+                return Err(AppError::Validation("Invalid SponsorBlock category".into()));
+            }
+        } else if !name.is_empty() && !categories.contains(&name) {
+            categories.push(name);
+        }
+    }
+    Ok(categories)
 }
 
 /// Validates a media/playlist URL before passing it as a direct argv element.
@@ -526,6 +658,7 @@ pub fn build_download_args(
 ) -> AppResult<Vec<String>> {
     let valid_url = validate_media_url(&options.url)?;
 
+    let output_template = validate_output_template(&options.output_template)?;
     let output_dir = options.output_dir.trim();
     if output_dir.is_empty() {
         return Err(AppError::Validation(
@@ -552,7 +685,7 @@ pub fn build_download_args(
         "--paths".to_string(),
         format!("home:{output_dir}"),
         "-o".to_string(),
-        "%(title)s.%(ext)s".to_string(),
+        output_template,
         "--concurrent-fragments".to_string(),
         concurrent_fragments.to_string(),
         "--newline".to_string(),
@@ -571,6 +704,30 @@ pub fn build_download_args(
     ];
 
     append_runtime_args(&mut args, runtime);
+
+    if let Some(limit) = validate_rate_limit(options.rate_limit.as_deref())? {
+        push_flag_value(&mut args, "--limit-rate", limit);
+    }
+    if let Some(proxy) = validate_proxy_url(options.proxy_url.as_deref())? {
+        push_flag_value(&mut args, "--proxy", proxy);
+    }
+    if options.embed_chapters {
+        args.push("--embed-chapters".into());
+    }
+    let sponsorblock_flag = match options.sponsorblock_mode {
+        SponsorBlockMode::Off => None,
+        SponsorBlockMode::Mark => Some("--sponsorblock-mark"),
+        SponsorBlockMode::Remove => Some("--sponsorblock-remove"),
+    };
+    if let Some(flag) = sponsorblock_flag {
+        let categories = validate_sponsorblock_categories(&options.sponsorblock_categories)?;
+        if categories.is_empty() {
+            return Err(AppError::Validation(
+                "Select at least one SponsorBlock category".into(),
+            ));
+        }
+        push_flag_value(&mut args, flag, categories.join(","));
+    }
 
     if let Some(raw_items) = options.playlist_items.as_deref()
         && let Some(items) = validate_playlist_items(raw_items)?
@@ -658,6 +815,139 @@ mod tests {
             output_dir: "C:/Downloads".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn output_template_is_relative_and_colons_are_scoped_to_expressions() {
+        assert_eq!(
+            validate_output_template("  ").unwrap(),
+            DEFAULT_OUTPUT_TEMPLATE
+        );
+        for valid in [
+            DEFAULT_OUTPUT_TEMPLATE,
+            "%(uploader)s/%(title)s [%(id)s].%(ext)s",
+            "%(upload_date>%Y-%m-%d)s %(duration>%H:%M:%S)s.%(ext)s",
+            r"music\%(title)s.%(ext)s",
+            &"ü".repeat(240),
+        ] {
+            assert_eq!(
+                validate_output_template(&format!(" {valid} ")).unwrap(),
+                valid
+            );
+        }
+        for bad in [
+            "../escape",
+            "/etc/passwd",
+            r"C:\abs",
+            "C:rel",
+            r"\\server\share",
+            r"a\..\b",
+            "a/./b",
+            "sub/D:rel",
+            "home:/tmp",
+            "%(title)s:evil",
+            "%(duration>%H:%M",
+            "%%(title:evil)s",
+            "bad\nname",
+            "bad\0",
+            "--exec",
+            &"a".repeat(241),
+        ] {
+            assert!(
+                matches!(validate_output_template(bad), Err(AppError::Validation(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_and_proxy_validation() {
+        for blank in [None, Some(" ")] {
+            assert_eq!(validate_rate_limit(blank).unwrap(), None);
+            assert_eq!(validate_proxy_url(blank).unwrap(), None);
+        }
+        for val in ["2M", "500k", "1.5M", "100000", "1b", "2g", "3t"] {
+            assert_eq!(
+                validate_rate_limit(Some(val)).unwrap(),
+                Some(val.to_ascii_uppercase())
+            );
+        }
+        for bad in [
+            "0",
+            "0M",
+            "-2M",
+            "2MB",
+            "abc",
+            "--exec",
+            "1 2",
+            "2\tM",
+            "1e4",
+            "2.",
+            ".5",
+            "1.2.3",
+            &"9".repeat(400),
+        ] {
+            assert!(
+                matches!(validate_rate_limit(Some(bad)), Err(AppError::Validation(_))),
+                "{bad}"
+            );
+        }
+        for scheme in ["http", "https", "SOCKS4", "socks5", "socks5h"] {
+            let url = format!("{scheme}://user:secret@127.0.0.1:8080");
+            assert_eq!(validate_proxy_url(Some(&url)).unwrap(), Some(url));
+        }
+        for bad in [
+            "file:///tmp",
+            "ftp://host",
+            "javascript:bad",
+            "http://",
+            "https:///path",
+            "http:invalid://host",
+            "socks5://:80",
+            "http://h ost",
+            "--proxy",
+            "http://a\nb",
+        ] {
+            assert!(
+                matches!(validate_proxy_url(Some(bad)), Err(AppError::Validation(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_flags_are_opt_in_and_checked_before_execution() {
+        let mut options = base_download_options();
+        let build =
+            |opts: &DownloadOptions| build_download_args(opts, &YtDlpRuntimePaths::default());
+        let args = build(&options).unwrap();
+        assert!(!args.iter().any(|s| s.starts_with("--sponsorblock-")
+            || matches!(s.as_str(), "--proxy" | "--limit-rate" | "--embed-chapters")));
+        options.output_template = "%(id)s.%(ext)s".into();
+        options.rate_limit = Some("2m".into());
+        options.proxy_url = Some("socks5://localhost:1080".into());
+        options.embed_chapters = true;
+        options.sponsorblock_categories = [" Intro ", "SPONSOR", "", "intro", "filler"]
+            .map(String::from)
+            .into();
+        for (mode, flag) in [
+            (SponsorBlockMode::Mark, "--sponsorblock-mark"),
+            (SponsorBlockMode::Remove, "--sponsorblock-remove"),
+        ] {
+            options.sponsorblock_mode = mode;
+            let args = build(&options).unwrap();
+            assert!(has_pair(&args, "-o", "%(id)s.%(ext)s"));
+            assert!(has_pair(&args, "--limit-rate", "2M"));
+            assert!(has_pair(&args, "--proxy", "socks5://localhost:1080"));
+            assert!(args.iter().any(|s| s == "--embed-chapters"));
+            assert!(has_pair(&args, flag, "intro,sponsor,filler"));
+        }
+        for bad in [" ", "all", "intro\n", "sponsor,outro"] {
+            options.sponsorblock_categories = vec![bad.into()];
+            assert!(matches!(build(&options), Err(AppError::Validation(_))));
+        }
+        options.sponsorblock_mode = SponsorBlockMode::Off;
+        assert!(build(&options).is_ok());
     }
 
     #[test]

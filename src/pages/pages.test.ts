@@ -2,6 +2,7 @@ import { flushSync, mount, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../App.svelte";
 import {
+  createDefaultDownloadOptions,
   createDefaultSettings,
   resetApiTransport,
   resetNativeBridge,
@@ -283,6 +284,77 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
       windowTitle: null,
     });
 
+    unmount(comp);
+  });
+
+  it("QueuePage summarizes each target without credentials and maps actions to item status", async () => {
+    const options = {
+      ...createDefaultDownloadOptions(), output_dir: "C:/Audio", quality: "Audio Only", format: "mp3",
+      output_template: "%(id)s.%(ext)s", rate_limit: "2M", proxy_url: "http://alice:secret@localhost",
+      embed_chapters: true, sponsorblock_mode: "mark" as const,
+    };
+    queueStore.items = (["queued", "downloading", "cancelled", "done", "error"] as const).map((status, i) => ({
+      id: status, url: "https://example.org/" + i, title: "Media " + i, options, status,
+      progress_pct: 0, sort_order: i, created_at: "", updated_at: "",
+    }));
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "retry_queue_item") {
+        return { ...queueStore.items.find((item) => item.id === args?.itemId), status: "queued" };
+      }
+      return true;
+    });
+    setApiTransport({
+      invoke: <T>(cmd: string, args?: Record<string, unknown>) => invoke(cmd, args) as Promise<T>,
+      createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true,
+    });
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(QueuePage, { target });
+    flushSync();
+    const cards = target.querySelectorAll("article");
+    for (const text of ["C:/Audio", "192 kbps", "Custom template", "2M/s", "Proxy", "Chapters", "SponsorBlock", "Mark as Chapters"]) {
+      expect(cards[0].textContent).toContain(text);
+    }
+    expect(cards[0].querySelector('[title="%(id)s.%(ext)s"]')).not.toBeNull();
+    expect(target.innerHTML).not.toMatch(/alice|secret|localhost/);
+    for (const [i, action] of ["Pause", "Cancel", "Resume", "Retry", "Retry"].entries()) {
+      const button = Array.from(cards[i].querySelectorAll("button")).find((b) => b.textContent?.trim() === action)!;
+      button.click();
+      expect(invoke).toHaveBeenCalledWith(i < 2 ? "cancel_queue_item" : "retry_queue_item", { itemId: queueStore.items[i].id });
+    }
+    await vi.waitFor(() => expect(queueStore.items[2].status).toBe("queued"));
+    unmount(comp);
+  });
+
+  it("QueuePage saves pending URLs via the native .txt dialog and respects cancellation", async () => {
+    const path = "C:/Downloads/queue.txt";
+    const saveFile = vi.fn().mockResolvedValueOnce(null).mockResolvedValue(path);
+    const invoke = vi.fn().mockResolvedValueOnce({ path, exported_count: 1 })
+      .mockRejectedValueOnce({ code: "IO_ERROR", message: "Access denied" });
+    setNativeBridge({ saveFile });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    queueStore.items = [{
+      id: "one", url: "https://example.org", title: "Audio", options: createDefaultDownloadOptions(),
+      status: "done", progress_pct: 100, sort_order: 0, created_at: "", updated_at: "",
+    }];
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const comp = mount(QueuePage, { target });
+    flushSync();
+    const button = Array.from(target.querySelectorAll("button")).find((b) => b.textContent?.includes("Export .txt"))!;
+    expect(button.disabled).toBe(true);
+    queueStore.items[0].status = "cancelled";
+    flushSync();
+    expect(button.disabled).toBe(false);
+    button.click();
+    await Promise.resolve();
+    expect(saveFile).toHaveBeenCalledWith("Export .txt", [{ name: "Text URL List", extensions: ["txt"] }], "queue-export.txt");
+    expect(invoke).not.toHaveBeenCalled();
+    button.click();
+    await vi.waitFor(() => expect(toastStore.items[0]?.variant).toBe("success"));
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("export_queue_batch_file", { path, includeCompleted: false });
+    button.click();
+    await vi.waitFor(() => expect(toastStore.items[1]?.message).toContain("Access denied"));
     unmount(comp);
   });
 

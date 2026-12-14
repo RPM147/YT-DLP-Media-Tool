@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DEFAULT_OUTPUT_TEMPLATE,
   createDefaultDownloadOptions,
   createDefaultSettings,
   resetApiTransport,
@@ -47,6 +48,70 @@ describe("Svelte 5 Runes stores", () => {
 
   afterEach(() => {
     resetAllStores();
+  });
+
+  it("copies advanced defaults and snapshots independent normalized download options", () => {
+    const settings = createDefaultSettings();
+    const advanced = {
+      output_template: "%(id)s.%(ext)s",
+      rate_limit: "500K",
+      proxy_url: "socks5://localhost:1080",
+      embed_chapters: true,
+      sponsorblock_mode: "mark" as const,
+      sponsorblock_categories: ["sponsor", "intro"],
+    };
+    Object.assign(settings, advanced);
+    downloadsStore.applySettingsDefaults(settings);
+    expect(downloadsStore.options).toMatchObject(advanced);
+    expect(createDefaultDownloadOptions(settings)).toMatchObject(advanced);
+    const snapshot = downloadsStore.buildCurrentOptions();
+    expect(snapshot).toMatchObject(advanced);
+    downloadsStore.options.sponsorblock_categories.push("outro");
+    expect(settings.sponsorblock_categories).toEqual(["sponsor", "intro"]);
+    expect(snapshot.sponsorblock_categories).toEqual(["sponsor", "intro"]);
+    Object.assign(downloadsStore.options, { output_template: " ", rate_limit: " ", proxy_url: "" });
+    expect(downloadsStore.buildCurrentOptions()).toMatchObject({
+      output_template: DEFAULT_OUTPUT_TEMPLATE, rate_limit: null, proxy_url: null,
+    });
+  });
+
+  it("does not restore invalid rate and proxy fields omitted from a sanitized save", async () => {
+    const invoke = vi.fn().mockResolvedValue({ output_template: DEFAULT_OUTPUT_TEMPLATE });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const result = await settingsStore.save({
+      ...createDefaultSettings(), rate_limit: "-1", proxy_url: "file:///tmp",
+    });
+    expect(result).toMatchObject({ rate_limit: null, proxy_url: null });
+    expect(toastStore.items[0]?.message).toBe(t("settings.proxyCleared"));
+  });
+
+  it("checks updates only on request, prevents duplicate calls and clears stale results", async () => {
+    const release = {
+      current_version: "3.0.0", latest_version: "3.1.0", latest_tag: "v3.1.0",
+      update_available: true, release_url: "https://example.com/release",
+    };
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ all_available: true, tools: [] })
+      .mockResolvedValueOnce(release)
+      .mockRejectedValueOnce({ code: "NETWORK_ERROR", message: "Offline" })
+      .mockResolvedValueOnce({ ...release, update_available: false });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await toolsStore.refresh();
+    expect(invoke.mock.calls).toEqual([["get_tools_status", undefined]]);
+    const pending = toolsStore.checkAppUpdate();
+    expect(toolsStore.checkingAppUpdate).toBe(true);
+    await toolsStore.checkAppUpdate();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(await pending).toEqual(release);
+    expect(toolsStore.appUpdate).toEqual(release);
+    expect(toolsStore.checkingAppUpdate).toBe(false);
+    expect(await toolsStore.checkAppUpdate()).toBeNull();
+    expect(toolsStore.appUpdateError).toBe("Offline");
+    expect(toolsStore.appUpdate).toBeNull();
+    expect(toolsStore.checkingAppUpdate).toBe(false);
+    await toolsStore.checkAppUpdate();
+    expect(toolsStore.appUpdateError).toBeNull();
+    expect(toolsStore.appUpdate?.update_available).toBe(false);
   });
 
   it("rejects invalid media URLs locally in both interface languages", async () => {

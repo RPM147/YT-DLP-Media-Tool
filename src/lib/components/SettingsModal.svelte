@@ -8,6 +8,7 @@
     TRANSCRIPT_OUTPUT_FORMATS,
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
+    copyToClipboard,
     createDefaultSettings,
     pickDirectory,
     pickFile,
@@ -20,12 +21,14 @@
     applyThemeToDocument,
     downloadsStore,
     settingsStore,
+    toastStore,
     toolsStore,
     transcriptsStore,
     uiStore,
     type SettingsTabId,
   } from "../stores";
   import { isAudioFormat } from "../utils/format";
+  import AdvancedDownloadControls from "./AdvancedDownloadControls.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
 
   let open = $derived(uiStore.settingsOpen);
@@ -46,6 +49,7 @@
         const current = untrack(() => settingsStore.data);
         draft = {
           ...current,
+          sponsorblock_categories: [...current.sponsorblock_categories],
           cookie_source: { ...current.cookie_source },
           custom_tool_paths: { ...current.custom_tool_paths },
         };
@@ -100,6 +104,11 @@
   }
 
   async function saveAll() {
+    if (draft.sponsorblock_mode !== "off" && !draft.sponsorblock_categories.length) {
+      uiStore.openSettings("advanced");
+      toastStore.warning(t("options.selectCategory"));
+      return;
+    }
     const saved = await settingsStore.save(draft);
     if (saved) {
       uiStore.applySettingsDefaults(saved);
@@ -148,6 +157,11 @@
       delete next[tool];
     }
     draft.custom_tool_paths = next;
+  }
+
+  async function copyDigest(digest: string) {
+    if (await copyToClipboard(digest)) toastStore.info(t("common.copied"));
+    else toastStore.warning(t("tools.copyFailed"));
   }
 
   function sourceLabel(source: ToolSource | null): string {
@@ -455,6 +469,8 @@
               </label>
             </div>
 
+            <AdvancedDownloadControls bind:options={draft} />
+
             <div class="panel-inset space-y-2.5 p-4">
               <div class="text-xs font-semibold" style="color: var(--text-primary);">
                 {t("settings.defaultEmbeds")}
@@ -463,6 +479,10 @@
                 <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
                   <input type="checkbox" bind:checked={draft.embed_metadata} class="h-4 w-4 accent-[var(--accent)]" />
                   <span>{t("options.embedMetadata")}</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+                  <input type="checkbox" bind:checked={draft.embed_chapters} class="h-4 w-4 accent-[var(--accent)]" />
+                  <span>{t("options.embedChapters")}</span>
                 </label>
                 <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
                   <input type="checkbox" bind:checked={draft.embed_thumbnail} class="h-4 w-4 accent-[var(--accent)]" />
@@ -580,7 +600,70 @@
             </div>
           </div>
         {:else if activeTab === "tools"}
+          {@const update = toolsStore.appUpdate}
           <div class="space-y-4">
+            <section class="panel-inset space-y-3 p-3.5 text-xs">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h3 class="font-semibold">{t("tools.appUpdates")}</h3>
+                  <span style="color: var(--text-muted);">v{uiStore.appInfo?.version ?? update?.current_version ?? "3.0.0"}</span>
+                  {#if update?.update_available}
+                    <span class="badge-accent rounded-full px-2 py-1">
+                      {t("tools.newVersion")} · v{update.latest_version}
+                    </span>
+                  {:else if update}
+                    <span class="rounded-full px-2 py-1" style="color: var(--green);">
+                      {t("tools.upToDate")}
+                    </span>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  class="btn-primary flex items-center gap-1.5 px-3 py-2"
+                  onclick={() => void toolsStore.checkAppUpdate()}
+                  disabled={toolsStore.checkingAppUpdate}
+                >
+                  <Icon name="refresh" size={13} />
+                  {toolsStore.checkingAppUpdate ? t("tools.checkingAppUpdate") : t("tools.checkAppUpdate")}
+                </button>
+              </div>
+              {#if toolsStore.appUpdateError}
+                <p class="rounded-lg bg-red-500/10 p-2 break-words" style="color: var(--red);" role="alert">
+                  {toolsStore.appUpdateError}
+                </p>
+              {:else if update?.update_available}
+                <div class="flex flex-wrap gap-2">
+                  {#each [
+                    { label: t("tools.releasePage"), url: update.release_url },
+                    { label: t("tools.downloadInstaller"), url: update.installer_url },
+                    { label: t("tools.checksum"), url: update.checksum_url },
+                  ] as link (link.label)}
+                    {#if link.url}
+                      <button
+                        type="button"
+                        class="btn-secondary flex items-center gap-1.5 px-2.5 py-1.5"
+                        onclick={() => void uiStore.openUrl(link.url!)}
+                      >
+                        <Icon name="external" size={12} />
+                        {link.label}
+                      </button>
+                    {/if}
+                  {/each}
+                </div>
+                {#if update.installer_sha256}
+                  <div class="flex items-center gap-2" style="color: var(--text-secondary);">
+                    <span>SHA256</span>
+                    <code class="select-all break-all text-[11px]">{update.installer_sha256}</code>
+                    <button
+                      type="button"
+                      class="btn-ghost shrink-0 p-1"
+                      aria-label={t("common.copy")}
+                      onclick={() => void copyDigest(update.installer_sha256!)}
+                    ><Icon name="copy" size={14} /></button>
+                  </div>
+                {/if}
+              {/if}
+            </section>
             <div class="panel-inset flex flex-wrap items-center justify-between gap-2 p-3.5 text-xs">
               <div class="min-w-0 max-w-full flex-1">
                 <div class="font-semibold" style="color: var(--text-secondary);">

@@ -4,6 +4,7 @@ import App from "../../App.svelte";
 import DownloadPage from "../../pages/DownloadPage.svelte";
 import {
   createDefaultSettings,
+  OUTPUT_TEMPLATE_PRESETS,
   resetApiTransport,
   resetNativeBridge,
   setApiTransport,
@@ -116,6 +117,130 @@ describe("Svelte 5 component rendering and user interactions", () => {
     unmount(comp);
   });
 
+  it("OptionsCard toggles chapters and shows active advanced controls only outside compact mode", () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const options = downloadsStore.options;
+    const comp = mount(OptionsCard, { target, props: { options } });
+    flushSync();
+    const chapters = Array.from(target.querySelectorAll("label")).find((label) =>
+      label.textContent?.includes("Embed Chapters")
+    )!;
+    chapters.querySelector("input")!.click();
+    expect(options.embed_chapters).toBe(true);
+    const advanced = target.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(advanced.textContent).toContain("Advanced Controls");
+    expect(target.textContent).not.toContain("Rate Limit");
+    advanced.click();
+    flushSync();
+    const intro = target.querySelector<HTMLInputElement>('input[value="intro"]')!;
+    expect(intro.disabled).toBe(true);
+    const mode = target.querySelector<HTMLOptionElement>('option[value="mark"]')!.parentElement as HTMLSelectElement;
+    mode.value = "mark";
+    mode.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    expect(intro.disabled).toBe(false);
+    intro.click();
+    const rate = target.querySelector<HTMLInputElement>('input[placeholder*="500K"]')!;
+    rate.value = "2M";
+    rate.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    expect(options.sponsorblock_categories).toEqual(["sponsor", "intro"]);
+    expect(options.rate_limit).toBe("2M");
+    expect(advanced.querySelector(".badge-accent")?.textContent).toBe("2");
+    advanced.click();
+    flushSync();
+    expect(target.textContent).not.toContain("Rate Limit");
+    unmount(comp);
+    const compact = mount(OptionsCard, { target, props: { options, compact: true } });
+    flushSync();
+    expect(target.textContent).not.toContain("Advanced Controls");
+    unmount(compact);
+  });
+
+  it("SettingsModal edits advanced defaults in an isolated draft and applies them on save", async () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    uiStore.openSettings("advanced");
+    const comp = mount(SettingsModal, { target });
+    flushSync();
+    const button = (text: string) => Array.from(target.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === text)!;
+    const input = (label: string) => Array.from(target.querySelectorAll("label"))
+      .find((el) => el.textContent?.includes(label))!.querySelector("input")!;
+    button(OUTPUT_TEMPLATE_PRESETS[2]).click();
+    input("Embed Chapters").click();
+    expect(input("Proxy URL").type).toBe("password");
+    for (const [label, value] of [["Rate Limit", "2M"], ["Proxy URL", "socks5://localhost:1080"]]) {
+      const field = input(label);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const mode = target.querySelector("select")!;
+    mode.value = "remove";
+    mode.dispatchEvent(new Event("change", { bubbles: true }));
+    flushSync();
+    input("Sponsors").click();
+    flushSync();
+    button("Save").click();
+    flushSync();
+    expect(uiStore.settingsOpen).toBe(true);
+    expect(target.querySelector('[role="alert"]')?.textContent).toContain("Select at least one");
+    input("Sponsors").click();
+    input("Intro").click();
+    flushSync();
+    expect(input("Output Filename Template").value).toBe(OUTPUT_TEMPLATE_PRESETS[2]);
+    expect(settingsStore.data.sponsorblock_categories).toEqual(["sponsor"]);
+    button("Save").click();
+    await vi.waitFor(() => expect(uiStore.settingsOpen).toBe(false));
+    expect(downloadsStore.options).toMatchObject({
+      output_template: OUTPUT_TEMPLATE_PRESETS[2], rate_limit: "2M", proxy_url: "socks5://localhost:1080",
+      embed_chapters: true, sponsorblock_mode: "remove", sponsorblock_categories: ["sponsor", "intro"],
+    });
+    unmount(comp);
+  });
+
+  it("SettingsModal only checks on click and opens release links and copies the digest", async () => {
+    const release = {
+      current_version: "3.0.0", latest_version: "3.1.0", latest_tag: "v3.1.0",
+      update_available: true, release_url: "https://example.com/release",
+      installer_url: "https://example.com/setup.exe", checksum_url: "https://example.com/setup.sha256",
+      installer_sha256: "ab".repeat(32),
+    };
+    const invoke = vi.fn().mockResolvedValueOnce(release)
+      .mockResolvedValueOnce({ ...release, update_available: false })
+      .mockRejectedValueOnce({ code: "NETWORK_ERROR", message: "Offline" });
+    const openExternalUrl = vi.fn();
+    const copyToClipboard = vi.fn().mockResolvedValue(true);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    setNativeBridge({ openExternalUrl, copyToClipboard });
+    toolsStore.report = { managed_bin_dir: "C:/bin", all_available: true, tools: [] };
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    uiStore.openSettings("tools");
+    const comp = mount(SettingsModal, { target });
+    flushSync();
+    const button = (text: string) => Array.from(target.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === text)!;
+    expect(target.textContent).toContain("v3.0.0");
+    expect(invoke).not.toHaveBeenCalled();
+    button("Check for Updates").click();
+    await vi.waitFor(() => expect(target.textContent).toContain("v3.1.0"));
+    expect(invoke).toHaveBeenCalledWith("check_app_update", undefined);
+    button("Open Release Page").click();
+    button("Download Installer").click();
+    button("SHA256 Checksum").click();
+    expect(openExternalUrl.mock.calls).toEqual([[release.release_url], [release.installer_url], [release.checksum_url]]);
+    target.querySelector<HTMLButtonElement>('button[aria-label="Copy"]')!.click();
+    expect(copyToClipboard).toHaveBeenCalledWith(release.installer_sha256);
+    button("Check for Updates").click();
+    await vi.waitFor(() => expect(target.textContent).toContain("Up to date"));
+    expect(target.textContent).not.toContain("Download Installer");
+    button("Check for Updates").click();
+    await vi.waitFor(() => expect(target.querySelector('[role="alert"]')?.textContent).toContain("Offline"));
+    unmount(comp);
+  });
+
   it("OptionsCard switches format automatically when Audio Only is chosen and disables thumbnail on webm", () => {
     const target = document.createElement("div");
     document.body.appendChild(target);
@@ -137,7 +262,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     expect(qualitySelect.value).toBe("Best Quality");
 
     const checkboxes = target.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
-    // checkboxes: embed_metadata, embed_thumbnail, subtitles, write_description
+    // checkboxes: embed_metadata, embed_thumbnail, subtitles, write_description, embed_chapters
     expect(checkboxes[1].disabled).toBe(true);
     expect(checkboxes[1].checked).toBe(false);
 

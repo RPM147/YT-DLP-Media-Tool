@@ -15,6 +15,9 @@ use crate::error::{AppError, AppResult};
 use crate::tools::{ToolKind, probe_tool_version};
 
 pub const USER_AGENT: &str = "RPMsMediaTool/3.0 (+https://github.com/RPM147/YT-DLP-Media-Tool)";
+pub const APP_GITHUB_OWNER: &str = "RPM147";
+pub const APP_GITHUB_REPO: &str = "YT-DLP-Media-Tool";
+const MAX_APP_RELEASE_BYTES: usize = 2 * 1024 * 1024;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_WEB_BASE: &str = "https://github.com";
 const MAX_CHECKSUM_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
@@ -62,6 +65,11 @@ struct OfficialReleaseMapping {
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
     tag_name: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     assets: Vec<GithubAsset>,
 }
 
@@ -70,6 +78,25 @@ struct GithubAsset {
     name: String,
     browser_download_url: String,
     digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub update_available: bool,
+    pub release_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<String>,
 }
 
 /// Builds a shared HTTP client configured with rustls, timeouts, and a proper User-Agent.
@@ -463,14 +490,89 @@ pub fn parse_sha256_for_artifact(checksum_text: &str, artifact_name: &str) -> Ap
     )))
 }
 
-/// Resolves release assets from a GitHub Releases API JSON endpoint.
-pub async fn resolve_release_from_api_url(
-    client: &Client,
-    api_url: &str,
-    asset_name: &str,
-    checksum_asset_name: &str,
-    packaging: ArtifactPackaging,
-) -> AppResult<ResolvedArtifact> {
+// Numeric identifiers sort by digit count, then lexically, without integer overflow.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Identifier<'a> {
+    Numeric(usize, &'a str),
+    Text(&'a str),
+}
+
+fn valid_identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn numeric_identifier(s: &str) -> Option<Identifier<'_>> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(Identifier::Numeric(s.len(), s))
+}
+
+fn strip_version_prefix(version: &str) -> &str {
+    version.strip_prefix(['v', 'V']).unwrap_or(version)
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Semver<'a> {
+    core: [Identifier<'a>; 3],
+    stable: bool,
+    prerelease: Vec<Identifier<'a>>,
+}
+
+fn parse_semver(version: &str) -> Option<Semver<'_>> {
+    let mut version = strip_version_prefix(version);
+    if let Some((base, build)) = version.split_once('+') {
+        if !build.split('.').all(valid_identifier) {
+            return None;
+        }
+        version = base;
+    }
+    let mut prerelease = Vec::new();
+    if let Some((base, pre)) = version.split_once('-') {
+        version = base;
+        for part in pre.split('.') {
+            if !valid_identifier(part) {
+                return None;
+            }
+            prerelease.push(if part.bytes().all(|b| b.is_ascii_digit()) {
+                numeric_identifier(part)?
+            } else {
+                Identifier::Text(part)
+            });
+        }
+    }
+    let mut parts = version.split('.');
+    let core = [
+        numeric_identifier(parts.next()?)?,
+        numeric_identifier(parts.next()?)?,
+        numeric_identifier(parts.next()?)?,
+    ];
+    parts.next().is_none().then_some(Semver {
+        core,
+        stable: prerelease.is_empty(),
+        prerelease,
+    })
+}
+
+pub fn is_newer_semver(current: &str, candidate: &str) -> Option<bool> {
+    Some(parse_semver(candidate)? > parse_semver(current)?)
+}
+
+fn validate_http_url(raw: &str) -> AppResult<String> {
+    let valid = raw.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !rest.starts_with('/')
+    }) && !raw.contains('\\')
+        && !raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && url::Url::parse(raw).is_ok_and(|url| url.has_host());
+    if !valid {
+        return Err(AppError::Validation("Invalid HTTP(S) release URL".into()));
+    }
+    Ok(raw.to_string())
+}
+
+async fn fetch_github_release(client: &Client, api_url: &str) -> AppResult<reqwest::Response> {
     let response = client
         .get(api_url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -485,6 +587,77 @@ pub async fn resolve_release_from_api_url(
         )));
     }
 
+    Ok(response)
+}
+
+pub async fn check_app_update_from_api_url(
+    client: &Client,
+    api_url: &str,
+    current_version: &str,
+) -> AppResult<AppUpdateCheckResult> {
+    let response = fetch_github_release(client, api_url).await?;
+    let body = read_bounded_text(response, MAX_APP_RELEASE_BYTES).await?;
+    let release: GithubRelease = serde_json::from_str(&body)?;
+    let latest_tag = release.tag_name;
+    let update_available = is_newer_semver(current_version, &latest_tag)
+        .ok_or_else(|| AppError::Validation("Invalid application release version".into()))?;
+    let release_url = release.html_url.unwrap_or_else(|| {
+        format!("{GITHUB_WEB_BASE}/{APP_GITHUB_OWNER}/{APP_GITHUB_REPO}/releases/tag/{latest_tag}")
+    });
+
+    let find_suffix = |suffix: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(suffix))
+    };
+    let installer = find_suffix("_x64-setup.exe").or_else(|| find_suffix("-setup.exe"));
+    let checksum = installer
+        .and_then(|asset| {
+            let name = format!("{}.sha256", asset.name);
+            release
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&name))
+        })
+        .or_else(|| find_suffix(".sha256"))
+        .or_else(|| find_suffix(".sha256sum"));
+    let asset_url = |asset: &GithubAsset| validate_http_url(&asset.browser_download_url);
+
+    Ok(AppUpdateCheckResult {
+        current_version: strip_version_prefix(current_version).to_string(),
+        latest_version: strip_version_prefix(&latest_tag).to_string(),
+        latest_tag,
+        update_available,
+        release_url: validate_http_url(&release_url)?,
+        installer_name: installer.map(|a| a.name.clone()),
+        installer_url: installer.map(asset_url).transpose()?,
+        checksum_url: checksum.map(asset_url).transpose()?,
+        installer_sha256: installer
+            .and_then(|a| a.digest.as_deref())
+            .and_then(parse_github_digest),
+        published_at: release.published_at,
+    })
+}
+
+pub async fn check_official_app_update(
+    client: &Client,
+    current_version: &str,
+) -> AppResult<AppUpdateCheckResult> {
+    let url =
+        format!("{GITHUB_API_BASE}/repos/{APP_GITHUB_OWNER}/{APP_GITHUB_REPO}/releases/latest");
+    check_app_update_from_api_url(client, &url, current_version).await
+}
+
+/// Resolves release assets from a GitHub Releases API JSON endpoint.
+pub async fn resolve_release_from_api_url(
+    client: &Client,
+    api_url: &str,
+    asset_name: &str,
+    checksum_asset_name: &str,
+    packaging: ArtifactPackaging,
+) -> AppResult<ResolvedArtifact> {
+    let response = fetch_github_release(client, api_url).await?;
     let release: GithubRelease = response.json().await?;
 
     let binary_asset = release
@@ -601,7 +774,7 @@ async fn read_bounded_text(response: reqwest::Response, max_bytes: usize) -> App
         let bytes = chunk?;
         if buf.len().saturating_add(bytes.len()) > max_bytes {
             return Err(AppError::Validation(format!(
-                "Checksum manifest exceeded maximum allowed size ({max_bytes} bytes)"
+                "Response exceeded maximum allowed size ({max_bytes} bytes)"
             )));
         }
         buf.extend_from_slice(&bytes);
@@ -1098,6 +1271,141 @@ mod tests {
         });
 
         (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn app_versions_follow_semver_precedence() {
+        let ordered = [
+            "v2.99.99",
+            "V3.0.0",
+            "3.1.0-1",
+            "3.1.0-alpha",
+            "3.1.0-alpha.2",
+            "3.1.0-alpha.10",
+            "3.1.0-beta.1",
+            "3.1.0",
+            "3.1.1",
+            "3.10.0",
+            "10.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert_eq!(is_newer_semver(pair[0], pair[1]), Some(true));
+            assert_eq!(is_newer_semver(pair[1], pair[0]), Some(false));
+        }
+        assert_eq!(is_newer_semver("3.0.0+abc", "v3.0.0+def"), Some(false));
+        for invalid in [
+            "3",
+            "3.1",
+            "3.1.0.0",
+            "03.1.0",
+            "3.1.0-alpha.01",
+            "3.1.0-",
+            "3.1.0-a..b",
+            "3.1.0+",
+            "3.1.0+bad!",
+            "vv3.1.0",
+        ] {
+            assert_eq!(is_newer_semver("3.0.0", invalid), None);
+            assert_eq!(is_newer_semver(invalid, "3.0.0"), None);
+        }
+    }
+
+    async fn check_mock_release(
+        status: u16,
+        body: serde_json::Value,
+    ) -> AppResult<AppUpdateCheckResult> {
+        let (url, server) = spawn_mock_http_server(HashMap::from([(
+            "/latest".into(),
+            (
+                status,
+                "application/json".into(),
+                serde_json::to_vec(&body).unwrap(),
+            ),
+        )]))
+        .await;
+        let result = check_app_update_from_api_url(
+            &Client::builder().no_proxy().build().unwrap(),
+            &format!("{url}/latest"),
+            "3.0.0",
+        )
+        .await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn app_update_selects_x64_matching_checksum_and_digest() {
+        let sha = "ab".repeat(32);
+        let result = check_mock_release(200,serde_json::json!({
+            "tag_name":"v3.1.0", "html_url":"https://example.org/release", "published_at":"2026-12-12T00:00:00Z",
+            "assets":[
+                {"name":"other-setup.exe","browser_download_url":"https://example.org/other"},
+                {"name":"other.sha256","browser_download_url":"https://example.org/other-sha"},
+                {"name":"app_X64-SETUP.EXE","browser_download_url":"https://example.org/app","digest":format!("sha256:{sha}")},
+                {"name":"app_x64-setup.exe.sha256","browser_download_url":"https://example.org/check"}
+            ]
+        })).await.unwrap();
+        assert!(result.update_available);
+        assert_eq!(result.latest_version, "3.1.0");
+        assert_eq!(result.latest_tag, "v3.1.0");
+        assert_eq!(result.release_url, "https://example.org/release");
+        assert_eq!(result.installer_name.as_deref(), Some("app_X64-SETUP.EXE"));
+        assert_eq!(
+            result.installer_url.as_deref(),
+            Some("https://example.org/app")
+        );
+        assert_eq!(
+            result.checksum_url.as_deref(),
+            Some("https://example.org/check")
+        );
+        assert_eq!(result.installer_sha256, Some(sha));
+        assert!(result.published_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn app_update_handles_fallback_links_and_current_version() {
+        let result = check_mock_release(
+            200,
+            serde_json::json!({
+                "tag_name":"v3.0.0", "assets":[
+                    {"name":"app-setup.exe","browser_download_url":"https://example.org/app"},
+                    {"name":"checks.sha256sum","browser_download_url":"http://example.org/check"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!result.update_available);
+        assert_eq!(
+            result.release_url,
+            "https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.0.0"
+        );
+        assert_eq!(
+            result.checksum_url.as_deref(),
+            Some("http://example.org/check")
+        );
+        assert!(result.installer_sha256.is_none());
+    }
+
+    #[tokio::test]
+    async fn app_update_rejects_http_errors_oversize_invalid_versions_and_unsafe_links() {
+        use serde_json::json;
+        assert!(matches!(
+            check_mock_release(403, json!({})).await,
+            Err(AppError::Network(_))
+        ));
+        for release in [
+            json!({"tag_name":"v3.1.0","padding":"x".repeat(MAX_APP_RELEASE_BYTES)}),
+            json!({"tag_name":"latest"}),
+            json!({"tag_name":"v3.1.0","html_url":"javascript:alert(1)"}),
+            json!({"tag_name":"v3.1.0","assets":[{"name":"app-setup.exe","browser_download_url":"file:///bad"}]}),
+            json!({"tag_name":"v3.1.0","assets":[{"name":"app.sha256","browser_download_url":"ftp://bad"}]}),
+        ] {
+            assert!(matches!(
+                check_mock_release(200, release).await,
+                Err(AppError::Validation(_))
+            ));
+        }
     }
 
     #[test]

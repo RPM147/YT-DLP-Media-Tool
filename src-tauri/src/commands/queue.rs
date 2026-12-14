@@ -7,7 +7,8 @@ use crate::AppState;
 use crate::error::AppResult;
 use crate::queue::scheduler::ScheduleStatus;
 use crate::queue::{
-    BatchImportResponse, QueueAddRequest, QueueEvent, QueueItem, QueueSnapshot, QueueSummary,
+    BatchImportResponse, QueueAddRequest, QueueEvent, QueueExportResult, QueueItem, QueueSnapshot,
+    QueueSummary,
 };
 use crate::ytdlp::models::DownloadOptions;
 
@@ -53,6 +54,17 @@ pub async fn import_queue_batch_file(
     state: State<'_, AppState>,
 ) -> AppResult<BatchImportResponse> {
     state.queue.import_batch_file(Path::new(&path), options)
+}
+
+#[tauri::command]
+pub async fn export_queue_batch_file(
+    path: String,
+    include_completed: Option<bool>,
+    state: State<'_, AppState>,
+) -> AppResult<QueueExportResult> {
+    state
+        .queue
+        .export_batch_file(Path::new(&path), include_completed.unwrap_or(false))
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@
   import {
     AUDIO_FORMATS,
     AUDIO_QUALITIES,
+    DEFAULT_OUTPUT_TEMPLATE,
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
     pickDirectory,
@@ -10,6 +11,7 @@
   import { t } from "../i18n/index.svelte";
   import { uiStore } from "../stores";
   import { isAudioFormat, parseCsvList, supportsThumbnailEmbed } from "../utils/format";
+  import AdvancedDownloadControls from "./AdvancedDownloadControls.svelte";
   import Icon from "./Icon.svelte";
 
   interface Props {
@@ -19,6 +21,14 @@
   }
 
   let { options = $bindable(), disabled = false, compact = false }: Props = $props();
+
+  let advancedOpen = $state(false);
+  let activeCount = $derived([
+    (options.output_template.trim() || DEFAULT_OUTPUT_TEMPLATE) !== DEFAULT_OUTPUT_TEMPLATE,
+    options.rate_limit?.trim(),
+    options.proxy_url?.trim(),
+    options.sponsorblock_mode !== "off",
+  ].filter(Boolean).length);
 
   let subtitleLangsText = $state<string>(options.subtitle_langs.join(","));
   let editingSubLangs = false;
@@ -333,5 +343,32 @@
       />
       <span>{t("options.writeDescription")}</span>
     </label>
+
+    <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+      <input type="checkbox" bind:checked={options.embed_chapters} {disabled} class="h-4 w-4 accent-[var(--accent)]" />
+      <span>{t("options.embedChapters")}</span>
+    </label>
   </div>
+
+  {#if !compact}
+    <div class="mt-3 border-t pt-2" style="border-color: var(--surface-0);">
+      <button
+        type="button"
+        class="btn-ghost flex w-full items-center gap-2 py-1.5 text-xs font-semibold"
+        aria-expanded={advancedOpen}
+        onclick={() => (advancedOpen = !advancedOpen)}
+      >
+        <Icon name={advancedOpen ? "chevron-up" : "chevron-down"} size={14} />
+        {t("options.advanced")}
+        {#if activeCount}
+          <span class="badge-accent rounded-full px-2 py-0.5 text-[11px]">{activeCount}</span>
+        {/if}
+      </button>
+      {#if advancedOpen}
+        <div class="pt-2">
+          <AdvancedDownloadControls bind:options {disabled} />
+        </div>
+      {/if}
+    </div>
+  {/if}
 </section>

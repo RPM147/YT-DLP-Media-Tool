@@ -30,7 +30,8 @@ use crate::storage::{
     default_app_data_dir, default_home_dir, load_or_init_settings, save_settings_to_path,
 };
 use crate::tools::updater::{
-    ToolInstallResult, build_http_client, install_or_update_official_tool,
+    AppUpdateCheckResult, ToolInstallResult, build_http_client, check_official_app_update,
+    install_or_update_official_tool,
 };
 use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools, require_tool};
 use crate::transcripts::TranscriptQueueManager;
@@ -254,6 +255,10 @@ impl AppState {
     pub async fn get_tools_status(&self) -> AppResult<ToolsStatusReport> {
         let config = self.tool_search_config()?;
         Ok(inspect_tools(&config).await)
+    }
+
+    pub async fn check_app_update(&self) -> AppResult<AppUpdateCheckResult> {
+        check_official_app_update(&self.http_client, env!("CARGO_PKG_VERSION")).await
     }
 
     pub async fn install_or_update_tool(&self, tool: ToolKind) -> AppResult<ToolInstallResult> {
@@ -505,6 +510,7 @@ pub fn run() {
             commands::get_app_info,
             commands::open_local_output,
             commands::get_tools_status,
+            commands::check_app_update,
             commands::install_or_update_tool,
             commands::get_settings,
             commands::save_settings,
@@ -522,6 +528,7 @@ pub fn run() {
             commands::queue::add_queue_items,
             commands::queue::import_queue_batch_text,
             commands::queue::import_queue_batch_file,
+            commands::queue::export_queue_batch_file,
             commands::queue::import_queue_drop,
             commands::queue::remove_queue_item,
             commands::queue::clear_queue,
@@ -895,14 +902,21 @@ mod tests {
         )
         .expect("write legacy history");
 
-        let state = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
+        let mut state = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
             .expect("init state");
+        // Force the official API to resolve to no addresses for the offline IPC test.
+        state.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve_to_addrs("api.github.com", &[])
+            .build()
+            .unwrap();
 
         let app = tauri::test::mock_builder()
             .manage(state)
             .invoke_handler(tauri::generate_handler![
                 commands::get_app_info,
                 commands::get_tools_status,
+                commands::check_app_update,
                 commands::install_or_update_tool,
                 commands::get_settings,
                 commands::save_settings,
@@ -932,6 +946,21 @@ mod tests {
         .expect("get_app_info response");
         let info_json: serde_json::Value = info_res.deserialize().expect("deserialize AppInfo");
         assert_eq!(info_json["app_id"], APP_ID);
+
+        let update_error = tauri::test::get_ipc_response(
+            &webview,
+            tauri::webview::InvokeRequest {
+                cmd: "check_app_update".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "http://tauri.localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect_err("offline check must return a network error");
+        assert_eq!(update_error["code"], "NETWORK_ERROR");
 
         // 2. get_settings
         let settings_res = tauri::test::get_ipc_response(
@@ -1549,6 +1578,7 @@ mod tests {
                 commands::queue::add_queue_items,
                 commands::queue::import_queue_batch_text,
                 commands::queue::import_queue_batch_file,
+                commands::queue::export_queue_batch_file,
                 commands::queue::import_queue_drop,
                 commands::queue::remove_queue_item,
                 commands::queue::clear_queue,
@@ -1654,6 +1684,20 @@ mod tests {
         .expect("deserialize batch file");
         assert_eq!(file_imp.added_items.len(), 1);
         let item4 = file_imp.added_items[0].clone();
+
+        let export: crate::queue::QueueExportResult = invoke_cmd(
+            "export_queue_batch_file",
+            serde_json::json!({ "path": work.path().join("export.txt") }),
+        )
+        .expect("export_queue_batch_file")
+        .deserialize()
+        .expect("deserialize export");
+        assert_eq!(export.exported_count, 4);
+        assert!(
+            fs::read_to_string(export.path)
+                .unwrap()
+                .contains(&item4.url)
+        );
 
         let drop_imp: BatchImportResponse = invoke_cmd(
             "import_queue_drop",

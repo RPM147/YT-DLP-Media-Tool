@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { copyToClipboard, pickFile, type QueueItemStatus } from "../lib/api";
+  import { DEFAULT_OUTPUT_TEMPLATE, copyToClipboard, parseAppError, pickFile, saveFile, type QueueItemStatus } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
@@ -7,6 +7,7 @@
     queueStore,
     settingsStore,
     toastStore,
+    uiStore,
   } from "../lib/stores";
   import { formatBytes, formatCountdown, formatSpeed } from "../lib/utils/format";
 
@@ -42,10 +43,21 @@
     }
   }
 
+  function textFilters() {
+    return [{ name: t("queue.textList"), extensions: ["txt"] }];
+  }
+
+  async function exportBatchFile() {
+    try {
+      const path = await saveFile(t("queue.exportFile"), textFilters(), "queue-export.txt");
+      if (path) await queueStore.exportPendingToFile(path);
+    } catch (err) {
+      toastStore.error(t("queue.exportFailed", { error: parseAppError(err).message }));
+    }
+  }
+
   async function importBatchFile() {
-    const picked = await pickFile(t("queue.importFile"), [
-      { name: "Text URL List", extensions: ["txt"] },
-    ]);
+    const picked = await pickFile(t("queue.importFile"), textFilters());
     if (!picked) return;
     const opts = downloadsStore.buildCurrentOptions();
     await queueStore.importFile(picked, opts);
@@ -284,6 +296,16 @@
             <Icon name="file" size={13} />
             <span>{t("queue.importFile")}</span>
           </button>
+
+          <button
+            type="button"
+            disabled={!queueStore.items.some((item) => item.status !== "done")}
+            onclick={() => void exportBatchFile()}
+            class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
+          >
+            <Icon name="download" size={13} />
+            <span>{t("queue.exportFile")}</span>
+          </button>
         </div>
         <span class="text-[11px]" style="color: var(--text-muted);">
           {t("queue.dropHint")}
@@ -429,6 +451,10 @@
     {:else}
       {#each queueStore.items as item, idx (item.id)}
         {@const tel = queueStore.telemetry[item.id]}
+        {@const opts = item.options}
+        {@const action = item.status === "queued" ? t("common.pause")
+          : item.status === "downloading" ? t("common.cancel")
+          : item.status === "cancelled" ? t("common.resume") : t("common.retry")}
         <article
           class="panel-card space-y-2.5 p-3.5"
           style={item.status === "downloading"
@@ -454,6 +480,37 @@
               <p class="mt-0.5 truncate text-xs" style="color: var(--text-muted);">
                 {item.url}
               </p>
+              <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]" style="color: var(--text-secondary);">
+                <button
+                  type="button"
+                  class="flex min-w-0 max-w-full cursor-pointer items-center gap-1 hover:underline"
+                  title={opts.output_dir}
+                  onclick={() => void uiStore.openPath(opts.output_dir)}
+                >
+                  <Icon name="folder" size={13} />
+                  <span class="truncate font-mono">{opts.output_dir}</span>
+                </button>
+                {#if opts.quality === "Audio Only"}
+                  <span class="badge-muted rounded px-1.5 py-0.5">
+                    {opts.audio_quality === "best" ? t("options.audioBest") : `${opts.audio_quality} kbps`}
+                  </span>
+                {/if}
+                {#if opts.output_template && opts.output_template !== DEFAULT_OUTPUT_TEMPLATE}
+                  <span class="badge-muted rounded px-1.5 py-0.5" title={opts.output_template}>{t("queue.template")}</span>
+                {/if}
+                {#if opts.rate_limit}
+                  <span class="badge-muted rounded px-1.5 py-0.5">{opts.rate_limit}/s</span>
+                {/if}
+                {#if opts.proxy_url}
+                  <span class="badge-muted rounded px-1.5 py-0.5">{t("queue.proxy")}</span>
+                {/if}
+                {#if opts.embed_chapters}
+                  <span class="badge-muted rounded px-1.5 py-0.5">{t("queue.chapters")}</span>
+                {/if}
+                {#if opts.sponsorblock_mode === "mark" || opts.sponsorblock_mode === "remove"}
+                  <span class="badge-muted rounded px-1.5 py-0.5">SponsorBlock · {t(`options.mode.${opts.sponsorblock_mode}`)}</span>
+                {/if}
+              </div>
             </div>
 
             <!-- Item Actions -->
@@ -483,21 +540,21 @@
                 <button
                   type="button"
                   onclick={() => void queueStore.cancelItem(item.id)}
-                  title={t("common.cancel")}
-                  class="btn-danger flex items-center gap-1 px-2.5 py-1 text-xs"
+                  title={action}
+                  class={`${item.status === "queued" ? "btn-secondary" : "btn-danger"} flex items-center gap-1 px-2.5 py-1 text-xs`}
                 >
                   <Icon name="stop" size={12} />
-                  <span>{t("common.cancel")}</span>
+                  <span>{action}</span>
                 </button>
               {:else}
                 <button
                   type="button"
                   onclick={() => void queueStore.retryItem(item.id)}
-                  title={t("common.retry")}
+                  title={action}
                   class="btn-secondary flex items-center gap-1 px-2.5 py-1 text-xs"
                 >
-                  <Icon name="refresh" size={12} />
-                  <span>{t("common.retry")}</span>
+                  <Icon name={item.status === "cancelled" ? "play" : "refresh"} size={12} />
+                  <span>{action}</span>
                 </button>
               {/if}
 

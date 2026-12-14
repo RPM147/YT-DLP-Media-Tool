@@ -1,5 +1,18 @@
 // 100% type-compatible mirror of Rust Tauri v2 backend models (`src-tauri/src/`).
 
+export const DEFAULT_OUTPUT_TEMPLATE = "%(title)s.%(ext)s";
+export const OUTPUT_TEMPLATE_PRESETS = [
+  DEFAULT_OUTPUT_TEMPLATE,
+  "%(title)s [%(id)s].%(ext)s",
+  "%(uploader)s/%(title)s [%(id)s].%(ext)s",
+] as const;
+
+export const SPONSORBLOCK_MODES = ["off", "mark", "remove"] as const;
+export type SponsorBlockMode = (typeof SPONSORBLOCK_MODES)[number];
+export const SPONSORBLOCK_CATEGORIES = [
+  "sponsor", "intro", "outro", "selfpromo", "interaction",
+] as const;
+
 export const AUDIO_FORMATS = ["mp3", "aac", "flac", "wav", "opus", "m4a"] as const;
 export const VIDEO_FORMATS = ["mp4", "webm", "mkv"] as const;
 export const AUDIO_QUALITIES = ["best", "320", "256", "192", "128", "96"] as const;
@@ -97,6 +110,19 @@ export interface ToolsStatusReport {
   tools: ToolStatus[];
 }
 
+export interface AppUpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  release_url: string;
+  installer_name?: string | null;
+  installer_url?: string | null;
+  checksum_url?: string | null;
+  installer_sha256?: string | null;
+  published_at?: string | null;
+}
+
 export interface ToolInstallResult {
   tool: ToolKind;
   path: string;
@@ -110,7 +136,16 @@ export type ThemeMode = "dark" | "light";
 export type AppLanguage = "en" | "tr";
 export type TranscriptOutputFormat = (typeof TRANSCRIPT_OUTPUT_FORMATS)[number];
 
-export interface AppSettings {
+export interface AdvancedDownloadOptions {
+  output_template: string;
+  rate_limit?: string | null;
+  proxy_url?: string | null;
+  embed_chapters: boolean;
+  sponsorblock_mode: SponsorBlockMode;
+  sponsorblock_categories: string[];
+}
+
+export interface AppSettings extends AdvancedDownloadOptions {
   download_path: string;
   default_quality: string;
   default_format: string;
@@ -228,7 +263,7 @@ export interface SearchResult {
   view_count?: number | null;
 }
 
-export interface DownloadOptions {
+export interface DownloadOptions extends AdvancedDownloadOptions {
   url: string;
   quality: string;
   format: string;
@@ -365,6 +400,11 @@ export interface QueueSnapshot {
   summary: QueueSummary;
   items: QueueItem[];
   schedule: ScheduleStatus;
+}
+
+export interface QueueExportResult {
+  path: string;
+  exported_count: number;
 }
 
 export interface BatchImportResponse {
@@ -803,6 +843,19 @@ export interface TranscriptDirectorySearchResult {
   hits: TranscriptDirectorySearchHit[];
 }
 
+export function normalizeAdvancedOptions(
+  source?: Partial<AdvancedDownloadOptions>
+): AdvancedDownloadOptions {
+  return {
+    output_template: source?.output_template?.trim() || DEFAULT_OUTPUT_TEMPLATE,
+    rate_limit: source?.rate_limit?.trim() || null,
+    proxy_url: source?.proxy_url?.trim() || null,
+    embed_chapters: source?.embed_chapters ?? false,
+    sponsorblock_mode: source?.sponsorblock_mode ?? "off",
+    sponsorblock_categories: [...(source?.sponsorblock_categories ?? ["sponsor"])],
+  };
+}
+
 export function createDefaultSettings(): AppSettings {
   return {
     download_path: "",
@@ -811,6 +864,7 @@ export function createDefaultSettings(): AppSettings {
     default_audio_quality: "192",
     embed_subtitles: false,
     embed_thumbnail: false,
+    ...normalizeAdvancedOptions(),
     embed_metadata: true,
     write_description: false,
     max_history: 50,
@@ -856,6 +910,7 @@ export function createDefaultDownloadOptions(
     concurrent_fragments: settings?.concurrent_fragments ?? 4,
     start_time: null,
     end_time: null,
+    ...normalizeAdvancedOptions(settings),
     embed_metadata: settings?.embed_metadata ?? true,
     cookie_source: cookieSource,
     download_id: null,

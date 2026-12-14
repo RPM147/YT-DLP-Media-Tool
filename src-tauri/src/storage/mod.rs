@@ -11,8 +11,14 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::tools::{MANAGED_APP_DIR_NAME, ToolKind};
+use crate::ytdlp::args::{
+    normalize_sponsorblock_categories, validate_output_template, validate_proxy_url,
+    validate_rate_limit,
+};
 use crate::ytdlp::cookies::normalize_browser_name;
-use crate::ytdlp::models::CookieSource;
+use crate::ytdlp::models::{
+    CookieSource, DEFAULT_OUTPUT_TEMPLATE, SponsorBlockMode, default_sponsorblock_categories,
+};
 
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DATABASE_FILENAME: &str = "app.db";
@@ -69,6 +75,14 @@ pub struct AppSettings {
     pub transcript_delay: f64,
 
     // New v3 fields
+    pub output_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    pub embed_chapters: bool,
+    pub sponsorblock_mode: SponsorBlockMode,
+    pub sponsorblock_categories: Vec<String>,
     pub cookie_source: CookieSource,
     pub theme_mode: ThemeMode,
     pub language: AppLanguage,
@@ -107,6 +121,12 @@ impl Default for AppSettings {
             transcript_progress_interval: 10,
             transcript_delay: 0.5,
             cookie_source: CookieSource::None,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            rate_limit: None,
+            proxy_url: None,
+            embed_chapters: false,
+            sponsorblock_mode: SponsorBlockMode::Off,
+            sponsorblock_categories: default_sponsorblock_categories(),
             theme_mode: ThemeMode::Dark,
             language: AppLanguage::En,
             max_concurrent_downloads: 2,
@@ -147,6 +167,17 @@ impl AppSettings {
             &mut self.transcript_languages,
             defaults.transcript_languages,
         );
+
+        self.output_template =
+            validate_output_template(&self.output_template).unwrap_or(defaults.output_template);
+        self.rate_limit = validate_rate_limit(self.rate_limit.as_deref()).unwrap_or_default();
+        self.proxy_url = validate_proxy_url(self.proxy_url.as_deref()).unwrap_or_default();
+        self.sponsorblock_categories =
+            normalize_sponsorblock_categories(&self.sponsorblock_categories, false)
+                .unwrap_or_default();
+        if self.sponsorblock_categories.is_empty() {
+            self.sponsorblock_categories = defaults.sponsorblock_categories;
+        }
 
         let normalized_format = self.transcript_output_format.trim().to_ascii_lowercase();
         if matches!(normalized_format.as_str(), "both" | "txt" | "md") {
@@ -447,6 +478,43 @@ pub fn load_or_init_settings(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn advanced_download_settings_upgrade_sanitize_and_round_trip() {
+        let data = tempdir().unwrap();
+        let path = data.path().join(SETTINGS_FILENAME);
+        fs::write(&path, r#"{"default_quality":"720p"}"#).unwrap();
+        let mut settings = load_or_init_settings(data.path(), None).unwrap();
+        assert_eq!(settings.default_quality, "720p");
+        assert_eq!(settings.output_template, DEFAULT_OUTPUT_TEMPLATE);
+        assert!(settings.rate_limit.is_none() && settings.proxy_url.is_none());
+        assert!(!settings.embed_chapters);
+        assert_eq!(settings.sponsorblock_mode, SponsorBlockMode::Off);
+        assert_eq!(settings.sponsorblock_categories, ["sponsor"]);
+
+        settings.output_template = " %(id)s.%(ext)s ".into();
+        settings.rate_limit = Some("500k".into());
+        settings.proxy_url = Some("https://example.com".into());
+        settings.embed_chapters = true;
+        settings.sponsorblock_mode = SponsorBlockMode::Remove;
+        settings.sponsorblock_categories = [" Intro ", "intro", "unknown", "preview"]
+            .map(String::from)
+            .into();
+        let saved = save_settings_to_path(&path, &settings).unwrap();
+        assert_eq!(saved.output_template, "%(id)s.%(ext)s");
+        assert_eq!(saved.rate_limit.as_deref(), Some("500K"));
+        assert_eq!(saved.sponsorblock_categories, ["intro", "preview"]);
+        assert_eq!(load_or_init_settings(data.path(), None).unwrap(), saved);
+
+        settings.output_template = "../x".into();
+        settings.rate_limit = Some("-1".into());
+        settings.proxy_url = Some("file:///x".into());
+        settings.sponsorblock_categories = vec!["invalid".into()];
+        settings.sanitize();
+        assert_eq!(settings.output_template, DEFAULT_OUTPUT_TEMPLATE);
+        assert!(settings.rate_limit.is_none() && settings.proxy_url.is_none());
+        assert_eq!(settings.sponsorblock_categories, ["sponsor"]);
+    }
 
     #[test]
     fn imports_legacy_mediafetch_settings_preserving_valid_fields_and_v3_defaults() {

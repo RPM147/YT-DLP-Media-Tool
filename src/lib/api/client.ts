@@ -2,6 +2,7 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AppInfo,
   AppSettings,
+  AppUpdateCheckResult,
   BatchImportResponse,
   BrowserProfileStatus,
   CookieSource,
@@ -15,6 +16,7 @@ import type {
   QueueAddRequest,
   QueueEvent,
   QueueItem,
+  QueueExportResult,
   QueueSnapshot,
   QueueSummary,
   ScheduleStatus,
@@ -90,6 +92,10 @@ export function getAppInfo(): Promise<AppInfo> {
 
 export function openLocalOutput(path: string): Promise<void> {
   return call<void>("open_local_output", { path });
+}
+
+export function checkAppUpdate(): Promise<AppUpdateCheckResult> {
+  return call<AppUpdateCheckResult>("check_app_update");
 }
 
 export function getToolsStatus(): Promise<ToolsStatusReport> {
@@ -215,6 +221,13 @@ export function importQueueBatchFile(
     path,
     options: options ?? null,
   });
+}
+
+export function exportQueueBatchFile(
+  path: string,
+  includeCompleted = false
+): Promise<QueueExportResult> {
+  return call<QueueExportResult>("export_queue_batch_file", { path, includeCompleted });
 }
 
 export function importQueueDrop(

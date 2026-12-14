@@ -1,8 +1,10 @@
 import {
+  checkAppUpdate,
   getToolsStatus,
   installOrUpdateTool,
   isTauriRuntime,
   parseAppError,
+  type AppUpdateCheckResult,
   type ToolInstallResult,
   type ToolKind,
   type ToolsStatusReport,
@@ -13,6 +15,9 @@ import { logsStore } from "./logs.svelte";
 import { toastStore } from "./toast.svelte";
 
 class ToolsStore {
+  appUpdate = $state<AppUpdateCheckResult | null>(null);
+  checkingAppUpdate = $state(false);
+  appUpdateError = $state<string | null>(null);
   report = $state<ToolsStatusReport | null>(null);
   loading = $state<boolean>(false);
   installing = $state<Partial<Record<ToolKind, boolean>>>({});
@@ -38,6 +43,23 @@ class ToolsStore {
 
   isInstalling(tool: ToolKind): boolean {
     return Boolean(this.installing[tool]);
+  }
+
+  async checkAppUpdate(): Promise<AppUpdateCheckResult | null> {
+    if (this.checkingAppUpdate) return null;
+    this.checkingAppUpdate = true;
+    this.appUpdateError = null;
+    this.appUpdate = null;
+    try {
+      const result = await checkAppUpdate();
+      this.appUpdate = result;
+      return result;
+    } catch (err) {
+      this.appUpdateError = parseAppError(err).message;
+      return null;
+    } finally {
+      this.checkingAppUpdate = false;
+    }
   }
 
   async refresh(): Promise<ToolsStatusReport | null> {
@@ -125,6 +147,9 @@ class ToolsStore {
   }
 
   reset(): void {
+    this.appUpdate = null;
+    this.appUpdateError = null;
+    this.checkingAppUpdate = false;
     this.report = null;
     this.loading = false;
     this.installing = {};

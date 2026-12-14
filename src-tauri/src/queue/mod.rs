@@ -114,6 +114,12 @@ pub struct QueueSnapshot {
     pub schedule: ScheduleStatus,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueExportResult {
+    pub path: String,
+    pub exported_count: usize,
+}
+
 /// Result returned when batch-importing URLs from text, `.txt` files, or drag-and-drop.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BatchImportResponse {
@@ -487,6 +493,54 @@ impl QueueManager {
             added.push(self.add_item(request)?);
         }
         Ok(added)
+    }
+
+    pub fn format_export_text(&self, include_completed: bool) -> AppResult<(String, usize)> {
+        let mut seen = HashSet::new();
+        let mut content = format!("{}\n", batch::EXPORT_HEADER);
+        for item in self.list_items()? {
+            if !include_completed && item.status == QueueItemStatus::Done {
+                continue;
+            }
+            let url = validate_media_url(&item.url)?;
+            if seen.insert(url.clone()) {
+                content.push_str(&url);
+                content.push('\n');
+            }
+        }
+        if seen.is_empty() {
+            return Err(AppError::Validation(
+                "No queue URLs available to export".into(),
+            ));
+        }
+        Ok((content, seen.len()))
+    }
+
+    pub fn export_batch_file(
+        &self,
+        path: &Path,
+        include_completed: bool,
+    ) -> AppResult<QueueExportResult> {
+        let raw = path.to_string_lossy();
+        if raw.trim().is_empty()
+            || raw.chars().any(char::is_control)
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            || path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(':'))
+        {
+            return Err(AppError::Validation(
+                "Choose a valid .txt file for queue export".into(),
+            ));
+        }
+        let (content, exported_count) = self.format_export_text(include_completed)?;
+        crate::storage::atomic_write_bytes(path, content.as_bytes())?;
+        Ok(QueueExportResult {
+            path: raw.into_owned(),
+            exported_count,
+        })
     }
 
     pub fn import_batch_text(
@@ -1763,6 +1817,12 @@ fn default_options_from_settings(settings: &AppSettings, url: &str) -> DownloadO
         start_time: None,
         end_time: None,
         embed_metadata: settings.embed_metadata,
+        output_template: settings.output_template.clone(),
+        rate_limit: settings.rate_limit.clone(),
+        proxy_url: settings.proxy_url.clone(),
+        embed_chapters: settings.embed_chapters,
+        sponsorblock_mode: settings.sponsorblock_mode,
+        sponsorblock_categories: settings.sponsorblock_categories.clone(),
         cookie_source: Default::default(),
         download_id: None,
     }
@@ -2004,6 +2064,91 @@ printf 'RPM_DONE:{{"title":"Title %s","ext":"mp4","webpage_url":"%s","filepath":
             fs::set_permissions(&sh_path, perms).expect("chmod");
             sh_path
         }
+    }
+
+    #[test]
+    fn default_queue_options_inherit_advanced_settings() {
+        let settings = AppSettings {
+            output_template: "%(id)s.%(ext)s".into(),
+            rate_limit: Some("2M".into()),
+            proxy_url: Some("http://localhost:80".into()),
+            embed_chapters: true,
+            sponsorblock_mode: crate::ytdlp::models::SponsorBlockMode::Mark,
+            sponsorblock_categories: vec!["intro".into()],
+            ..Default::default()
+        };
+        let request = QueueAddRequest {
+            url: "https://example.org".into(),
+            title: None,
+            options: None,
+        };
+        let (_, _, options) = prepare_queue_item_input(&request, &settings).unwrap();
+        assert_eq!(options.output_template, settings.output_template);
+        assert_eq!(options.rate_limit, settings.rate_limit);
+        assert_eq!(options.proxy_url, settings.proxy_url);
+        assert!(options.embed_chapters);
+        assert_eq!(options.sponsorblock_mode, settings.sponsorblock_mode);
+        assert_eq!(
+            options.sponsorblock_categories,
+            settings.sponsorblock_categories
+        );
+    }
+
+    #[test]
+    fn export_validates_path_and_round_trips_ordered_unique_urls() {
+        let work = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let (queue, _, _) = create_test_queue(
+            db.clone(),
+            work.path(),
+            Path::new("stub"),
+            2,
+            false,
+            AppLanguage::En,
+        );
+        let path = work.path().join("queue.TXT");
+        assert!(matches!(
+            queue.export_batch_file(&path, false),
+            Err(AppError::Validation(_))
+        ));
+        assert!(!path.exists());
+        for (id, status) in [
+            ("a", "done"),
+            ("b", "cancelled"),
+            ("c", "queued"),
+            ("b", "error"),
+            ("d", "downloading"),
+            ("e?token=end!", "error"),
+        ] {
+            db.append_queue_item(&format!("https://example.org/{id}"), id, "{}", status)
+                .unwrap();
+        }
+        for bad in ["", "list.exe", "bad\nname.txt", "list.txt.bat"] {
+            assert!(matches!(
+                queue.export_batch_file(&work.path().join(bad), false),
+                Err(AppError::Validation(_))
+            ));
+        }
+        let result = queue.export_batch_file(&path, false).unwrap();
+        assert_eq!(result.exported_count, 4);
+        assert_eq!(result.path, path.to_string_lossy());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# RPM's Media Tool queue export\nhttps://example.org/b\nhttps://example.org/c\nhttps://example.org/d\nhttps://example.org/e?token=end!\n"
+        );
+        assert_eq!(
+            queue.export_batch_file(&path, true).unwrap().exported_count,
+            5
+        );
+        let imported = queue.import_batch_file(&path, None).unwrap();
+        assert_eq!(
+            imported
+                .added_items
+                .iter()
+                .map(|i| i.url.clone())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d", "e?token=end!"].map(|id| format!("https://example.org/{id}"))
+        );
     }
 
     #[tokio::test]

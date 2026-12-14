@@ -6,9 +6,10 @@ pub mod ytdlp;
 pub use player::{launch_ffplay, resolve_player_preview};
 pub use queue::{
     add_queue_item, add_queue_items, cancel_queue_item, cancel_queue_schedule, clear_queue,
-    get_queue_schedule, get_queue_snapshot, import_queue_batch_file, import_queue_batch_text,
-    import_queue_drop, list_queue, remove_queue_item, reorder_queue, retry_failed_queue_items,
-    retry_queue_item, schedule_queue, start_queue, stop_queue, subscribe_queue_events,
+    export_queue_batch_file, get_queue_schedule, get_queue_snapshot, import_queue_batch_file,
+    import_queue_batch_text, import_queue_drop, list_queue, remove_queue_item, reorder_queue,
+    retry_failed_queue_items, retry_queue_item, schedule_queue, start_queue, stop_queue,
+    subscribe_queue_events,
 };
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,
@@ -30,7 +31,7 @@ use tauri::State;
 use crate::error::AppResult;
 use crate::storage::AppSettings;
 use crate::storage::db::HistoryEntry;
-use crate::tools::updater::ToolInstallResult;
+use crate::tools::updater::{AppUpdateCheckResult, ToolInstallResult};
 use crate::tools::{ToolKind, ToolsStatusReport};
 use crate::{AppInfo, AppState, build_app_info};
 
@@ -79,6 +80,11 @@ pub fn get_app_info() -> AppInfo {
 #[tauri::command]
 pub async fn get_tools_status(state: State<'_, AppState>) -> AppResult<ToolsStatusReport> {
     state.get_tools_status().await
+}
+
+#[tauri::command]
+pub async fn check_app_update(state: State<'_, AppState>) -> AppResult<AppUpdateCheckResult> {
+    state.check_app_update().await
 }
 
 #[tauri::command]

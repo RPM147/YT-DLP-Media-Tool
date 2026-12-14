@@ -41,6 +41,14 @@ describe("i18n EN/TR dictionary and reactive t()", () => {
     );
   });
 
+  it("translates queue actions and export counts", () => {
+    expect([t("common.pause"), t("common.resume")]).toEqual(["Pause", "Resume"]);
+    expect(t("queue.exportSuccess", { count: 2 })).toContain("2");
+    setLanguage("tr");
+    expect([t("common.pause"), t("common.resume")]).toEqual(["Duraklat", "Devam Et"]);
+    expect(t("queue.exportSuccess", { count: 2 })).toContain("2");
+  });
+
   it("maintains 100% key parity and placeholder parity between EN and TR", () => {
     const enKeys = Object.keys(en).sort();
     const trKeys = Object.keys(tr).sort();

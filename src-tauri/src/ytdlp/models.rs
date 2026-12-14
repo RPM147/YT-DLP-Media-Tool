@@ -4,6 +4,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::db::HistoryEntry;
 
+pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s.%(ext)s";
+pub const SPONSORBLOCK_CATEGORIES: &[&str] = &[
+    "sponsor",
+    "intro",
+    "outro",
+    "selfpromo",
+    "interaction",
+    "preview",
+    "music_offtopic",
+    "filler",
+];
+
+pub fn default_sponsorblock_categories() -> Vec<String> {
+    vec!["sponsor".to_string()]
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SponsorBlockMode {
+    #[default]
+    Off,
+    Mark,
+    Remove,
+}
+
 pub const AUDIO_FORMATS: &[&str] = &["mp3", "aac", "flac", "wav", "opus", "m4a"];
 pub const VIDEO_FORMATS: &[&str] = &["mp4", "webm", "mkv"];
 pub const AUDIO_QUALITIES: &[&str] = &["best", "320", "256", "192", "128", "96"];
@@ -181,6 +206,14 @@ pub struct DownloadOptions {
     pub start_time: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time: Option<String>,
+    pub output_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    pub embed_chapters: bool,
+    pub sponsorblock_mode: SponsorBlockMode,
+    pub sponsorblock_categories: Vec<String>,
     pub embed_metadata: bool,
     pub cookie_source: CookieSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,6 +236,12 @@ impl Default for DownloadOptions {
             concurrent_fragments: 4,
             start_time: None,
             end_time: None,
+            output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
+            rate_limit: None,
+            proxy_url: None,
+            embed_chapters: false,
+            sponsorblock_mode: SponsorBlockMode::Off,
+            sponsorblock_categories: default_sponsorblock_categories(),
             embed_metadata: true,
             cookie_source: CookieSource::None,
             download_id: None,

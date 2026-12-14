@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::ytdlp::args::validate_media_url;
 
+pub(super) const EXPORT_HEADER: &str = "# RPM's Media Tool queue export";
+
 /// Maximum `.txt` batch file size (10 MiB) to guard against accidentally dropping huge files.
 pub const MAX_BATCH_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -117,11 +119,26 @@ fn read_batch_text_file(path: &Path) -> AppResult<String> {
     Ok(text.to_string())
 }
 
+fn record_url(url: String, seen: &mut HashSet<String>, result: &mut BatchExtractResult) {
+    if seen.insert(url.clone()) {
+        result.urls.push(url);
+    } else {
+        result.duplicate_count += 1;
+    }
+}
+
 fn extract_text_into(text: &str, seen: &mut HashSet<String>, result: &mut BatchExtractResult) {
     let cleaned_text = text.trim_start_matches('\u{feff}');
+    let is_export = cleaned_text.lines().next() == Some(EXPORT_HEADER);
     for line in cleaned_text.lines() {
         let trimmed_line = line.trim();
         if trimmed_line.is_empty() || trimmed_line.starts_with('#') {
+            continue;
+        }
+
+        // Exports contain one exact URL per line. Punctuation can be part of the URL.
+        if is_export && let Ok(url) = validate_media_url(trimmed_line) {
+            record_url(url, seen, result);
             continue;
         }
 
@@ -131,13 +148,7 @@ fn extract_text_into(text: &str, seen: &mut HashSet<String>, result: &mut BatchE
                 if let Some(normalized) = clean_url_candidate(candidate) {
                     found_in_line = true;
                     match validate_media_url(&normalized) {
-                        Ok(valid) => {
-                            if seen.insert(valid.clone()) {
-                                result.urls.push(valid);
-                            } else {
-                                result.duplicate_count += 1;
-                            }
-                        }
+                        Ok(valid) => record_url(valid, seen, result),
                         Err(_) => {
                             result.skipped_count += 1;
                         }

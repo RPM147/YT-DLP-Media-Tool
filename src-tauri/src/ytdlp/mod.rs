@@ -802,6 +802,22 @@ where
         url: options.url.trim().to_string(),
     });
 
+    // yt-dlp may echo proxy credentials in logs and in the final error persisted by the queue.
+    let proxy_auth = options
+        .proxy_url
+        .as_deref()
+        .and_then(|url| url.split_once("://"))
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .and_then(|authority| authority.rsplit_once('@'))
+        .filter(|(auth, _)| !auth.is_empty())
+        .map(|(auth, _)| format!("{auth}@"));
+    let redact = |line: &mut String| {
+        if let Some(auth) = &proxy_auth
+            && line.contains(auth)
+        {
+            *line = line.replace(auth, "[redacted]@");
+        }
+    };
     let spec = build_ytdlp_process_spec(runtime, cli_args).max_captured_lines(512);
     let max_attempts = if has_trim_section {
         MAX_TRIM_FFMPEG_NETWORK_ATTEMPTS
@@ -819,7 +835,8 @@ where
         let mut seen_structured_progress = false;
         let mut seen_structured_postprocess = false;
 
-        let run_res = run_command_streaming(&spec, Some(cancel_token.clone()), |item| {
+        let run_res = run_command_streaming(&spec, Some(cancel_token.clone()), |mut item| {
+            redact(&mut item.line);
             let stream_name = match item.stream {
                 OutputStream::Stdout => "stdout",
                 OutputStream::Stderr => "stderr",
@@ -921,7 +938,7 @@ where
         })
         .await;
 
-        let output = match run_res {
+        let mut output = match run_res {
             Ok(out) => {
                 if cancel_token.is_cancelled() {
                     on_event(DownloadProgressEvent::Cancelled {
@@ -951,6 +968,13 @@ where
             break;
         }
 
+        if proxy_auth.is_some() {
+            output
+                .stderr
+                .iter_mut()
+                .chain(&mut output.stdout)
+                .for_each(redact);
+        }
         let err = map_ytdlp_failure(&output, &options.cookie_source);
         if attempt < max_attempts
             && !matches!(err, AppError::CookieDbLocked { .. })
@@ -1574,6 +1598,40 @@ mod tests {
             events.last(),
             Some(DownloadProgressEvent::Cancelled { download_id }) if download_id == "dl-cancel-1"
         ));
+    }
+
+    #[tokio::test]
+    async fn proxy_credentials_are_redacted_from_logs_and_queue_errors() {
+        let dir = tempdir().unwrap();
+        let stub = write_stub_script(
+            dir.path(),
+            "fake_proxy_error",
+            "echo ERROR: failed via http://alice:secret@localhost:8000 1>&2\nexit 1",
+        );
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: stub,
+            paths: YtDlpRuntimePaths::default(),
+        };
+        let options = DownloadOptions {
+            url: "https://example.org/media".into(),
+            output_dir: dir.path().to_string_lossy().into_owned(),
+            proxy_url: Some("http://alice:secret@localhost:8000".into()),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let err = run_download(
+            &options,
+            &runtime,
+            &Database::open_in_memory().unwrap(),
+            50,
+            &ActiveDownloads::default(),
+            |evt| events.push(evt),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("[redacted]@localhost"));
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(!json.contains("alice") && !json.contains("secret"));
     }
 
     #[tokio::test]

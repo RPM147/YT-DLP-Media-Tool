@@ -1,4 +1,4 @@
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isTauriRuntime, openLocalOutput } from "./client";
@@ -21,6 +21,7 @@ export interface NativeBridge {
     filters?: FileFilter[],
     defaultPath?: string
   ): Promise<string | null>;
+  saveFile(title?: string, filters?: FileFilter[], defaultPath?: string): Promise<string | null>;
   openLocalPath(path: string): Promise<void>;
   revealInFolder(path: string): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
@@ -55,6 +56,11 @@ const defaultBridge: NativeBridge = {
       filters,
     });
     return typeof selected === "string" ? selected : null;
+  },
+
+  async saveFile(title, filters, defaultPath) {
+    if (!isTauriRuntime()) return null;
+    return saveDialog({ title, filters, defaultPath });
   },
 
   async openLocalPath(path: string): Promise<void> {
@@ -146,6 +152,14 @@ export function pickFile(
   defaultPath?: string
 ): Promise<string | null> {
   return activeBridge.pickFile(title, filters, defaultPath);
+}
+
+export function saveFile(
+  title?: string,
+  filters?: FileFilter[],
+  defaultPath?: string
+): Promise<string | null> {
+  return activeBridge.saveFile(title, filters, defaultPath);
 }
 
 export function openLocalPath(path: string): Promise<void> {

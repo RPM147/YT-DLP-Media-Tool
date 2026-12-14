@@ -7,6 +7,7 @@ import {
   clearQueue,
   ensureQueueEventSubscription,
   getQueueSnapshot,
+  exportQueueBatchFile,
   importQueueBatchFile,
   importQueueBatchText,
   importQueueDrop,
@@ -24,6 +25,7 @@ import {
   type PostProcessStage,
   type QueueAddRequest,
   type QueueEvent,
+  type QueueExportResult,
   type QueueItem,
   type QueueSnapshot,
   type QueueSummary,
@@ -482,6 +484,20 @@ class QueueStore {
     } catch (err) {
       const parsed = parseAppError(err);
       toastStore.error(parsed.message);
+      return null;
+    }
+  }
+
+  async exportPendingToFile(
+    path: string,
+    includeCompleted = false
+  ): Promise<QueueExportResult | null> {
+    try {
+      const result = await exportQueueBatchFile(path, includeCompleted);
+      toastStore.success(t("queue.exportSuccess", { count: result.exported_count }));
+      return result;
+    } catch (err) {
+      toastStore.error(t("queue.exportFailed", { error: parseAppError(err).message }));
       return null;
     }
   }

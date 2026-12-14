@@ -4,6 +4,7 @@ import {
   downloadMedia,
   getInfo,
   getPlaylistEntries,
+  normalizeAdvancedOptions,
   isCancelledError,
   isCookieDbLockedError,
   parseAppError,
@@ -86,6 +87,7 @@ class DownloadsStore {
     if (this.isActive) return;
     this.options = {
       ...this.options,
+      ...normalizeAdvancedOptions(settings),
       quality: settings.default_quality,
       format: settings.default_format,
       output_dir: settings.download_path,
@@ -133,6 +135,7 @@ class DownloadsStore {
       ...this.options,
       url: (urlOverride ?? this.options.url).trim(),
       output_dir: this.options.output_dir.trim() || settingsStore.data.download_path,
+      ...normalizeAdvancedOptions(this.options),
       subtitle_langs: cleanSubtitleLangs.length > 0 ? cleanSubtitleLangs : ["en"],
       embed_thumbnail:
         this.options.embed_thumbnail && supportsThumbnailEmbed(this.options.format),
