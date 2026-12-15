@@ -5,10 +5,10 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  check-tag:
     runs-on: windows-latest
     defaults:
       run:
@@ -26,24 +26,30 @@ jobs:
           if (!$version -or $version -cne $package -or $version -cne $cargo -or $version -cne $tauri) {
             throw "Tag $env:GITHUB_REF_NAME must match package.json ($package), Cargo.toml ($cargo) and tauri.conf.json ($tauri)."
           }
+
+  ci:
+    needs: check-tag
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [check-tag, ci]
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run check
-      - run: npm run test
-      - run: npm run build
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      - run: cargo fmt --check
-        working-directory: src-tauri
-      - run: cargo test
-        working-directory: src-tauri
-      - run: cargo clippy --all-targets -- -D warnings
-        working-directory: src-tauri
       - run: npm run tauri build
       - name: Stage installer and SHA256 checksum
         run: |

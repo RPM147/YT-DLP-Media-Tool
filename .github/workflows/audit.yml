@@ -1,0 +1,37 @@
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: '17 5 * * 1' # Monday at 05:17 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - src-tauri/Cargo.lock
+      - src-tauri/Cargo.toml
+      - package-lock.json
+      - package.json
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+          fallback: none
+      - run: cargo audit
+        working-directory: src-tauri
+
+  npm:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm audit --omit=dev
