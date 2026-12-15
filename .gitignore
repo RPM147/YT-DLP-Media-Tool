@@ -29,3 +29,7 @@ test_downloads/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local AI agent instructions
+AGENTS.md
+CLAUDE.md
