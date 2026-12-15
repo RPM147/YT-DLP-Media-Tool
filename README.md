@@ -4,6 +4,8 @@
 
 Download video and audio, schedule a batch, preview streams and build searchable transcript archives on Windows x64. Version 3.1.0 uses Rust, Tauri v2 and Svelte 5. English is the default language. Turkish is available in Settings.
 
+See the [changelog](CHANGELOG.md) for new features and fixes in each release.
+
 ## Install on Windows
 
 1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe.sha256) from [v3.1.0](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.1.0). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.

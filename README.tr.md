@@ -4,6 +4,8 @@
 
 Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.1.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
+Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde](CHANGELOG.md) bulabilirsiniz.
+
 ## Windows kurulumu
 
 1. [v3.1.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.1.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
