@@ -12,28 +12,39 @@ fn write_atomic(path: &str, text: &str) -> io::Result<()> {
     fs::rename(tmp, path)
 }
 
+mod media;
+
+fn spawn_sleeper() -> io::Result<process::Child> {
+    let mut child = Command::new(env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    child
+        .arg("sleep")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    let exe = env::current_exe()?;
+    if args.first().is_none_or(|arg| arg != "sleep") && exe.with_extension("inputs").is_file() {
+        return media::run(&exe, &args);
+    }
     match args[0].as_str() {
         "tree" => {
-            let mut child = Command::new(env::current_exe()?);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                child.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
-            let grandchild = child
-                .arg("sleep")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
+            let grandchild = spawn_sleeper()?;
             println!("PARENT_PID={}", process::id());
             println!("GRANDCHILD_PID={}", grandchild.id());
             io::stdout().flush()?;
             thread::sleep(SLEEP);
         }
         "sleep" => thread::sleep(SLEEP),
+        "-version" | "--version" => println!("stub version 1.0"),
         "echo-both" => {
             println!("hello-out");
             eprintln!("hello-err");

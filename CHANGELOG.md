@@ -4,6 +4,19 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Start with a preset for 1080p video, MP3 podcasts or MKV archives. Save up to 50 of your own, optionally including the output folder.
+- Choose video and audio streams by codec and language, compare estimated sizes and see container compatibility tips.
+- Skip videos already recorded in a download archive. Choose a text file, check the entry count or clear the archive in Settings.
+- Get a warning when you add a link that is already queued or downloading. Choose **Add Anyway** to keep both copies.
+- Keep Windows awake during downloads, transcript jobs and scheduled queue waits while allowing the display to turn off.
+- Choose a one-time action when the queue finishes. Open the output folder immediately, or quit the app or put the PC to sleep after a 30-second countdown. Cancel from any page with Escape or by starting a download.
+
+### Changed
+
+- Batch imports skip links already queued or downloading, including equivalent YouTube watch links.
+
 ## [3.1.0] - 2026-12-14
 
 ### Added

@@ -1,0 +1,165 @@
+//! Native media CLI responses. Each test supplies its own input files next to the executable.
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Duration;
+use std::{fs, process, thread};
+
+fn fail(message: &str) -> ! {
+    eprintln!("ERROR: {message}");
+    process::exit(1);
+}
+
+fn print_file(path: &str) -> io::Result<()> {
+    print!("{}", fs::read_to_string(path)?);
+    io::stdout().flush()
+}
+
+fn progress() {
+    eprintln!(
+        "RPM_DL|downloading|1048576|2097152|NA|50.0%|1048576.0|1.00MiB/s|1|00:01|2|4|Demo Track.mp4"
+    );
+}
+
+pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
+    let inputs = fs::read_to_string(exe.with_extension("inputs"))?;
+    let files: Vec<_> = inputs.lines().collect();
+    let mode = exe.file_stem().unwrap().to_str().unwrap();
+    let url = args.last().map(String::as_str).unwrap_or_default();
+    let has = |flag| args.iter().any(|a| a == flag);
+    match mode {
+        "player" => super::write_atomic(files[0], &args.join(" ")),
+        "info" | "done" => print_file(files[0]),
+        "empty" => Ok(()),
+        "ipc" if has("--yes-playlist") => print_file(files[1]),
+        "ipc" if url.starts_with("ytsearch") => print_file(files[2]),
+        "ipc" if has("--dump-single-json") => print_file(files[3]),
+        "preview" if has("--dump-single-json") => {
+            print_file(files[if url.contains("split1") { 1 } else { 2 }])
+        }
+        "demo" | "ipc" | "preview" | "channel" => {
+            eprintln!("[youtube] Extracting URL");
+            if mode == "demo" {
+                progress();
+            } else {
+                eprintln!(
+                    "RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|Channel Video.mp4"
+                );
+            }
+            eprintln!("RPM_PP|started|Merger|Demo Track.mp4");
+            eprintln!("RPM_PP|finished|Merger|Demo Track.mp4");
+            print_file(files[0])
+        }
+        "subtitles" | "transcript" => {
+            if has("--flat-playlist") {
+                return print_file(files[0]);
+            }
+            if has("--write-subs") || has("--write-auto-subs") {
+                let output = args.windows(2).find(|pair| pair[0] == "-o").unwrap();
+                let filename = if mode == "subtitles" {
+                    "vid1.tr.vtt"
+                } else {
+                    "tv1.en.vtt"
+                };
+                fs::copy(files[1], Path::new(&output[1]).with_file_name(filename))?;
+                return Ok(());
+            }
+            print_file(files[2])
+        }
+        "archive" => {
+            let path = &args
+                .windows(2)
+                .find(|pair| pair[0] == "--download-archive")
+                .unwrap()[1];
+            fs::write(path, "youtube old\n")?;
+            eprintln!("[download] old has already been recorded in the archive");
+            println!("[download] other has already been recorded in the archive");
+            Ok(())
+        }
+        "edge" => fail("Could not copy Edge cookie database."),
+        "chrome" => fail("Could not copy Chrome cookie database."),
+        "proxy" => fail("failed via http://alice:secret@localhost:8000"),
+        "slow" => {
+            progress();
+            thread::sleep(super::SLEEP);
+            Ok(())
+        }
+        "extract" => {
+            eprintln!("RPM_PP|started|ExtractAudio|{}", files[0]);
+            eprintln!("[ExtractAudio] Destination: {}", files[1]);
+            eprintln!("RPM_PP|finished|ExtractAudio|{}", files[0]);
+            Ok(())
+        }
+        "retry" | "cookie_retry" => {
+            if Path::new(files[0]).exists() {
+                return print_file(files[1]);
+            }
+            fs::write(files[0], "1")?;
+            if mode == "cookie_retry" {
+                fail("Could not copy Chrome cookie database.")
+            }
+            if let Some(first) = files.get(2) {
+                print_file(first)?;
+            }
+            fail("ffmpeg exited with code 4294967158")
+        }
+        "private" => {
+            writeln!(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(files[0])?,
+                "call"
+            )?;
+            println!("[youtube] Downloading: Why FFmpeg timed out on my server");
+            fail("Video unavailable. This video is private.")
+        }
+        "parallel" | "tree" | "stop" | "clear" => {
+            let id = process::id();
+            match mode {
+                "parallel" => {
+                    let stats = Path::new(files[1]);
+                    let slot = stats.join(format!("active_{id}.tmp"));
+                    fs::write(&slot, "1")?;
+                    thread::sleep(Duration::from_millis(120));
+                    let count = stats
+                        .read_dir()?
+                        .flatten()
+                        .filter(|f| f.file_name().to_string_lossy().starts_with("active_"))
+                        .count();
+                    fs::write(stats.join(format!("sample_{id}.txt")), count.to_string())?;
+                    progress();
+                    thread::sleep(Duration::from_millis(220));
+                    fs::remove_file(slot)?;
+                }
+                "tree" if url.contains("slow") || url.contains("removable") => {
+                    let mut child = super::spawn_sleeper()?;
+                    super::write_atomic(files[1], &format!("{id},{}", child.id()))?;
+                    progress();
+                    child.wait()?;
+                }
+                "tree" => thread::sleep(Duration::from_millis(250)),
+                "stop" if url.contains("sleepy") => {
+                    fs::write(files[1], "1")?;
+                    thread::sleep(super::SLEEP);
+                }
+                "stop" if Path::new(files[2]).exists() => fail("simulated transient failure"),
+                "clear" if url.contains("hold") => {
+                    fs::write(files[1], "1")?;
+                    progress();
+                    thread::sleep(super::SLEEP);
+                }
+                _ => {}
+            }
+            eprintln!(
+                "RPM_DL|downloading|524288|524288|NA|100.0%|262144.0|256.00KiB/s|0|00:00|2|2|queued_sample.mp4"
+            );
+            eprintln!("RPM_PP|started|Merger|queued_sample.mp4");
+            let path = files[0].replace('\\', "\\\\");
+            println!(
+                r#"RPM_DONE:{{"title":"Title {url}","ext":"mp4","webpage_url":"{url}","filepath":"{path}"}}"#
+            );
+            Ok(())
+        }
+        _ => panic!("unknown media fixture {mode}"),
+    }
+}

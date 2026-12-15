@@ -49,6 +49,7 @@ pub enum ParsedOutputLine {
     PostProcess(PostProcessSnapshot),
     CompletedItem(CompletionRecord),
     Destination(String),
+    ArchiveSkipped(String),
     Other,
 }
 
@@ -105,6 +106,13 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedOutputLine {
 
     if let Some(dest) = parse_destination_line(trimmed) {
         return ParsedOutputLine::Destination(dest);
+    }
+
+    if trimmed
+        .to_ascii_lowercase()
+        .contains("has already been recorded in the archive")
+    {
+        return ParsedOutputLine::ArchiveSkipped(trimmed.to_owned());
     }
 
     if let Some(snapshot) = parse_fallback_download_progress(trimmed) {
@@ -652,6 +660,18 @@ fn parse_fallback_download_progress(trimmed: &str) -> Option<ProgressSnapshot> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognizes_archive_skips_case_insensitively() {
+        let msg = "[download] abc HAS ALREADY BEEN RECORDED in the archive";
+        assert_eq!(
+            parse_ytdlp_line(msg),
+            ParsedOutputLine::ArchiveSkipped(msg.to_owned())
+        );
+        assert_eq!(
+            parse_ytdlp_line("already downloaded"),
+            ParsedOutputLine::Other
+        );
+    }
     use super::*;
 
     #[test]

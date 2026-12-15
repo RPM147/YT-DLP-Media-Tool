@@ -1,6 +1,8 @@
+use rpms_media_tool_lib::process::{self, ProcessSpec, run_command_capture};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+#[path = "fixtures/stubs.rs"]
+mod stubs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,18 +62,18 @@ impl OsIntegrationSink for RecordingOsSink {
 }
 
 #[cfg(windows)]
-fn count_running_processes(image_name: &str) -> usize {
-    let output = StdCommand::new("tasklist")
-        .args([
-            "/FO",
-            "CSV",
-            "/NH",
-            "/FI",
-            &format!("IMAGENAME eq {image_name}"),
-        ])
-        .output()
-        .expect("tasklist should run on Windows");
-    let stdout = String::from_utf8_lossy(&output.stdout);
+async fn count_running_processes(image_name: &str) -> usize {
+    let spec = ProcessSpec::new("tasklist").args([
+        "/FO",
+        "CSV",
+        "/NH",
+        "/FI",
+        &format!("IMAGENAME eq {image_name}"),
+    ]);
+    let stdout = run_command_capture(&spec, None)
+        .await
+        .expect("tasklist should run on Windows")
+        .stdout_text();
     let needle = format!("\"{}\"", image_name.to_ascii_lowercase());
     stdout
         .lines()
@@ -80,12 +82,12 @@ fn count_running_processes(image_name: &str) -> usize {
 }
 
 #[cfg(not(windows))]
-fn count_running_processes(_image_name: &str) -> usize {
+async fn count_running_processes(_image_name: &str) -> usize {
     0
 }
 
-fn ffprobe_json(ffprobe_path: &Path, media_path: &Path) -> serde_json::Value {
-    let output = StdCommand::new(ffprobe_path)
+async fn ffprobe_json(ffprobe_path: &Path, media_path: &Path) -> serde_json::Value {
+    let spec = ProcessSpec::new(ffprobe_path)
         .args([
             "-v",
             "error",
@@ -94,16 +96,17 @@ fn ffprobe_json(ffprobe_path: &Path, media_path: &Path) -> serde_json::Value {
             "-print_format",
             "json",
         ])
-        .arg(media_path)
-        .output()
+        .args([media_path.to_str().unwrap()]);
+    let output = run_command_capture(&spec, None)
+        .await
         .expect("ffprobe executes");
     assert!(
-        output.status.success(),
+        output.success,
         "ffprobe failed on {}: {}",
         media_path.display(),
-        String::from_utf8_lossy(&output.stderr)
+        output.stderr_text()
     );
-    serde_json::from_slice(&output.stdout).expect("parse ffprobe JSON")
+    serde_json::from_str(&output.stdout_text()).expect("parse ffprobe JSON")
 }
 
 #[tokio::test]
@@ -136,7 +139,7 @@ async fn phase6_live_formats_trim_metadata_thumbnail_and_playlist_items() {
     assert_eq!(mp4_res.items.len(), 1);
     let mp4_path = PathBuf::from(mp4_res.items[0].file_path.as_deref().expect("mp4 path"));
     assert!(mp4_path.is_file(), "mp4 must exist on disk");
-    let mp4_probe = ffprobe_json(&ffprobe_path, &mp4_path);
+    let mp4_probe = ffprobe_json(&ffprobe_path, &mp4_path).await;
     let mp4_streams = mp4_probe["streams"].as_array().expect("streams array");
     assert!(
         mp4_streams.iter().any(|s| s["codec_type"] == "video"),
@@ -177,7 +180,7 @@ async fn phase6_live_formats_trim_metadata_thumbnail_and_playlist_items() {
     assert_eq!(mp3_res.items[0].ext, "mp3");
     let mp3_path = PathBuf::from(mp3_res.items[0].file_path.as_deref().expect("mp3 path"));
     assert!(mp3_path.is_file(), "mp3 must exist on disk");
-    let mp3_probe = ffprobe_json(&ffprobe_path, &mp3_path);
+    let mp3_probe = ffprobe_json(&ffprobe_path, &mp3_path).await;
     let duration_sec: f64 = mp3_probe["format"]["duration"]
         .as_str()
         .expect("duration str")
@@ -366,12 +369,12 @@ async fn phase6_live_parallel_queue_cancel_one_and_zero_zombies() {
     // Allow OS process table a short moment to reap terminated handles, then verify ZERO zombies.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
-        count_running_processes("yt-dlp.exe"),
+        count_running_processes("yt-dlp.exe").await,
         0,
         "no zombie yt-dlp.exe process may remain after mid-flight parallel cancellation"
     );
     assert_eq!(
-        count_running_processes("ffmpeg.exe"),
+        count_running_processes("ffmpeg.exe").await,
         0,
         "no zombie ffmpeg.exe process may remain after mid-flight parallel cancellation"
     );
@@ -436,7 +439,7 @@ fn phase6_live_sqlite_crash_recovery_downloading_to_queued() {
                     .get_queue_item(&item.id)
                     .expect("get queue row")
                     .expect("row exists");
-                if row.status == "downloading" && count_running_processes("yt-dlp.exe") > 0 {
+                if row.status == "downloading" && count_running_processes("yt-dlp.exe").await > 0 {
                     break;
                 }
                 assert!(
@@ -458,7 +461,11 @@ fn phase6_live_sqlite_crash_recovery_downloading_to_queued() {
     // Wait briefly for Win32 Job Object handle closure to terminate child processes.
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
-        count_running_processes("yt-dlp.exe"),
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(count_running_processes("yt-dlp.exe")),
         0,
         "Job Object must terminate yt-dlp.exe on abrupt drop/shutdown"
     );
@@ -796,18 +803,17 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     #[cfg(windows)]
     {
-        let _ = StdCommand::new("taskkill")
-            .args(["/F", "/PID", &live_ffplay_pid.to_string()])
-            .output();
+        let spec = ProcessSpec::new("taskkill").args(["/F", "/PID", &live_ffplay_pid.to_string()]);
+        let _ = run_command_capture(&spec, None).await;
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
-        count_running_processes("ffplay.exe"),
+        count_running_processes("ffplay.exe").await,
         0,
         "no ffplay.exe may linger after terminating live test player"
     );
     assert_eq!(
-        count_running_processes("ffmpeg.exe"),
+        count_running_processes("ffmpeg.exe").await,
         0,
         "no zombie ffmpeg.exe may linger after closing split-DASH ffplay window"
     );
@@ -832,6 +838,9 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
         is_playlist: false,
         playlist_count: None,
         formats: vec![FormatOption {
+            language: None,
+            audio_channels: None,
+            dynamic_range: None,
             http_headers: Default::default(),
             format_id: "18".to_string(),
             ext: "mp4".to_string(),
@@ -902,9 +911,8 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
     // Terminate test ffplay window immediately so it doesn't linger on desktop
     #[cfg(windows)]
     {
-        let _ = StdCommand::new("taskkill")
-            .args(["/F", "/PID", &ffplay_pid.to_string()])
-            .output();
+        let spec = ProcessSpec::new("taskkill").args(["/F", "/PID", &ffplay_pid.to_string()]);
+        let _ = run_command_capture(&spec, None).await;
     }
 
     // 3. Real OS browser profile detection
@@ -921,34 +929,7 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
     )
     .expect("write retry info");
 
-    #[cfg(windows)]
-    let stub = {
-        let p = retry_work.path().join("cookie_lock_retry_stub.cmd");
-        let script = format!(
-            "@echo off\r\nif exist \"{}\" (\r\n  type \"{}\"\r\n  exit /b 0\r\n)\r\necho 1>\"{}\"\r\necho ERROR: Could not copy Chrome cookie database. 1>&2\r\nexit /b 1\r\n",
-            marker.display(),
-            info_json.display(),
-            marker.display()
-        );
-        fs::write(&p, script).expect("write cmd stub");
-        p
-    };
-    #[cfg(unix)]
-    let stub = {
-        use std::os::unix::fs::PermissionsExt;
-        let p = retry_work.path().join("cookie_lock_retry_stub.sh");
-        let script = format!(
-            "#!/bin/sh\nif [ -f '{}' ]; then cat '{}'; exit 0; fi\ntouch '{}'\necho 'ERROR: Could not copy Chrome cookie database.' >&2\nexit 1\n",
-            marker.display(),
-            info_json.display(),
-            marker.display()
-        );
-        fs::write(&p, script).expect("write sh stub");
-        let mut perms = fs::metadata(&p).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).expect("chmod");
-        p
-    };
+    let stub = stubs::media_stub(retry_work.path(), "cookie_retry", &[&marker, &info_json]);
 
     let mut settings = state.get_settings().expect("settings");
     settings

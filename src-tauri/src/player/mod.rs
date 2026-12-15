@@ -1096,6 +1096,9 @@ mod tests {
         url: &str,
     ) -> FormatOption {
         FormatOption {
+            language: None,
+            audio_channels: None,
+            dynamic_range: None,
             http_headers: BTreeMap::new(),
             format_id: id.into(),
             ext: ext.into(),
@@ -1564,33 +1567,7 @@ mod tests {
         let media = dir.path().join("clip.mp4");
         fs::write(&media, b"fake-mp4").expect("write clip");
 
-        #[cfg(windows)]
-        let stub = {
-            let p = dir.path().join("stub_ffplay.cmd");
-            fs::write(
-                &p,
-                format!("@echo off\r\necho %* > \"{}\"\r\n", marker.display()),
-            )
-            .expect("write stub");
-            p
-        };
-        #[cfg(unix)]
-        let stub = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = dir.path().join("stub_ffplay.sh");
-            fs::write(
-                &p,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
-                    marker.display()
-                ),
-            )
-            .expect("write stub");
-            let mut perms = fs::metadata(&p).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).expect("chmod");
-            p
-        };
+        let stub = crate::process::fixtures::media_stub(dir.path(), "player", &[&marker]);
 
         let launched = launch_ffplay(&stub, &media.to_string_lossy(), Some("Clip Title"), None)
             .expect("launch local clip");

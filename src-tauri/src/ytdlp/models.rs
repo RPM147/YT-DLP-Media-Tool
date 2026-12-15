@@ -81,6 +81,12 @@ pub struct BrowserProfileStatus {
 pub struct FormatOption {
     #[serde(default, skip_serializing)]
     pub http_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_range: Option<String>,
     pub format_id: String,
     pub ext: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +196,10 @@ pub struct SearchResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DownloadOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_format: Option<String>,
+    #[serde(default)]
+    pub use_download_archive: bool,
     pub url: String,
     pub quality: String,
     pub format: String,
@@ -224,6 +234,8 @@ impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
             url: String::new(),
+            custom_format: None,
+            use_download_archive: false,
             quality: "Best Quality".to_string(),
             format: "mp4".to_string(),
             output_dir: String::new(),
@@ -276,6 +288,8 @@ pub struct DownloadedFileInfo {
 /// Return value of `download_media` after all files complete and are logged to SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DownloadResult {
+    #[serde(default)]
+    pub skipped_archive_count: usize,
     pub download_id: String,
     pub items: Vec<DownloadedFileInfo>,
     pub history_entries: Vec<HistoryEntry>,

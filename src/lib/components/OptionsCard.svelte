@@ -62,6 +62,7 @@
       ...options,
       quality: nextQuality,
       format: nextFormat,
+      custom_format: null,
       embed_thumbnail: options.embed_thumbnail && supportsThumbnailEmbed(nextFormat),
     };
   }
@@ -77,6 +78,7 @@
       ...options,
       format: nextFormat,
       quality: nextQuality,
+      custom_format: nextQuality === options.quality ? options.custom_format : null,
       embed_thumbnail: options.embed_thumbnail && supportsThumbnailEmbed(nextFormat),
     };
   }
@@ -131,6 +133,15 @@
       </span>
     </button>
   </div>
+
+  {#if options.custom_format}
+    <div class="badge-accent mb-3 flex w-fit max-w-full items-center gap-2 rounded-lg px-3 py-1 text-xs">
+      <span class="break-all">{t("options.customStream", { selector: options.custom_format })}</span>
+      <button type="button" class="btn-ghost px-2 py-1" {disabled} onclick={() => (options.custom_format = null)}>
+        {t("common.clear")}
+      </button>
+    </div>
+  {/if}
 
   <!-- Primary Grid: Quality / Format / Audio Bitrate / Concurrent Fragments -->
   <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -347,6 +358,10 @@
     <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
       <input type="checkbox" bind:checked={options.embed_chapters} {disabled} class="h-4 w-4 accent-[var(--accent)]" />
       <span>{t("options.embedChapters")}</span>
+    </label>
+    <label class="flex cursor-pointer items-center gap-2" style="color: var(--text-secondary);">
+      <input type="checkbox" bind:checked={options.use_download_archive} {disabled} class="h-4 w-4 accent-[var(--accent)]" />
+      <span>{t("options.skipArchived")}</span>
     </label>
   </div>
 

@@ -488,6 +488,7 @@ async fn phase4_language_selection_manual_only_and_auto_fallback() {
 fn phase5_cli_adapter_args_cookies_and_json_parsing() {
     let dir = tempdir().expect("tempdir");
     let runtime = YtDlpRuntimePaths {
+        download_archive_path: None,
         ffmpeg_location: None,
         deno_path: Some(PathBuf::from("C:/tools/deno.exe")),
     };
@@ -618,30 +619,7 @@ async fn phase5_cli_adapter_stub_maps_cookie_lock_and_downloads_subtitles() {
     let work = tempdir().expect("work");
     let out = tempdir().expect("out");
 
-    #[cfg(windows)]
-    let cookie_lock_stub = {
-        let p = work.path().join("cookie_lock.cmd");
-        fs::write(
-            &p,
-            "@echo off\r\necho ERROR: Could not copy chrome cookie database: PermissionError 1>&2\r\nexit /b 1\r\n",
-        )
-        .expect("write stub");
-        p
-    };
-    #[cfg(unix)]
-    let cookie_lock_stub = {
-        use std::os::unix::fs::PermissionsExt;
-        let p = work.path().join("cookie_lock.sh");
-        fs::write(
-            &p,
-            "#!/bin/sh\necho 'ERROR: Could not copy chrome cookie database: PermissionError' >&2\nexit 1\n",
-        )
-        .expect("write stub");
-        let mut perms = fs::metadata(&p).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).expect("chmod");
-        p
-    };
+    let cookie_lock_stub = crate::process::fixtures::media_stub(work.path(), "chrome", &[]);
 
     let cli_adapter = CliYtDlpTranscriptAdapter::new(ResolvedYtDlpRuntime {
         ytdlp_path: cookie_lock_stub,
@@ -680,65 +658,11 @@ async fn phase5_cli_adapter_stub_maps_cookie_lock_and_downloads_subtitles() {
     )
     .expect("write vtt");
 
-    #[cfg(windows)]
-    let full_stub = {
-        let p = work.path().join("stub_transcript_ytdlp.cmd");
-        let script = format!(
-            "@echo off\r\n\
-             set MODE=meta\r\n\
-             set OUTTMPL=\r\n\
-             :loop\r\n\
-             if \"%~1\"==\"\" goto run\r\n\
-             if \"%~1\"==\"--flat-playlist\" set MODE=list\r\n\
-             if \"%~1\"==\"--write-subs\" set MODE=sub\r\n\
-             if \"%~1\"==\"--write-auto-subs\" set MODE=sub\r\n\
-             if \"%~1\"==\"-o\" (\r\n\
-               set \"OUTTMPL=%~2\"\r\n\
-               shift\r\n\
-             )\r\n\
-             shift\r\n\
-             goto loop\r\n\
-             :run\r\n\
-             if \"%MODE%\"==\"list\" (type \"{}\" & exit /b 0)\r\n\
-             if \"%MODE%\"==\"meta\" (type \"{}\" & exit /b 0)\r\n\
-             for %%I in (\"%OUTTMPL%\") do set \"OUTDIR=%%~dpI\"\r\n\
-             copy /y \"{}\" \"%OUTDIR%vid1.tr.vtt\" >nul\r\n\
-             exit /b 0\r\n",
-            list_json.display(),
-            meta_json.display(),
-            vtt_src.display()
-        );
-        fs::write(&p, script).expect("write full stub");
-        p
-    };
-    #[cfg(unix)]
-    let full_stub = {
-        use std::os::unix::fs::PermissionsExt;
-        let p = work.path().join("stub_transcript_ytdlp.sh");
-        let script = format!(
-            "#!/bin/sh\n\
-             case \"$*\" in\n\
-               *--flat-playlist*) cat '{}' ; exit 0 ;;\n\
-               *--write-subs*|*--write-auto-subs*)\n\
-                 outdir=\"\"\n\
-                 while [ $# -gt 0 ]; do\n\
-                   if [ \"$1\" = \"-o\" ]; then outdir=$(dirname \"$2\"); shift; fi\n\
-                   shift\n\
-                 done\n\
-                 cp '{}' \"$outdir/vid1.tr.vtt\"\n\
-                 exit 0 ;;\n\
-               *) cat '{}' ; exit 0 ;;\n\
-             esac\n",
-            list_json.display(),
-            vtt_src.display(),
-            meta_json.display()
-        );
-        fs::write(&p, script).expect("write full stub");
-        let mut perms = fs::metadata(&p).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&p, perms).expect("chmod");
-        p
-    };
+    let full_stub = crate::process::fixtures::media_stub(
+        work.path(),
+        "subtitles",
+        &[&list_json, &vtt_src, &meta_json],
+    );
 
     let service = TranscriptService::from_runtime(ResolvedYtDlpRuntime {
         ytdlp_path: full_stub,
@@ -1561,7 +1485,9 @@ async fn transcript_queue_runs_sequentially_records_jobs_notifies_and_stays_inde
     let media_queue = QueueManager::new(
         db.clone(),
         Arc::clone(&settings),
-        dir.path().join("bin"),
+        dir.path().to_owned(),
+        Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
+        Arc::new(|| false),
         ActiveDownloads::default(),
         Arc::clone(&os_sink_lock),
     );
@@ -1632,6 +1558,7 @@ async fn transcript_queue_runs_sequentially_records_jobs_notifies_and_stays_inde
         Arc::clone(&os_sink_lock),
         adapter_factory,
         instant_sleeper(),
+        Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
     );
 
     let mut rx = tq.subscribe_broadcast();
@@ -1806,6 +1733,7 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
         }
     }
 
+    let power = Arc::new(crate::power::SleepInhibitor::new(false).unwrap());
     let tq = TranscriptQueueManager::with_adapter_factory(
         db.clone(),
         Arc::clone(&settings),
@@ -1816,6 +1744,7 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
             }))
         }),
         instant_sleeper(),
+        power.clone(),
     );
 
     let mut rx = tq.subscribe_broadcast();
@@ -1837,6 +1766,20 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
         .await
         .expect("ch1 started");
 
+    assert_eq!(power.active_count(), 1);
+    let mut single = make_request(&dir.path().join("single"));
+    single.url = "https://www.youtube.com/@ch1".into();
+    single.job_id = Some("standalone".into());
+    let manager = tq.clone();
+    let task = tokio::spawn(async move { manager.run_single(single, None).await });
+    tokio::time::timeout(Duration::from_secs(3), ch1_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(power.active_count(), 2);
+    assert!(tq.cancel_single_run("standalone").unwrap());
+    assert!(matches!(task.await.unwrap(), Err(AppError::Cancelled)));
+    assert_eq!(power.active_count(), 1);
+
     // Cancel running item 1 -> item 1 transitions to cancelled, item 2 still runs and completes!
     assert!(tq.cancel_item(&i1.id).expect("cancel i1"));
 
@@ -1856,6 +1799,7 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
         }
     }
     assert!(completed, "queue must advance to ch2 and complete");
+    assert_eq!(power.active_count(), 0);
 
     let items = tq.list_items().expect("list");
     let map: HashMap<String, TranscriptQueueStatus> =
@@ -2007,6 +1951,7 @@ async fn transcript_queue_clear_while_running_cookie_lock_and_metadata_vs_dry_ru
             }))
         }),
         instant_sleeper(),
+        Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
     );
 
     // 1. clear(false) while running cancels active item and never claims queued item 2
@@ -2341,6 +2286,7 @@ async fn transcript_queue_concurrency_stress_template_url_precedence_and_panic_r
         Arc::clone(&os_sink),
         Arc::new(|| Ok(Arc::new(StressAdapter))),
         instant_sleeper(),
+        Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
     );
 
     let batch = tq

@@ -559,9 +559,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_discovery_finds_local_ffmpeg_suite_in_repo_root() {
+    async fn runtime_discovery_includes_repo_root_and_probes_local_fixtures() {
         let managed = tempdir().expect("tempdir");
-        let cfg = ToolSearchConfig::from_runtime(managed.path().to_path_buf(), BTreeMap::new());
+        let mut cfg = ToolSearchConfig::from_runtime(managed.path().to_path_buf(), BTreeMap::new());
         assert!(
             cfg.app_local_dirs
                 .iter()
@@ -570,7 +570,19 @@ mod tests {
             cfg.app_local_dirs
         );
 
+        // Probe only native fixtures, never the developer's local sidecars or PATH.
+        let local = tempdir().unwrap();
+        cfg.app_local_dirs = vec![local.path().to_owned()];
+        cfg.system_path_dirs.clear();
+        for tool in ToolKind::ALL {
+            std::fs::copy(
+                crate::process::fixtures::process_stub_exe(),
+                local.path().join(tool.binary_name()),
+            )
+            .unwrap();
+        }
         let report = inspect_tools(&cfg).await;
+        assert!(report.all_available);
         assert_eq!(report.tools.len(), 5);
 
         // Verify that any discovered tool has a real path on disk and non-empty probed version.

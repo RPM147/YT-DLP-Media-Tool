@@ -3,6 +3,11 @@ import {
   addQueueEventListener,
   addTranscriptEventListener,
   cancelDownload,
+  getDownloadArchiveStatus,
+  clearDownloadArchive,
+  setPostQueueAction,
+  cancelPostQueueAction,
+  createDefaultSettings,
   cancelQueueItem,
   cancelTranscriptRun,
   checkAppUpdate,
@@ -37,6 +42,30 @@ import {
 describe("typed IPC client & single app-wide Channel subscription manager", () => {
   afterEach(() => {
     resetApiTransport();
+  });
+
+  it("uses safe defaults and maps archive and post-queue commands", async () => {
+    const settings = createDefaultSettings();
+    expect(settings).toMatchObject({
+      download_presets: [], prevent_sleep_while_active: true,
+      use_download_archive: false, download_archive_path: null,
+    });
+    settings.use_download_archive = true;
+    expect(createDefaultDownloadOptions(settings)).toMatchObject({
+      use_download_archive: true, custom_format: null,
+    });
+    const invoke = vi.fn();
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await getDownloadArchiveStatus();
+    await clearDownloadArchive();
+    await setPostQueueAction("sleep_system");
+    await cancelPostQueueAction();
+    expect(invoke.mock.calls).toEqual([
+      ["get_download_archive_status", undefined],
+      ["clear_download_archive", undefined],
+      ["set_post_queue_action", { action: "sleep_system" }],
+      ["cancel_post_queue_action", undefined],
+    ]);
   });
 
   it("exports pending URLs by default and checks app updates without version input", async () => {
@@ -197,6 +226,8 @@ describe("typed IPC client & single app-wide Channel subscription manager", () =
       },
       items: [],
       schedule: { active: false },
+      post_queue_action: "none",
+      post_queue_countdown: { active: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
     };
 
     const mockTranscriptSnap: TranscriptQueueSnapshot = {

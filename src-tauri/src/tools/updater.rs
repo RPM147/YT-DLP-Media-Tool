@@ -2091,14 +2091,10 @@ mod tests {
 
         let dir = tempdir().expect("tempdir");
         let target_exe = dir.path().join("running-tool.exe");
-        let ping_src = Path::new(r"C:\Windows\System32\PING.EXE");
-        if !ping_src.is_file() {
-            return;
-        }
-        fs::copy(ping_src, &target_exe).expect("copy ping.exe");
+        fs::copy(crate::process::fixtures::process_stub_exe(), &target_exe).expect("copy stub");
 
         // Launch the copied executable so Windows holds an active image lock on `target_exe`.
-        let spec = ProcessSpec::new(&target_exe).args(["-n", "20", "127.0.0.1"]);
+        let spec = ProcessSpec::new(&target_exe).args(["sleep"]);
         let mut child = ManagedChild::spawn(&spec).expect("spawn running exe");
         tokio::time::sleep(Duration::from_millis(200)).await;
 

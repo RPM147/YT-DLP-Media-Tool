@@ -24,6 +24,7 @@ import {
   uiStore,
 } from "../lib/stores";
 import HistoryPage from "./HistoryPage.svelte";
+import DownloadPage from "./DownloadPage.svelte";
 import LogsPage from "./LogsPage.svelte";
 import PlayerPage from "./PlayerPage.svelte";
 import QueuePage from "./QueuePage.svelte";
@@ -49,6 +50,8 @@ function resetAll() {
 describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
   beforeEach(() => {
     resetAll();
+    // jsdom has no canvas renderer. SpeedGraph drawing has separate component tests.
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   });
 
   afterEach(() => {
@@ -287,9 +290,87 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     unmount(comp);
   });
 
+  it("DownloadPage integrates presets, stream overrides, archive skips and playlist visibility", async () => {
+    downloadsStore.videoInfo = {
+      id: "test", title: "Demo", webpage_url: "https://example.org", is_playlist: false, entries: [],
+      formats: [{ format_id: "18", ext: "mp4", vcodec: "avc1", acodec: "mp4a" }],
+    };
+    const comp = mount(DownloadPage, { target: document.body });
+    flushSync();
+    const button = (text: string) => Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes(text));
+    button("Archive MKV")!.click();
+    flushSync();
+    expect(downloadsStore.options.use_download_archive).toBe(true);
+    button("Stream & Codec Selection")!.click();
+    flushSync();
+    button("18 · MP4")!.click();
+    flushSync();
+    expect(document.body.textContent).toContain("Custom stream: 18");
+    button("Clear")!.click();
+    flushSync();
+    expect(downloadsStore.options.custom_format).toBeNull();
+    const change = (value: string) => {
+      const select = document.querySelector('option[value="' + value + '"]')!.closest("select")!;
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      flushSync();
+    };
+    button("18 · MP4")!.click();
+    flushSync();
+    change("mp4");
+    expect(downloadsStore.options.custom_format).toBe("18");
+    change("720p");
+    expect(downloadsStore.options.custom_format).toBeNull();
+    button("18 · MP4")!.click();
+    flushSync();
+    change("mp3");
+    expect(downloadsStore.options.custom_format).toBeNull();
+    downloadsStore.lastResult = { download_id: "dl", items: [], history_entries: [], skipped_archive_count: 5 };
+    downloadsStore.videoInfo.is_playlist = true;
+    flushSync();
+    expect(document.body.textContent).toContain("Videos already recorded in the download archive: 5");
+    expect(button("Stream & Codec Selection")).toBeUndefined();
+    await unmount(comp);
+  });
+
+  it("App prioritizes countdown cancellation over closing Settings outside Queue", async () => {
+    const invoke = vi.fn().mockResolvedValue(true);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => false });
+    const comp = mount(App, { target: document.body });
+    flushSync();
+    uiStore.openSettings("general");
+    queueStore.postQueueCountdown = { active: true, action: "quit_app", remaining_seconds: 22, total_seconds: 30 };
+    flushSync();
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Quit App");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await vi.waitFor(() => expect(queueStore.postQueueCountdown.active).toBe(false));
+    expect(invoke).toHaveBeenCalledWith("cancel_post_queue_action", undefined);
+    expect(uiStore.settingsOpen).toBe(true);
+    await unmount(comp);
+  });
+
+  it("QueuePage selects a one-shot action and shows countdown events", async () => {
+    const invoke = vi.fn().mockResolvedValue("sleep_system");
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const comp = mount(QueuePage, { target: document.body });
+    flushSync();
+    const select = document.querySelector('option[value="sleep_system"]')!.closest("select")!;
+    expect(Array.from(select.options, (option) => option.value)).toEqual(["none", "open_folder", "quit_app", "sleep_system"]);
+    select.value = "sleep_system";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(queueStore.postQueueAction).toBe("sleep_system"));
+    expect(invoke).toHaveBeenCalledWith("set_post_queue_action", { action: "sleep_system" });
+    queueStore.postQueueCountdown = { active: true, action: "sleep_system", remaining_seconds: 23, total_seconds: 30 };
+    flushSync();
+    expect(document.body.textContent).toContain("23s");
+    expect(select.disabled).toBe(true);
+    await unmount(comp);
+  });
+
   it("QueuePage summarizes each target without credentials and maps actions to item status", async () => {
     const options = {
       ...createDefaultDownloadOptions(), output_dir: "C:/Audio", quality: "Audio Only", format: "mp3",
+      custom_format: "140", use_download_archive: true,
       output_template: "%(id)s.%(ext)s", rate_limit: "2M", proxy_url: "http://alice:secret@localhost",
       embed_chapters: true, sponsorblock_mode: "mark" as const,
     };
@@ -312,6 +393,8 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     const comp = mount(QueuePage, { target });
     flushSync();
     const cards = target.querySelectorAll("article");
+    expect(cards[0].textContent).toContain("Stream · 140");
+    expect(cards[0].textContent).toContain("Archive");
     for (const text of ["C:/Audio", "192 kbps", "Custom template", "2M/s", "Proxy", "Chapters", "SponsorBlock", "Mark as Chapters"]) {
       expect(cards[0].textContent).toContain(text);
     }
@@ -639,6 +722,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     });
 
     // 1. Native .txt file drop -> triggers import_queue_drop with paths
+    downloadsStore.options.custom_format = "137+140";
     (nativeDropCb as ((e: NativeDropEvent) => void) | null)?.({
       type: "drop",
       paths: ["C:/Temp/urls.txt"],
@@ -646,7 +730,8 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     await vi.waitFor(() => {
       expect(dropCalls).toHaveLength(1);
     });
-    expect(dropCalls[0]).toMatchObject({ paths: ["C:/Temp/urls.txt"] });
+    expect(dropCalls[0]).toMatchObject({ paths: ["C:/Temp/urls.txt"], options: { custom_format: null } });
+    expect(downloadsStore.options.custom_format).toBe("137+140");
 
     // 2. Browser single-URL drop with duplicate text/uri-list + text/plain fills DownloadPage cleanly
     const dropEvent = new Event("drop", { bubbles: true, cancelable: true }) as Event & {

@@ -52,6 +52,7 @@ impl ResolvedYtDlpRuntime {
         Ok(Self {
             ytdlp_path,
             paths: YtDlpRuntimePaths {
+                download_archive_path: None,
                 ffmpeg_location,
                 deno_path,
             },
@@ -368,6 +369,9 @@ fn parse_format_option(val: &Value) -> Option<FormatOption> {
         http_headers: extract_allowlisted_http_headers(obj),
         format_id,
         ext,
+        language: read_str(obj, "language"),
+        audio_channels: read_u32(obj, "audio_channels"),
+        dynamic_range: read_str(obj, "dynamic_range"),
         format_note: read_str(obj, "format_note"),
         resolution: read_str(obj, "resolution"),
         width: read_u32(obj, "width"),
@@ -781,6 +785,16 @@ where
 {
     validate_cookie_source_runtime(&options.cookie_source)?;
     let cli_args = build_download_args(options, &runtime.paths)?;
+    if options.use_download_archive
+        && let Some(parent) = runtime
+            .paths
+            .download_archive_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
     let has_trim_section = cli_args.iter().any(|arg| arg == "--download-sections");
 
     let output_dir = options.output_dir.trim();
@@ -825,12 +839,14 @@ where
         1
     };
 
+    let mut skipped_archive_count = 0;
     let mut completed_records: Vec<CompletionRecord> = Vec::new();
     let mut last_destination: Option<String> = None;
 
     for attempt in 1..=max_attempts {
         // Preserve already-completed playlist records across retry attempts (deduplicated by
         // filepath) so an item finished on attempt 1 is never lost if attempt 2 skips it.
+        skipped_archive_count = 0;
         last_destination = None;
         let mut seen_structured_progress = false;
         let mut seen_structured_postprocess = false;
@@ -924,6 +940,14 @@ where
                             line: item.line,
                         });
                     }
+                }
+                ParsedOutputLine::ArchiveSkipped(line) => {
+                    skipped_archive_count += 1;
+                    on_event(DownloadProgressEvent::Log {
+                        download_id: download_id.clone(),
+                        stream: stream_name.to_owned(),
+                        line,
+                    });
                 }
                 ParsedOutputLine::Other => {
                     if !is_internal_template && !cleaned_trimmed.is_empty() {
@@ -1059,6 +1083,7 @@ where
     }
 
     let result = DownloadResult {
+        skipped_archive_count,
         download_id: download_id.clone(),
         items,
         history_entries,
@@ -1077,6 +1102,19 @@ mod tests {
     use super::*;
     use crate::ytdlp::models::PostProcessStage;
     use tempfile::tempdir;
+
+    #[test]
+    fn stream_metadata_is_optional_and_serialized() {
+        let format = parse_format_option(&serde_json::json!({"format_id":"v","language":"tr","audio_channels":6,"dynamic_range":"HDR10"})).unwrap();
+        assert_eq!(format.language.as_deref(), Some("tr"));
+        assert_eq!(format.audio_channels, Some(6));
+        assert_eq!(format.dynamic_range.as_deref(), Some("HDR10"));
+        let old = parse_format_option(&serde_json::json!({"format_id":"v"})).unwrap();
+        let json = serde_json::to_value(old).unwrap();
+        for key in ["language", "audio_channels", "dynamic_range"] {
+            assert!(json.get(key).is_none());
+        }
+    }
 
     #[test]
     fn parses_only_safe_http_headers_and_never_serializes_them_to_ipc() {
@@ -1256,22 +1294,51 @@ mod tests {
         assert!(parse_search_results_json("not json").is_err());
     }
 
-    #[cfg(windows)]
-    fn write_stub_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(format!("{name}.cmd"));
-        fs::write(&path, format!("@echo off\r\n{body}\r\n")).expect("write cmd stub");
-        path
-    }
+    use crate::process::fixtures::media_stub;
 
-    #[cfg(unix)]
-    fn write_stub_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(format!("{name}.sh"));
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write sh stub");
-        let mut perms = fs::metadata(&path).expect("meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod");
-        path
+    #[tokio::test]
+    async fn archive_skips_are_logged_without_ghost_history() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested/archive.txt");
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: media_stub(dir.path(), "archive", &[]),
+            paths: YtDlpRuntimePaths {
+                download_archive_path: Some(path.clone()),
+                ..Default::default()
+            },
+        };
+        let opts = DownloadOptions {
+            url: "https://example.org/old".into(),
+            output_dir: dir.path().to_string_lossy().into_owned(),
+            use_download_archive: true,
+            ..Default::default()
+        };
+        let db = Database::open_in_memory().unwrap();
+        let mut logs = Vec::new();
+        let result = run_download(
+            &opts,
+            &runtime,
+            &db,
+            50,
+            &ActiveDownloads::default(),
+            |event| {
+                if let DownloadProgressEvent::Log { line, .. } = event {
+                    logs.push(line);
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(path.is_file());
+        assert_eq!(
+            logs.iter()
+                .filter(|line| line.contains("recorded in the archive"))
+                .count(),
+            2
+        );
+        assert_eq!(result.skipped_archive_count, 2);
+        assert!(result.items.is_empty() && result.history_entries.is_empty());
+        assert!(db.list_history(None, None).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1291,32 +1358,7 @@ mod tests {
         let done_file = dir.path().join("done.txt");
         fs::write(&done_file, format!("RPM_DONE:{done_payload}\n")).expect("write done payload");
 
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_ok",
-            &format!(
-                "echo [youtube] Extracting URL 1>&2\r\n\
-                 echo RPM_DL^|downloading^|1048576^|2097152^|NA^|50.0%%^|1048576.0^|1.00MiB/s^|1^|00:01^|2^|4^|Demo Track.mp4 1>&2\r\n\
-                 echo RPM_PP^|started^|Merger^|Demo Track.mp4 1>&2\r\n\
-                 echo RPM_PP^|finished^|Merger^|Demo Track.mp4 1>&2\r\n\
-                 type \"{}\"",
-                done_file.display()
-            ),
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_ok",
-            &format!(
-                "echo '[youtube] Extracting URL' >&2\n\
-                 echo 'RPM_DL|downloading|1048576|2097152|NA|50.0%|1048576.0|1.00MiB/s|1|00:01|2|4|Demo Track.mp4' >&2\n\
-                 echo 'RPM_PP|started|Merger|Demo Track.mp4' >&2\n\
-                 echo 'RPM_PP|finished|Merger|Demo Track.mp4' >&2\n\
-                 cat '{}'",
-                done_file.display()
-            ),
-        );
+        let stub = media_stub(dir.path(), "demo", &[&done_file]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
@@ -1420,18 +1462,7 @@ mod tests {
         });
         fs::write(&done_file, format!("RPM_DONE:{l1}\nRPM_DONE:{l2}\n")).expect("write");
 
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_pl",
-            &format!("type \"{}\"", done_file.display()),
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_pl",
-            &format!("cat '{}'", done_file.display()),
-        );
+        let stub = media_stub(dir.path(), "done", &[&done_file]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
@@ -1487,18 +1518,7 @@ mod tests {
         )
         .expect("write info json");
 
-        #[cfg(windows)]
-        let info_stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_info",
-            &format!("type \"{}\"", info_json.display()),
-        );
-        #[cfg(unix)]
-        let info_stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_info",
-            &format!("cat '{}'", info_json.display()),
-        );
+        let info_stub = media_stub(dir.path(), "info", &[&info_json]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: info_stub,
@@ -1517,18 +1537,7 @@ mod tests {
         assert_eq!(info.formats.len(), 1);
 
         // Cookie lock mapping on get_info
-        #[cfg(windows)]
-        let lock_stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_info_locked",
-            "echo ERROR: Could not copy Edge cookie database. 1>&2\r\nexit /b 1",
-        );
-        #[cfg(unix)]
-        let lock_stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_info_locked",
-            "echo 'ERROR: Could not copy Edge cookie database.' >&2\nexit 1",
-        );
+        let lock_stub = media_stub(dir.path(), "edge", &[]);
         let lock_runtime = ResolvedYtDlpRuntime {
             ytdlp_path: lock_stub,
             paths: YtDlpRuntimePaths::default(),
@@ -1552,18 +1561,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let out_dir = dir.path().join("downloads");
 
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_slow",
-            "echo RPM_DL^|downloading^|100^|1000^|NA^|10.0%%^|100.0^|100B/s^|9^|00:09^|NA^|NA^|slow.mp4 1>&2\r\npowershell -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"",
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_slow",
-            "echo 'RPM_DL|downloading|100|1000|NA|10.0%|100.0|100B/s|9|00:09|NA|NA|slow.mp4' >&2\nsleep 30",
-        );
+        let stub = media_stub(dir.path(), "slow", &[]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
@@ -1603,11 +1601,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_credentials_are_redacted_from_logs_and_queue_errors() {
         let dir = tempdir().unwrap();
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_proxy_error",
-            "echo ERROR: failed via http://alice:secret@localhost:8000 1>&2\nexit 1",
-        );
+        let stub = media_stub(dir.path(), "proxy", &[]);
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
             paths: YtDlpRuntimePaths::default(),
@@ -1639,18 +1633,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let out_dir = dir.path().join("downloads");
 
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_locked",
-            r#"powershell -NoProfile -NonInteractive -Command "[Console]::Error.WriteLine('ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271'); exit 1""#,
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_locked",
-            "echo 'ERROR: Could not copy Chrome cookie database.' >&2\nexit 1",
-        );
+        let stub = media_stub(dir.path(), "chrome", &[]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
@@ -1787,34 +1770,7 @@ mod tests {
 
         // 1. Structured RPM_PP| + fallback [ExtractAudio] without RPM_DONE:
         //    must NOT emit duplicate PostProcess events and must NOT overwrite Song.mp3 back to Song.webm.
-        #[cfg(windows)]
-        let pp_stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_pp_dedup",
-            &format!(
-                "echo RPM_PP^|started^|ExtractAudio^|{} 1>&2\r\n\
-                 echo [ExtractAudio] Destination: {} 1>&2\r\n\
-                 echo RPM_PP^|finished^|ExtractAudio^|{} 1>&2\r\n\
-                 exit /b 0",
-                webm_path.display(),
-                mp3_file.display(),
-                webm_path.display()
-            ),
-        );
-        #[cfg(unix)]
-        let pp_stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_pp_dedup",
-            &format!(
-                "echo 'RPM_PP|started|ExtractAudio|{}' >&2\n\
-                 echo '[ExtractAudio] Destination: {}' >&2\n\
-                 echo 'RPM_PP|finished|ExtractAudio|{}' >&2\n\
-                 exit 0",
-                webm_path.display(),
-                mp3_file.display(),
-                webm_path.display()
-            ),
-        );
+        let pp_stub = media_stub(dir.path(), "extract", &[&webm_path, &mp3_file]);
 
         let db = Database::open_in_memory().expect("db");
         let active = ActiveDownloads::default();
@@ -1870,10 +1826,7 @@ mod tests {
 
         // 2. Exit 0 with zero downloaded files (e.g. out-of-range playlist_items):
         //    must NOT fabricate a ghost history row.
-        #[cfg(windows)]
-        let empty_stub = write_stub_script(dir.path(), "fake_ytdlp_empty", "exit /b 0");
-        #[cfg(unix)]
-        let empty_stub = write_stub_script(dir.path(), "fake_ytdlp_empty", "exit 0");
+        let empty_stub = media_stub(dir.path(), "empty", &[]);
 
         let db_empty = Database::open_in_memory().expect("db2");
         let res_empty = run_download(
@@ -1913,34 +1866,7 @@ mod tests {
         });
         fs::write(&done_file, format!("RPM_DONE:{done_json}\n")).expect("write done");
 
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_trim_retry",
-            &format!(
-                "if exist \"{}\" (type \"{}\" & exit /b 0)\r\n\
-                 echo 1>\"{}\"\r\n\
-                 echo ERROR: ffmpeg exited with code 4294967158 1>&2\r\n\
-                 exit /b 1",
-                marker.display(),
-                done_file.display(),
-                marker.display()
-            ),
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_trim_retry",
-            &format!(
-                "if [ -f '{}' ]; then cat '{}'; exit 0; fi\n\
-                 touch '{}'\n\
-                 echo 'ERROR: ffmpeg exited with code 4294967158' >&2\n\
-                 exit 1",
-                marker.display(),
-                done_file.display(),
-                marker.display()
-            ),
-        );
+        let stub = media_stub(dir.path(), "retry", &[&marker, &done_file]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
@@ -1979,30 +1905,7 @@ mod tests {
         fs::create_dir_all(&out_dir).expect("mkdir");
         let calls_file = dir.path().join("calls.log");
 
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_no_false_retry",
-            &format!(
-                "echo call>>\"{}\"\r\n\
-                 echo [youtube] Downloading: Why FFmpeg timed out on my server\r\n\
-                 echo ERROR: Video unavailable. This video is private. 1>&2\r\n\
-                 exit /b 1",
-                calls_file.display()
-            ),
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_no_false_retry",
-            &format!(
-                "echo call >> '{}'\n\
-                 echo '[youtube] Downloading: Why FFmpeg timed out on my server'\n\
-                 echo 'ERROR: Video unavailable. This video is private.' >&2\n\
-                 exit 1",
-                calls_file.display()
-            ),
-        );
+        let stub = media_stub(dir.path(), "private", &[&calls_file]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,
@@ -2065,38 +1968,7 @@ mod tests {
 
         // Attempt 1 emits Clip 1 completion, then fails with FFmpeg -138 on Clip 2.
         // Attempt 2 skips Clip 1 (already downloaded) and emits only Clip 2 completion.
-        #[cfg(windows)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_pl_trim_retry",
-            &format!(
-                "if exist \"{}\" (type \"{}\" & exit /b 0)\r\n\
-                 echo 1>\"{}\"\r\n\
-                 type \"{}\"\r\n\
-                 echo ERROR: ffmpeg exited with code 4294967158 1>&2\r\n\
-                 exit /b 1",
-                marker.display(),
-                done2_file.display(),
-                marker.display(),
-                done1_file.display()
-            ),
-        );
-        #[cfg(unix)]
-        let stub = write_stub_script(
-            dir.path(),
-            "fake_ytdlp_pl_trim_retry",
-            &format!(
-                "if [ -f '{}' ]; then cat '{}'; exit 0; fi\n\
-                 touch '{}'\n\
-                 cat '{}'\n\
-                 echo 'ERROR: ffmpeg exited with code 4294967158' >&2\n\
-                 exit 1",
-                marker.display(),
-                done2_file.display(),
-                marker.display(),
-                done1_file.display()
-            ),
-        );
+        let stub = media_stub(dir.path(), "retry", &[&marker, &done2_file, &done1_file]);
 
         let runtime = ResolvedYtDlpRuntime {
             ytdlp_path: stub,

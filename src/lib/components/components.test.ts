@@ -29,6 +29,9 @@ import CookieLockedModal from "./CookieLockedModal.svelte";
 import CookieModal from "./CookieModal.svelte";
 import OptionsCard from "./OptionsCard.svelte";
 import PlaylistModal from "./PlaylistModal.svelte";
+import PostQueueCountdownModal from "./PostQueueCountdownModal.svelte";
+import PresetBar from "./PresetBar.svelte";
+import StreamPicker from "./StreamPicker.svelte";
 import SettingsModal from "./SettingsModal.svelte";
 import SpeedGraph from "./SpeedGraph.svelte";
 import ToolStatusBanner from "./ToolStatusBanner.svelte";
@@ -49,6 +52,12 @@ function resetAll() {
   document.body.innerHTML = "";
 }
 
+function findButton(text: string) {
+  const button = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
+  if (!button) throw new Error("Missing button " + text);
+  return button;
+}
+
 describe("Svelte 5 component rendering and user interactions", () => {
   beforeEach(() => {
     resetAll();
@@ -56,6 +65,164 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   afterEach(() => {
     resetAll();
+  });
+
+  it("PresetBar applies, saves and deletes only custom presets and locks during downloads", async () => {
+    downloadsStore.options.output_dir = "C:/video";
+    downloadsStore.options.custom_format = "18";
+    const comp = mount(PresetBar, { target: document.body });
+    flushSync();
+    const clean = findButton("1080p MP4 + SponsorBlock");
+    clean.click();
+    flushSync();
+    expect(clean.getAttribute("aria-pressed")).toBe("true");
+    expect(downloadsStore.options).toMatchObject({ quality: "1080p", custom_format: null });
+    findButton("+ Save Preset").click();
+    flushSync();
+    expect(findButton("Save").disabled).toBe(true);
+    const name = document.querySelector<HTMLInputElement>('input[maxlength="60"]')!;
+    name.value = "  Travel  ";
+    name.dispatchEvent(new Event("input", { bubbles: true }));
+    document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    flushSync();
+    findButton("Save").click();
+    await vi.waitFor(() => expect(settingsStore.data.download_presets).toMatchObject([{ name: "Travel", output_dir: "C:/video" }]));
+    flushSync();
+    downloadsStore.options.output_dir = "D:/change";
+    findButton("Travel").click();
+    expect(downloadsStore.options.output_dir).toBe("C:/video");
+    downloadsStore.status = "downloading";
+    flushSync();
+    const remove = document.querySelector<HTMLButtonElement>('button[aria-label="Delete preset Travel"]')!;
+    expect(remove.disabled && clean.disabled).toBe(true);
+    downloadsStore.status = "idle";
+    flushSync();
+    remove.click();
+    await vi.waitFor(() => expect(settingsStore.data.download_presets).toEqual([]));
+    settingsStore.data.download_presets = Array.from({ length: 50 }, (_, i) => ({
+      ...downloadsStore.options, id: "test" + i, name: "Saved " + i,
+    }));
+    flushSync();
+    expect(findButton("+ Save Preset").disabled).toBe(true);
+    await unmount(comp);
+  });
+
+  it("StreamPicker filters tracks, combines selections, resets and respects audio-only mode", async () => {
+    downloadsStore.videoInfo = {
+      id: "v", title: "Sample", webpage_url: "https://example.org", is_playlist: false, entries: [], duration: 10,
+      formats: [
+        { format_id: "137", ext: "mp4", vcodec: "avc1.2", height: 1080 },
+        { format_id: "248", ext: "webm", vcodec: "vp9", height: 1080, dynamic_range: "HDR10", filesize: 1000000 },
+        { format_id: "140", ext: "m4a", acodec: "mp4a", language: "en", format_note: "Original" },
+        { format_id: "251", ext: "webm", acodec: "opus", language: "tr", format_note: "Dub", audio_channels: 2, abr: 128 },
+        { format_id: "18", ext: "mp4", vcodec: "avc1", acodec: "mp4a" },
+      ],
+    };
+    const comp = mount(StreamPicker, { target: document.body });
+    flushSync();
+    document.querySelector<HTMLButtonElement>("button[aria-expanded]")!.click();
+    flushSync();
+    const row = (id: string) => Array.from(document.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim().startsWith(id + " ·"));
+    row("18")!.click();
+    flushSync();
+    expect(downloadsStore.options.custom_format).toBe("18");
+    findButton("VP9").click();
+    findButton("tr").click();
+    flushSync();
+    expect(row("137")).toBeUndefined();
+    expect(row("140")).toBeUndefined();
+    expect(row("251")!.textContent).toContain("Opus · tr · Dub · 2 ch");
+    row("248")!.click();
+    flushSync();
+    expect(downloadsStore.options.custom_format).toBe("248+bestaudio");
+    row("251")!.click();
+    flushSync();
+    expect(downloadsStore.options.custom_format).toBe("248+251");
+    expect(row("248")!.textContent).toContain("HDR10");
+    expect(document.body.textContent).toContain("~1.11 MiB");
+    expect(document.body.textContent).toContain("Try MKV");
+    findButton("Reset to Auto").click();
+    flushSync();
+    expect(downloadsStore.options.custom_format).toBeNull();
+    downloadsStore.options.quality = "Audio Only";
+    flushSync();
+    expect(row("248")).toBeUndefined();
+    row("251")!.click();
+    expect(downloadsStore.options.custom_format).toBe("251");
+    await unmount(comp);
+  });
+
+  it("PostQueueCountdownModal tracks live ticks and cancels the pending action", async () => {
+    const invoke = vi.fn().mockRejectedValueOnce(new Error("Busy")).mockResolvedValue(true);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const comp = mount(PostQueueCountdownModal, { target: document.body });
+    flushSync();
+    expect(document.querySelector("dialog")).toBeNull();
+    queueStore.postQueueCountdown = { active: true, action: "sleep_system", remaining_seconds: 30, total_seconds: 30 };
+    flushSync();
+    const dialog = document.querySelector('[role="alertdialog"]')!;
+    expect(dialog.textContent).toContain("Put PC to Sleep");
+    queueStore.postQueueCountdown.remaining_seconds = 12;
+    flushSync();
+    expect(dialog.textContent).toContain("12s");
+    expect(dialog.querySelector("progress")!.position).toBe(0.4);
+    findButton("Cancel Action").click();
+    await vi.waitFor(() => expect(dialog.querySelector('[role="alert"]')?.textContent).toContain("Busy"));
+    findButton("Cancel Action").click();
+    await vi.waitFor(() => expect(document.querySelector("dialog")).toBeNull());
+    expect(invoke).toHaveBeenCalledWith("cancel_post_queue_action", undefined);
+    expect(queueStore.postQueueCancelError).toBe("");
+    await unmount(comp);
+  });
+
+  it("SettingsModal saves sleep and archive defaults and confirms clearing only the active file", async () => {
+    const path = "C:/data/archive.txt";
+    const openLocalPath = vi.fn().mockResolvedValue(undefined);
+    const pickFile = vi.fn().mockResolvedValue("D:/other.txt");
+    setNativeBridge({ openLocalPath, pickFile });
+    let count = 3;
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "save_settings") return args?.settings;
+      if (cmd === "get_tools_status") return { all_available: true, tools: [] };
+      if (cmd === "get_download_archive_status") return { path, exists: !!count, entry_count: count, file_size_bytes: 32 };
+      if (cmd === "clear_download_archive") {
+        count = 0;
+        return 3;
+      }
+      return {};
+    });
+    setApiTransport({ invoke: <T>(cmd: string, args?: Record<string, unknown>) => invoke(cmd, args) as Promise<T>,
+      createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.openSettings("general");
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    const checkbox = (text: string) => Array.from(document.querySelectorAll("label"))
+      .find((node) => node.textContent?.includes(text))!.querySelector("input")!;
+    checkbox("Keep the PC awake").click();
+    expect(settingsStore.data.prevent_sleep_while_active).toBe(true);
+    findButton("Advanced").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Recorded entries: 3"));
+    checkbox("Skip archived videos by default").click();
+    findButton("Open Folder").click();
+    expect(openLocalPath).toHaveBeenCalledWith("C:/data/");
+    findButton("Browse").click();
+    await vi.waitFor(() => expect(findButton("Clear Archive").disabled).toBe(true));
+    expect(pickFile).toHaveBeenCalledWith(expect.any(String), [{ name: "Text files", extensions: ["txt"] }], path);
+    findButton("Use default path").click();
+    flushSync();
+    findButton("Clear Archive").click();
+    flushSync();
+    expect(document.querySelector('[role="alert"]')!.textContent).toContain(path);
+    expect(count).toBe(3);
+    findButton("Click again to confirm").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Recorded entries: 0"));
+    expect(count).toBe(0);
+    findButton("Save").click();
+    await vi.waitFor(() => expect(uiStore.settingsOpen).toBe(false));
+    expect(settingsStore.data).toMatchObject({ prevent_sleep_while_active: false, use_download_archive: true });
+    expect(downloadsStore.options.use_download_archive).toBe(true);
+    await unmount(comp);
   });
 
   it("ToolStatusBanner displays missing tools and invokes SHA256 install on click", async () => {
@@ -758,6 +925,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
   });
 
   it("App shell bootstraps, navigates across all 7 pages, and switches EN <-> TR live", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const defaults = createDefaultSettings();
     defaults.cookie_source = { kind: "browser", browser: "edge", profile: "Work" };
     const saved = vi.fn();

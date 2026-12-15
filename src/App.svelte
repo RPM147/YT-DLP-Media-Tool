@@ -10,6 +10,7 @@
   import CookieModal from "./lib/components/CookieModal.svelte";
   import Icon from "./lib/components/Icon.svelte";
   import PlaylistModal from "./lib/components/PlaylistModal.svelte";
+  import PostQueueCountdownModal from "./lib/components/PostQueueCountdownModal.svelte";
   import SettingsModal from "./lib/components/SettingsModal.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import ToastHost from "./lib/components/ToastHost.svelte";
@@ -82,7 +83,7 @@
       return;
     }
 
-    const opts = downloadsStore.buildCurrentOptions();
+    const opts = { ...downloadsStore.buildCurrentOptions(), custom_format: null };
     if (cleanPaths.length > 0) {
       await queueStore.importDrop(cleanPaths, cleanText, opts);
     } else if (cleanText) {
@@ -141,6 +142,11 @@
 
   function onWindowKeyDown(e: KeyboardEvent) {
     if (e.key === "Escape") {
+      if (queueStore.postQueueCountdown.active) {
+        e.preventDefault();
+        if (!e.repeat) void queueStore.cancelPostQueueAction();
+        return;
+      }
       uiStore.closeTopmostModal();
     }
   }
@@ -290,3 +296,4 @@
 <CookieLockedModal />
 <SettingsModal />
 <ToastHost />
+<PostQueueCountdownModal />

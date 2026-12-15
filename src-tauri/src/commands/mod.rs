@@ -5,11 +5,12 @@ pub mod ytdlp;
 
 pub use player::{launch_ffplay, resolve_player_preview};
 pub use queue::{
-    add_queue_item, add_queue_items, cancel_queue_item, cancel_queue_schedule, clear_queue,
-    export_queue_batch_file, get_queue_schedule, get_queue_snapshot, import_queue_batch_file,
+    add_queue_item, add_queue_items, cancel_post_queue_action, cancel_queue_item,
+    cancel_queue_schedule, clear_download_archive, clear_queue, export_queue_batch_file,
+    get_download_archive_status, get_queue_schedule, get_queue_snapshot, import_queue_batch_file,
     import_queue_batch_text, import_queue_drop, list_queue, remove_queue_item, reorder_queue,
-    retry_failed_queue_items, retry_queue_item, schedule_queue, start_queue, stop_queue,
-    subscribe_queue_events,
+    retry_failed_queue_items, retry_queue_item, schedule_queue, set_post_queue_action, start_queue,
+    stop_queue, subscribe_queue_events,
 };
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,

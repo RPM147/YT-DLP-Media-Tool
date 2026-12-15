@@ -2,6 +2,8 @@
   import { readClipboardText } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
   import OptionsCard from "../lib/components/OptionsCard.svelte";
+  import PresetBar from "../lib/components/PresetBar.svelte";
+  import StreamPicker from "../lib/components/StreamPicker.svelte";
   import SpeedGraph from "../lib/components/SpeedGraph.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
@@ -280,7 +282,11 @@
     </section>
   {/if}
 
-  <!-- Reusable Options Card -->
+  {#if downloadsStore.videoInfo && !downloadsStore.videoInfo.is_playlist && downloadsStore.videoInfo.formats.length}
+    <StreamPicker />
+  {/if}
+
+  <PresetBar />
   <OptionsCard bind:options={downloadsStore.options} disabled={downloadsStore.isActive} />
 
   <!-- Live Progress + High-FPS SpeedGraph -->
@@ -367,7 +373,11 @@
 
     <SpeedGraph samples={downloadsStore.speedSamples} active={downloadsStore.status === "downloading"} />
 
-    {#if downloadsStore.lastResult && downloadsStore.lastResult.items.length > 0}
+    {#if downloadsStore.lastResult && !downloadsStore.lastResult.items.length && downloadsStore.lastResult.skipped_archive_count > 0}
+      <div class="panel-inset p-3 text-xs" role="status" style="color: var(--sapphire);">
+        {t("download.skippedArchiveNotice", { count: downloadsStore.lastResult.skipped_archive_count })}
+      </div>
+    {:else if downloadsStore.lastResult && downloadsStore.lastResult.items.length > 0}
       <div class="panel-inset space-y-2 p-3">
         <div class="text-xs font-semibold" style="color: var(--green);">
           {t("download.completedFiles")}

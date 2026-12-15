@@ -121,6 +121,7 @@
         title: entry.title,
         options: {
           ...baseOpts,
+          custom_format: null,
           url: entry.url,
           playlist_items: null,
         },

@@ -94,6 +94,8 @@ class SettingsStore {
           // Rust omits optional values cleared by validation.
           rate_limit: saved.rate_limit ?? null,
           proxy_url: saved.proxy_url ?? null,
+          download_archive_path: saved.download_archive_path ?? null,
+          download_presets: saved.download_presets ?? next.download_presets,
           custom_tool_paths: saved?.custom_tool_paths ?? next.custom_tool_paths,
           cookie_source: saved?.cookie_source ?? next.cookie_source,
         };
@@ -107,11 +109,11 @@ class SettingsStore {
       this.data = persisted;
       this.applyVisuals(persisted);
       if (!options?.silent) {
-        if (next.proxy_url?.trim() && !persisted.proxy_url) {
-          toastStore.warning(t("settings.proxyCleared"));
-        } else {
-          toastStore.success(t("settings.saveSuccess"));
-        }
+        const proxyCleared = next.proxy_url?.trim() && !persisted.proxy_url;
+        const archiveCleared = next.download_archive_path?.trim() && !persisted.download_archive_path;
+        if (proxyCleared) toastStore.warning(t("settings.proxyCleared"));
+        if (archiveCleared) toastStore.warning(t("settings.archivePathCleared"));
+        if (!proxyCleared && !archiveCleared) toastStore.success(t("settings.saveSuccess"));
       }
       logsStore.append("app", "info", "Settings saved");
       return persisted;

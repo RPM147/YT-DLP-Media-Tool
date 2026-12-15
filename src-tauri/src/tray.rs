@@ -7,6 +7,7 @@ use tauri::window::{ProgressBarState, ProgressBarStatus};
 use tauri::{App, AppHandle, Manager, Runtime, Window, WindowEvent};
 
 use crate::error::{AppError, AppResult};
+use crate::queue::PostQueueAction;
 use crate::storage::AppLanguage;
 use crate::{APP_NAME, AppState};
 
@@ -153,6 +154,33 @@ pub fn compute_taskbar_progress(
 }
 
 /// Formats localized desktop notification text when a queue run completes.
+pub fn format_post_queue_countdown_notification(
+    language: AppLanguage,
+    action: PostQueueAction,
+    seconds: u64,
+) -> (String, String) {
+    let (title, body) = match (language, action) {
+        (AppLanguage::En, PostQueueAction::QuitApp) => (
+            "Queue finished",
+            format!("The app will quit in {seconds} seconds."),
+        ),
+        (AppLanguage::En, PostQueueAction::SleepSystem) => (
+            "Queue finished",
+            format!("Your computer will sleep in {seconds} seconds."),
+        ),
+        (AppLanguage::Tr, PostQueueAction::QuitApp) => (
+            "Kuyruk tamamlandı",
+            format!("Uygulama {seconds} saniye sonra kapanacak."),
+        ),
+        (AppLanguage::Tr, PostQueueAction::SleepSystem) => (
+            "Kuyruk tamamlandı",
+            format!("Bilgisayar {seconds} saniye sonra uyku moduna geçecek."),
+        ),
+        _ => return (String::new(), String::new()),
+    };
+    (title.into(), body)
+}
+
 pub fn format_queue_completion_notification(
     language: AppLanguage,
     completed_count: usize,
@@ -278,6 +306,11 @@ pub fn format_transcript_queue_notification(
 /// and system tray menu label synchronization) so backend queue logic can be tested
 /// deterministically without a live desktop shell.
 pub trait OsIntegrationSink: Send + Sync {
+    fn open_output_folder(&self, _path: &std::path::Path) {}
+    fn request_quit(&self) {}
+    fn request_system_sleep(&self) -> AppResult<()> {
+        Ok(())
+    }
     fn set_taskbar_progress(&self, update: TaskbarProgressUpdate);
     fn notify(&self, title: &str, body: &str);
     fn sync_tray_state(&self, queue_running: bool, language: AppLanguage);
@@ -339,6 +372,26 @@ impl<R: Runtime> TauriOsSink<R> {
 }
 
 impl<R: Runtime> OsIntegrationSink for TauriOsSink<R> {
+    fn open_output_folder(&self, path: &std::path::Path) {
+        if let Ok(target) = dunce::canonicalize(path)
+            && target.metadata().is_ok_and(|metadata| metadata.is_dir())
+        {
+            let _ = tauri_plugin_opener::open_path(target, None::<&str>);
+        }
+    }
+
+    fn request_quit(&self) {
+        if let Some(state) = self.app.try_state::<AppState>() {
+            state.mark_quitting();
+            state.cancel_all_background_work();
+        }
+        self.app.exit(0);
+    }
+
+    fn request_system_sleep(&self) -> AppResult<()> {
+        crate::power::request_system_sleep_native()
+    }
+
     fn set_taskbar_progress(&self, update: TaskbarProgressUpdate) {
         apply_taskbar_progress(&self.app, update);
     }
@@ -658,6 +711,23 @@ mod tests {
             compute_taskbar_progress(false, 0.0, 2, true),
             TaskbarProgressUpdate::none()
         );
+    }
+
+    #[test]
+    fn countdown_notifications_describe_the_action_in_both_languages() {
+        for (language, action, expected) in [
+            (AppLanguage::En, PostQueueAction::QuitApp, "quit"),
+            (AppLanguage::En, PostQueueAction::SleepSystem, "sleep"),
+            (AppLanguage::Tr, PostQueueAction::QuitApp, "kapanacak"),
+            (
+                AppLanguage::Tr,
+                PostQueueAction::SleepSystem,
+                "uyku moduna geçecek",
+            ),
+        ] {
+            let (title, body) = format_post_queue_countdown_notification(language, action, 30);
+            assert!(!title.is_empty() && body.contains("30") && body.contains(expected));
+        }
     }
 
     #[test]

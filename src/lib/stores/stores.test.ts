@@ -50,6 +50,89 @@ describe("Svelte 5 Runes stores", () => {
     resetAllStores();
   });
 
+  it("keeps stream IDs scoped to the current URL and syncs the archive default", () => {
+    downloadsStore.applySettingsDefaults({ ...createDefaultSettings(), use_download_archive: true });
+    downloadsStore.setUrl("https://example.org/a");
+    downloadsStore.options.custom_format = " 137+140 ";
+    downloadsStore.setUrl("  https://example.org/a ");
+    expect(downloadsStore.buildCurrentOptions()).toMatchObject({ custom_format: "137+140", use_download_archive: true });
+    expect(downloadsStore.buildCurrentOptions("https://example.org/b").custom_format).toBeNull();
+    downloadsStore.setUrl("https://example.org/b");
+    expect(downloadsStore.options.custom_format).toBeNull();
+  });
+
+  it("warns on sanitized archive paths and preserves omitted presets", async () => {
+    const invoke = vi.fn().mockResolvedValue({});
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const saved = await settingsStore.save({ ...createDefaultSettings(), download_archive_path: "bad.exe" });
+    expect(saved).toMatchObject({ download_archive_path: null, download_presets: [] });
+    expect(toastStore.items[0]).toMatchObject({ variant: "warning", message: t("settings.archivePathCleared") });
+  });
+
+  it("distinguishes entirely archived downloads from partial skips in toasts and logs", async () => {
+    const invoke = vi.fn().mockResolvedValueOnce({ items: [], skipped_archive_count: 2 })
+      .mockResolvedValueOnce({ items: [{ title: "New" }], skipped_archive_count: 1 })
+      .mockResolvedValue([]);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    downloadsStore.setUrl("https://example.org/list");
+    await downloadsStore.startDownload();
+    const message = t("download.skippedArchiveToast", { count: 2 });
+    expect(toastStore.items).toMatchObject([{ variant: "info", message }]);
+    expect(logsStore.entries.some((entry) => entry.message === message)).toBe(true);
+    await downloadsStore.startDownload();
+    expect(toastStore.items[1]).toMatchObject({
+      variant: "success", message: t("download.completedWithSkippedToast", { downloaded: 1, skipped: 1 }),
+    });
+  });
+
+  it.each(["queued", "downloading"] as const)("warns for a %s equivalent URL and lets Add Anyway bypass it", async (status) => {
+    const item: QueueItem = {
+      id: "q1", status, url: "https://youtu.be/abc/", title: "Already here", options: createDefaultDownloadOptions(),
+      progress_pct: 0, sort_order: 0, created_at: "", updated_at: "",
+    };
+    queueStore.items = [item];
+    const invoke = vi.fn().mockResolvedValue({ ...item, id: "q2" });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const url = "https://m.youtube.com/watch?v=abc&t=40";
+    expect(await queueStore.addItem({ url }, true)).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(toastStore.items[0]).toMatchObject({
+      variant: "warning", detail: item.title, durationMs: 7000, action: { label: "Add Anyway" },
+    });
+    toastStore.items[0].action!.onClick();
+    await vi.waitFor(() => expect(queueStore.items).toHaveLength(2));
+    expect(invoke).toHaveBeenCalledWith("add_queue_item", { request: { url, title: null, options: null } });
+    expect(toastStore.items).toHaveLength(1);
+    queueStore.items = [{ ...item, status: "done" }];
+    expect(queueStore.findPendingDuplicate(url)).toBeUndefined();
+  });
+
+  it("hydrates, updates and resets one-shot actions separately from the countdown", async () => {
+    const countdown = { active: true, action: "quit_app" as const, remaining_seconds: 30, total_seconds: 30 };
+    queueStore.applySnapshot({
+      summary: queueStore.summary, items: [], schedule: { active: false },
+      post_queue_action: "open_folder", post_queue_countdown: countdown,
+    });
+    expect(queueStore.postQueueAction).toBe("open_folder");
+    expect(queueStore.postQueueCountdown).toEqual(countdown);
+    queueStore.handleEvent({ event: "post_queue_action_updated", action: "none" });
+    queueStore.handleEvent({ event: "post_queue_countdown", countdown: { ...countdown, remaining_seconds: 29 } });
+    expect(queueStore.postQueueAction).toBe("none");
+    expect(queueStore.postQueueCountdown.remaining_seconds).toBe(29);
+    const invoke = vi.fn().mockRejectedValueOnce(new Error("Busy")).mockResolvedValueOnce(true);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await queueStore.cancelPostQueueAction();
+    expect(queueStore.postQueueCountdown.active).toBe(true);
+    expect(toastStore.items[0].variant).toBe("error");
+    await queueStore.cancelPostQueueAction();
+    expect(queueStore.postQueueCountdown.active).toBe(false);
+    queueStore.postQueueAction = "sleep_system";
+    queueStore.postQueueCountdown = countdown;
+    queueStore.reset();
+    expect(queueStore.postQueueAction).toBe("none");
+    expect(queueStore.postQueueCountdown.active).toBe(false);
+  });
+
   it("copies advanced defaults and snapshots independent normalized download options", () => {
     const settings = createDefaultSettings();
     const advanced = {
@@ -399,6 +482,8 @@ describe("Svelte 5 Runes stores", () => {
     };
 
     const initialSnap: QueueSnapshot = {
+      post_queue_action: "none",
+      post_queue_countdown: { active: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
       summary: {
         running: false,
         max_concurrent: 2,

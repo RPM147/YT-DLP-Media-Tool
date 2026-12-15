@@ -29,6 +29,33 @@ pub const FFMPEG_SECTION_RECONNECT_ARGS: &str = "ffmpeg_i:-reconnect 1 -reconnec
 pub struct YtDlpRuntimePaths {
     pub ffmpeg_location: Option<PathBuf>,
     pub deno_path: Option<PathBuf>,
+    pub download_archive_path: Option<PathBuf>,
+}
+
+pub fn validate_custom_format_selector(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    fn concrete(id: &str) -> bool {
+        id.len() <= 80
+            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            && !matches!(id, "bestvideo" | "bestaudio")
+    }
+    let valid = match raw.split_once('+') {
+        None => concrete(raw),
+        Some(("bestvideo", audio)) => concrete(audio),
+        Some((video, "bestaudio")) => concrete(video),
+        Some((video, audio)) => concrete(video) && concrete(audio),
+    };
+    if !valid {
+        return Err(AppError::Validation(
+            "Invalid custom format selector".into(),
+        ));
+    }
+    Ok(Some(raw.to_owned()))
 }
 
 pub fn validate_output_template(raw: &str) -> AppResult<String> {
@@ -674,7 +701,15 @@ pub fn build_download_args(
     let is_audio = options.quality.trim().eq_ignore_ascii_case("audio only");
     let effective_fmt = effective_output_format(&options.quality, &options.format);
 
-    let format_selector = build_format_selector(&options.quality, &effective_fmt);
+    let format_selector = match validate_custom_format_selector(options.custom_format.as_deref())? {
+        Some(selector) if is_audio && selector.contains('+') => {
+            return Err(AppError::Validation(
+                "Audio-only downloads require one format ID".into(),
+            ));
+        }
+        Some(selector) => selector,
+        None => build_format_selector(&options.quality, &effective_fmt),
+    };
     let can_embed_thumbnail =
         options.embed_thumbnail && THUMBNAIL_EMBED_SUPPORTED.contains(&effective_fmt.as_str());
     let concurrent_fragments = options.concurrent_fragments.clamp(1, 32);
@@ -705,6 +740,15 @@ pub fn build_download_args(
 
     append_runtime_args(&mut args, runtime);
 
+    if options.use_download_archive
+        && let Some(path) = &runtime.download_archive_path
+    {
+        let path = path
+            .to_str()
+            .filter(|s| !s.trim().is_empty() && !contains_control_chars(s))
+            .ok_or_else(|| AppError::Validation("Invalid download archive path".into()))?;
+        push_flag_value(&mut args, "--download-archive", path.to_owned());
+    }
     if let Some(limit) = validate_rate_limit(options.rate_limit.as_deref())? {
         push_flag_value(&mut args, "--limit-rate", limit);
     }
@@ -815,6 +859,79 @@ mod tests {
             output_dir: "C:/Downloads".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn selectors_allow_only_concrete_ids_and_supported_pairs() {
+        for raw in [None, Some("  ")] {
+            assert_eq!(validate_custom_format_selector(raw).unwrap(), None);
+        }
+        for id in [
+            "140",
+            "A1._:-",
+            "137+140",
+            "137+bestaudio",
+            "bestvideo+140",
+            &"x".repeat(80),
+        ] {
+            assert_eq!(
+                validate_custom_format_selector(Some(id))
+                    .unwrap()
+                    .as_deref(),
+                Some(id)
+            );
+        }
+        for bad in [
+            " 1",
+            "1 ",
+            "1\n",
+            "-1",
+            "é",
+            "a+",
+            "_id",
+            "+2",
+            "a+b+c",
+            "1/2",
+            "a,b",
+            "a[b]",
+            "(a)",
+            "a;b",
+            "bestvideo",
+            "bestaudio",
+            "bestvideo+bestaudio",
+            "bestaudio+1",
+            "1+bestvideo",
+            &"a".repeat(81),
+        ] {
+            assert!(validate_custom_format_selector(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn custom_format_and_archive_are_opt_in_and_validated() {
+        let mut opts = base_download_options();
+        opts.custom_format = Some("137+140".into());
+        let mut runtime = YtDlpRuntimePaths {
+            download_archive_path: Some("a path.txt".into()),
+            ..Default::default()
+        };
+        let args = build_download_args(&opts, &runtime).unwrap();
+        assert!(has_pair(&args, "-f", "137+140"));
+        assert!(!args.iter().any(|arg| arg == "--download-archive"));
+        opts.quality = "Audio Only".into();
+        assert!(build_download_args(&opts, &runtime).is_err());
+        opts.custom_format = Some("140".into());
+        opts.use_download_archive = true;
+        let args = build_download_args(&opts, &runtime).unwrap();
+        assert!(
+            has_pair(&args, "-f", "140") && has_pair(&args, "--download-archive", "a path.txt")
+        );
+        for bad in ["", "a\nb"] {
+            runtime.download_archive_path = Some(bad.into());
+            assert!(build_download_args(&opts, &runtime).is_err());
+        }
+        runtime.download_archive_path = None;
+        assert!(build_download_args(&opts, &runtime).is_ok());
     }
 
     #[test]
@@ -995,6 +1112,7 @@ mod tests {
         };
 
         let runtime = YtDlpRuntimePaths {
+            download_archive_path: None,
             ffmpeg_location: Some(PathBuf::from(r"C:\tools\ffmpeg.exe")),
             deno_path: Some(PathBuf::from(r"C:\tools\deno.exe")),
         };
@@ -1162,6 +1280,7 @@ mod tests {
     #[test]
     fn builds_info_playlist_and_search_args_safely() {
         let runtime = YtDlpRuntimePaths {
+            download_archive_path: None,
             ffmpeg_location: Some(PathBuf::from("/usr/bin/ffmpeg")),
             deno_path: Some(PathBuf::from("/usr/bin/deno")),
         };
@@ -1194,6 +1313,7 @@ mod tests {
     #[test]
     fn hardens_paths_templates_timestamps_urls_and_leading_dash_values() {
         let runtime = YtDlpRuntimePaths {
+            download_archive_path: None,
             ffmpeg_location: Some(PathBuf::from("-ffmpeg/ffmpeg.exe")),
             deno_path: None,
         };

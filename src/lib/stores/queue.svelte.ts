@@ -3,6 +3,8 @@ import {
   addQueueItem,
   addQueueItems,
   cancelQueueItem,
+  cancelPostQueueAction,
+  setPostQueueAction,
   cancelQueueSchedule,
   clearQueue,
   ensureQueueEventSubscription,
@@ -23,6 +25,8 @@ import {
   type BatchImportResponse,
   type DownloadOptions,
   type PostProcessStage,
+  type PostQueueAction,
+  type PostQueueCountdownStatus,
   type QueueAddRequest,
   type QueueEvent,
   type QueueExportResult,
@@ -32,6 +36,7 @@ import {
   type ScheduleStatus,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { normalizeQueueUrl } from "../utils/url";
 import { historyStore } from "./history.svelte";
 import { logsStore } from "./logs.svelte";
 import { settingsStore } from "./settings.svelte";
@@ -112,7 +117,15 @@ function recomputeSummary(
   };
 }
 
+const EMPTY_COUNTDOWN: PostQueueCountdownStatus = {
+  active: false, action: "none", remaining_seconds: 0, total_seconds: 0,
+};
+
 class QueueStore {
+  postQueueAction = $state<PostQueueAction>("none");
+  postQueueCountdown = $state<PostQueueCountdownStatus>({ ...EMPTY_COUNTDOWN });
+  postQueueCancelError = $state("");
+  private cancellingAction = false;
   summary = $state<QueueSummary>({ ...EMPTY_SUMMARY });
   items = $state<QueueItem[]>([]);
   schedule = $state<ScheduleStatus>({ ...EMPTY_SCHEDULE });
@@ -182,6 +195,9 @@ class QueueStore {
     this.summary = snapshot.summary;
     this.items = snapshot.items;
     this.schedule = snapshot.schedule;
+    this.postQueueAction = snapshot.post_queue_action ?? "none";
+    this.postQueueCountdown = snapshot.post_queue_countdown ?? { ...EMPTY_COUNTDOWN };
+    if (!this.postQueueCountdown.active) this.postQueueCancelError = "";
     this.syncCountdownTimer();
 
     // Clean telemetry for items no longer downloading
@@ -200,11 +216,16 @@ class QueueStore {
   handleEvent(event: QueueEvent): void {
     switch (event.event) {
       case "snapshot":
-        this.applySnapshot({
-          summary: event.summary,
-          items: event.items,
-          schedule: event.schedule,
-        });
+        this.applySnapshot(event);
+        break;
+
+      case "post_queue_action_updated":
+        this.postQueueAction = event.action;
+        break;
+
+      case "post_queue_countdown":
+        this.postQueueCountdown = event.countdown;
+        if (!event.countdown.active) this.postQueueCancelError = "";
         break;
 
       case "queue_started":
@@ -407,7 +428,67 @@ class QueueStore {
     }
   }
 
-  async addItem(request: QueueAddRequest, silent = false): Promise<QueueItem | null> {
+  async setPostQueueAction(action: PostQueueAction): Promise<void> {
+    try {
+      this.postQueueAction = await setPostQueueAction(action);
+      const message = t("queue.actionSet", { action: t(`queue.action.${this.postQueueAction}`) });
+      toastStore.info(message);
+      logsStore.append("queue", "info", message);
+    } catch (err) {
+      const message = parseAppError(err).message;
+      toastStore.error(message);
+      logsStore.append("queue", "error", message);
+    }
+  }
+
+  async cancelPostQueueAction(): Promise<void> {
+    if (this.cancellingAction) return;
+    this.cancellingAction = true;
+    this.postQueueCancelError = "";
+    try {
+      const cancelled = await cancelPostQueueAction();
+      this.postQueueAction = "none";
+      this.postQueueCountdown = { ...EMPTY_COUNTDOWN };
+      if (cancelled) {
+        const message = t("queue.actionCancelled");
+        toastStore.info(message);
+        logsStore.append("queue", "info", message);
+      }
+    } catch (err) {
+      const message = t("queue.cancelFailed", { error: parseAppError(err).message });
+      if (this.postQueueCountdown.active) this.postQueueCancelError = message;
+      toastStore.error(message);
+      logsStore.append("queue", "error", message);
+    } finally {
+      this.cancellingAction = false;
+    }
+  }
+
+  findPendingDuplicate(url: string): QueueItem | undefined {
+    const key = normalizeQueueUrl(url);
+    return this.items.find((item) =>
+      (item.status === "queued" || item.status === "downloading") && normalizeQueueUrl(item.url) === key
+    );
+  }
+
+  async addItem(
+    request: QueueAddRequest,
+    silentOrOpts: boolean | { silent?: boolean; allowDuplicate?: boolean } = false
+  ): Promise<QueueItem | null> {
+    const { silent, allowDuplicate } = typeof silentOrOpts === "boolean"
+      ? { silent: silentOrOpts, allowDuplicate: false } : silentOrOpts;
+    const existing = !allowDuplicate && this.findPendingDuplicate(request.url);
+    if (existing) {
+      toastStore.warning(t("queue.duplicateWarning"), {
+        detail: existing.title || existing.url,
+        durationMs: 7000,
+        action: {
+          label: t("queue.addAnyway"),
+          onClick: () => void this.addItem(request, { silent, allowDuplicate: true }),
+        },
+      });
+      return null;
+    }
     try {
       const normalizedOptions = request.options
         ? {
@@ -721,6 +802,10 @@ class QueueStore {
     this.summary = { ...EMPTY_SUMMARY };
     this.items = [];
     this.schedule = { ...EMPTY_SCHEDULE };
+    this.postQueueAction = "none";
+    this.postQueueCountdown = { ...EMPTY_COUNTDOWN };
+    this.postQueueCancelError = "";
+    this.cancellingAction = false;
     this.telemetry = {};
     this.loading = false;
     this.initialized = false;

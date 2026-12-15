@@ -6,6 +6,8 @@ import type {
   BatchImportResponse,
   BrowserProfileStatus,
   CookieSource,
+  DownloadArchiveStatus,
+  PostQueueAction,
   DownloadOptions,
   DownloadProgressEvent,
   DownloadResult,
@@ -189,6 +191,22 @@ export function detectBrowserProfiles(): Promise<BrowserProfileStatus[]> {
 
 export function listQueue(): Promise<QueueItem[]> {
   return call<QueueItem[]>("list_queue");
+}
+
+export function getDownloadArchiveStatus(): Promise<DownloadArchiveStatus> {
+  return call<DownloadArchiveStatus>("get_download_archive_status");
+}
+
+export function clearDownloadArchive(): Promise<number> {
+  return call<number>("clear_download_archive");
+}
+
+export function setPostQueueAction(action: PostQueueAction): Promise<PostQueueAction> {
+  return call<PostQueueAction>("set_post_queue_action", { action });
+}
+
+export function cancelPostQueueAction(): Promise<boolean> {
+  return call<boolean>("cancel_post_queue_action");
 }
 
 export function getQueueSnapshot(): Promise<QueueSnapshot> {

@@ -170,6 +170,7 @@ fn resolve_local_datetime<Tz: TimeZone>(
 }
 
 struct ActiveSchedule {
+    _sleep_guard: Option<crate::power::SleepGuard>,
     id: String,
     target_utc: DateTime<Utc>,
     display_local: String,
@@ -180,6 +181,7 @@ struct ActiveSchedule {
 
 /// Manages a single cancellable asynchronous schedule trigger for the download queue.
 pub struct QueueScheduler {
+    inhibitor: Option<Arc<crate::power::SleepInhibitor>>,
     active: Arc<Mutex<Option<ActiveSchedule>>>,
 }
 
@@ -193,7 +195,14 @@ impl QueueScheduler {
     pub fn new() -> Self {
         Self {
             active: Arc::new(Mutex::new(None)),
+            inhibitor: None,
         }
+    }
+
+    pub(super) fn with_inhibitor(inhibitor: Arc<crate::power::SleepInhibitor>) -> Self {
+        let mut scheduler = Self::new();
+        scheduler.inhibitor = Some(inhibitor);
+        scheduler
     }
 
     /// Returns the current schedule status with live `remaining_seconds`.
@@ -297,6 +306,7 @@ impl QueueScheduler {
         });
 
         let entry = ActiveSchedule {
+            _sleep_guard: self.inhibitor.as_ref().map(|power| power.acquire()),
             id: schedule_id,
             target_utc,
             display_local,

@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod error;
 pub mod player;
+pub mod power;
 pub mod process;
 pub mod queue;
 pub mod storage;
@@ -120,6 +121,7 @@ pub struct AppState {
     tool_install_lock: tokio::sync::Mutex<()>,
     stream_headers: Mutex<StreamHeaderCache>,
     pub active_downloads: ActiveDownloads,
+    pub sleep_inhibitor: Arc<power::SleepInhibitor>,
     os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     is_quitting: Arc<AtomicBool>,
     pub queue: Arc<QueueManager>,
@@ -140,21 +142,28 @@ impl AppState {
 
         let http_client = build_http_client()?;
         let managed_bin_dir = data_dir.join("bin");
+        let sleep_inhibitor = Arc::new(power::SleepInhibitor::new(
+            settings.prevent_sleep_while_active,
+        )?);
         let settings_shared = Arc::new(RwLock::new(settings));
         let active_downloads = ActiveDownloads::default();
         let os_sink_dyn: Arc<dyn OsIntegrationSink> = Arc::new(NoopOsSink);
         let os_sink = Arc::new(RwLock::new(os_sink_dyn));
-        let queue = QueueManager::new(
-            db.clone(),
-            Arc::clone(&settings_shared),
-            managed_bin_dir.clone(),
-            active_downloads.clone(),
-            Arc::clone(&os_sink),
-        );
         let transcript_queue = TranscriptQueueManager::new(
             db.clone(),
             Arc::clone(&settings_shared),
             managed_bin_dir.clone(),
+            sleep_inhibitor.clone(),
+            Arc::clone(&os_sink),
+        );
+        let transcripts = transcript_queue.clone();
+        let queue = QueueManager::new(
+            db.clone(),
+            Arc::clone(&settings_shared),
+            data_dir.clone(),
+            sleep_inhibitor.clone(),
+            Arc::new(move || transcripts.has_active_work()),
+            active_downloads.clone(),
             Arc::clone(&os_sink),
         );
 
@@ -167,6 +176,7 @@ impl AppState {
             tool_install_lock: tokio::sync::Mutex::new(()),
             stream_headers: Mutex::default(),
             active_downloads,
+            sleep_inhibitor,
             os_sink,
             is_quitting: Arc::new(AtomicBool::new(false)),
             queue,
@@ -236,6 +246,8 @@ impl AppState {
                 .write()
                 .map_err(|_| AppError::Internal("Settings lock poisoned".to_string()))?;
             let saved = save_settings_to_path(&self.settings_path(), &incoming)?;
+            self.sleep_inhibitor
+                .set_enabled(saved.prevent_sleep_while_active);
             *guard = saved.clone();
             saved
         };
@@ -280,7 +292,16 @@ impl AppState {
 
     pub fn resolve_ytdlp_runtime(&self) -> AppResult<ResolvedYtDlpRuntime> {
         let config = self.tool_search_config()?;
-        ResolvedYtDlpRuntime::discover(&config)
+        let mut runtime = ResolvedYtDlpRuntime::discover(&config)?;
+        runtime.paths.download_archive_path = Some(self.download_archive_path()?);
+        Ok(runtime)
+    }
+
+    pub fn download_archive_path(&self) -> AppResult<PathBuf> {
+        Ok(storage::resolve_download_archive_path(
+            &self.data_dir,
+            &self.get_settings()?,
+        ))
     }
 
     pub async fn get_info(
@@ -322,6 +343,8 @@ impl AppState {
     where
         F: FnMut(DownloadProgressEvent) + Send,
     {
+        self.queue.cancel_countdown();
+        let _sleep = self.sleep_inhibitor.acquire();
         let runtime = self.resolve_ytdlp_runtime()?;
         let settings = self.get_settings()?;
         let result = ytdlp::run_download(
@@ -524,6 +547,10 @@ pub fn run() {
             commands::ytdlp::detect_browser_profiles,
             commands::queue::list_queue,
             commands::queue::get_queue_snapshot,
+            commands::queue::get_download_archive_status,
+            commands::queue::clear_download_archive,
+            commands::queue::set_post_queue_action,
+            commands::queue::cancel_post_queue_action,
             commands::queue::add_queue_item,
             commands::queue::add_queue_items,
             commands::queue::import_queue_batch_text,
@@ -585,6 +612,83 @@ mod tests {
     use crate::storage::{AppLanguage, LEGACY_SETTINGS_FILENAME, ThemeMode};
     use std::fs;
     use tempfile::tempdir;
+
+    pub fn set_tool_stubs(settings: &mut crate::storage::AppSettings) {
+        for tool in crate::tools::ToolKind::ALL {
+            settings.custom_tool_paths.insert(
+                tool,
+                process::fixtures::process_stub_exe()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn single_and_queued_downloads_share_the_configured_archive() {
+        let dir = tempdir().unwrap();
+        let state = AppState::initialize(dir.path().to_owned(), None).unwrap();
+        let mut settings = state.get_settings().unwrap();
+        set_tool_stubs(&mut settings);
+        let stub = process::fixtures::media_stub(dir.path(), "archive", &[]);
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, stub.to_string_lossy().into_owned());
+        settings.download_archive_path = Some("archive/custom.txt".into());
+        settings.use_download_archive = true;
+        settings.download_path = dir.path().join("output").to_string_lossy().into_owned();
+        let saved = state.save_settings(settings).unwrap();
+        let options = DownloadOptions {
+            url: "https://example.org/media".into(),
+            output_dir: saved.download_path,
+            use_download_archive: true,
+            ..Default::default()
+        };
+        let result = state.download_media(options, |_| {}).await.unwrap();
+        assert_eq!(result.skipped_archive_count, 2);
+        let archive = dir.path().join("archive/custom.txt");
+        assert_eq!(storage::clear_download_archive(&archive).unwrap(), 1);
+        state
+            .queue
+            .import_batch_text("https://example.org/media", None)
+            .unwrap();
+        state.queue.start().await.unwrap();
+        state.queue.wait_until_idle().await;
+        assert_eq!(state.queue.summary().unwrap().done, 1);
+        assert_eq!(
+            storage::inspect_download_archive(&archive)
+                .unwrap()
+                .entry_count,
+            1
+        );
+        assert!(!dir.path().join(storage::DOWNLOAD_ARCHIVE_FILENAME).exists());
+        assert!(state.list_history(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn saving_preferences_updates_live_guards_and_archive_paths() {
+        let dir = tempdir().unwrap();
+        let state = AppState::initialize(dir.path().to_owned(), None).unwrap();
+        let mut settings = state.get_settings().unwrap();
+        set_tool_stubs(&mut settings);
+        settings.prevent_sleep_while_active = false;
+        settings.download_archive_path = Some("custom/path.txt".into());
+        let mut saved = state.save_settings(settings).unwrap();
+        let _guard = state.sleep_inhibitor.acquire();
+        assert!(!state.sleep_inhibitor.is_preventing_sleep());
+        saved.prevent_sleep_while_active = true;
+        state.save_settings(saved).unwrap();
+        assert!(state.sleep_inhibitor.is_preventing_sleep());
+        let path = dir.path().join("custom/path.txt");
+        assert_eq!(
+            state
+                .resolve_ytdlp_runtime()
+                .unwrap()
+                .paths
+                .download_archive_path,
+            Some(path)
+        );
+    }
 
     #[test]
     fn startup_paths_ignore_blank_overrides() {
@@ -696,17 +800,7 @@ mod tests {
         let stub = work
             .path()
             .join(format!("player_stub{}", std::env::consts::EXE_SUFFIX));
-        let status = std::process::Command::new("rustc")
-            .arg("--edition=2024")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/player_stub.rs"
-            ))
-            .arg("-o")
-            .arg(&stub)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        process::fixtures::compile_stub("player_stub.rs", &stub);
         let state = AppState::initialize(work.path().join("data"), None).unwrap();
         let mut settings = state.get_settings().unwrap();
         for tool in [ToolKind::YtDlp, ToolKind::Ffplay, ToolKind::Ffmpeg] {
@@ -859,6 +953,7 @@ mod tests {
         assert_eq!(initial_settings.theme_accent, "#a6e3a1");
 
         let mut updated = initial_settings.clone();
+        set_tool_stubs(&mut updated);
         updated.theme_mode = ThemeMode::Light;
         updated.language = AppLanguage::Tr;
         updated.max_concurrent_downloads = 10; // should clamp to 4
@@ -981,6 +1076,7 @@ mod tests {
 
         // 3. save_settings
         settings.language = AppLanguage::Tr;
+        set_tool_stubs(&mut settings);
         settings.max_concurrent_downloads = 99;
         let save_res = tauri::test::get_ipc_response(
             &webview,
@@ -1096,63 +1192,16 @@ mod tests {
         fs::write(&done_payload, format!("RPM_DONE:{done_json}\n")).expect("write done");
 
         // Build a single stub executable that dispatches based on CLI flags
-        #[cfg(windows)]
-        let stub_path = {
-            let p = work.path().join("stub_ytdlp.cmd");
-            let script = format!(
-                "@echo off\r\n\
-                 set MODE=download\r\n\
-                 :loop\r\n\
-                 if \"%~1\"==\"\" goto run\r\n\
-                 if \"%~1\"==\"--yes-playlist\" set MODE=playlist\r\n\
-                 if \"%~1\"==\"--dump-single-json\" if \"%MODE%\"==\"download\" set MODE=info\r\n\
-                 if \"%~1\"==\"--\" (\r\n\
-                   set \"TARGET=%~2\"\r\n\
-                   goto check_target\r\n\
-                 )\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :check_target\r\n\
-                 if \"%TARGET:~0,8%\"==\"ytsearch\" set MODE=search\r\n\
-                 :run\r\n\
-                 if \"%MODE%\"==\"playlist\" (type \"{}\" & exit /b 0)\r\n\
-                 if \"%MODE%\"==\"search\" (type \"{}\" & exit /b 0)\r\n\
-                 if \"%MODE%\"==\"info\" (type \"{}\" & exit /b 0)\r\n\
-                 echo RPM_DL^|downloading^|524288^|1048576^|NA^|50.0%%^|524288.0^|512.00KiB/s^|1^|00:01^|1^|2^|IPC Video.mp4 1>&2\r\n\
-                 type \"{}\"\r\n\
-                 exit /b 0\r\n",
-                playlist_payload.display(),
-                search_payload.display(),
-                info_payload.display(),
-                done_payload.display()
-            );
-            fs::write(&p, script).expect("write stub cmd");
-            p
-        };
-        #[cfg(unix)]
-        let stub_path = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = work.path().join("stub_ytdlp.sh");
-            let script = format!(
-                "#!/bin/sh\n\
-                 case \"$*\" in\n\
-                   *--yes-playlist*) cat '{}' ; exit 0 ;;\n\
-                   *ytsearch*) cat '{}' ; exit 0 ;;\n\
-                   *--dump-single-json*) cat '{}' ; exit 0 ;;\n\
-                 esac\n\
-                 echo 'RPM_DL|downloading|524288|1048576|NA|50.0%|524288.0|512.00KiB/s|1|00:01|1|2|IPC Video.mp4' >&2\n\
-                 cat '{}'\n",
-                playlist_payload.display(),
-                search_payload.display(),
-                info_payload.display(),
-                done_payload.display()
-            );
-            fs::write(&p, script).expect("write stub sh");
-            let mut perms = fs::metadata(&p).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).expect("chmod");
-            p
-        };
+        let stub_path = crate::process::fixtures::media_stub(
+            work.path(),
+            "ipc",
+            &[
+                &done_payload,
+                &playlist_payload,
+                &search_payload,
+                &info_payload,
+            ],
+        );
 
         let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
         let mut settings = state.get_settings().expect("get settings");
@@ -1305,37 +1354,8 @@ mod tests {
         });
         fs::write(&done_payload, format!("RPM_DONE:{done_json}\n")).expect("write done");
 
-        #[cfg(windows)]
-        let stub_path = {
-            let p = work.path().join("chan_stub.cmd");
-            let script = format!(
-                "@echo off\r\n\
-                 echo RPM_DL^|downloading^|262144^|524288^|NA^|50.0%%^|262144.0^|256.00KiB/s^|1^|00:01^|1^|2^|Channel Video.mp4 1>&2\r\n\
-                 echo RPM_PP^|started^|Merger^|Channel Video.mp4 1>&2\r\n\
-                 type \"{}\"\r\n\
-                 exit /b 0\r\n",
-                done_payload.display()
-            );
-            fs::write(&p, script).expect("write cmd");
-            p
-        };
-        #[cfg(unix)]
-        let stub_path = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = work.path().join("chan_stub.sh");
-            let script = format!(
-                "#!/bin/sh\n\
-                 echo 'RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|Channel Video.mp4' >&2\n\
-                 echo 'RPM_PP|started|Merger|Channel Video.mp4' >&2\n\
-                 cat '{}'\n",
-                done_payload.display()
-            );
-            fs::write(&p, script).expect("write sh");
-            let mut perms = fs::metadata(&p).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).expect("chmod");
-            p
-        };
+        let stub_path =
+            crate::process::fixtures::media_stub(work.path(), "channel", &[&done_payload]);
 
         let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
         let mut settings = state.get_settings().expect("get settings");
@@ -1363,13 +1383,16 @@ mod tests {
             ..Default::default()
         };
 
+        let inhibitor = state.sleep_inhibitor.clone();
         let res = state
             .download_media(dl_opts, move |event| {
+                assert_eq!(inhibitor.active_count(), 1);
                 channel.send(event).expect("send on Channel");
             })
             .await
             .expect("download_media succeeds");
 
+        assert_eq!(state.sleep_inhibitor.active_count(), 0);
         assert_eq!(res.download_id, "chan-dl-1");
         let events = received.lock().expect("lock");
         assert!(matches!(
@@ -1481,80 +1504,13 @@ mod tests {
 
         let ffplay_log = work.path().join("ffplay_ipc_log.txt");
 
-        #[cfg(windows)]
-        let (ytdlp_stub, ffplay_stub) = {
-            let ytdlp = work.path().join("p3_ytdlp.cmd");
-            let ytdlp_script = format!(
-                "@echo off\r\n\
-                 set MODE=download\r\n\
-                 set TARGET=\r\n\
-                 :loop\r\n\
-                 if \"%~1\"==\"\" goto run\r\n\
-                 if \"%~1\"==\"--dump-single-json\" set MODE=info\r\n\
-                 if \"%~1\"==\"--\" (\r\n\
-                   set \"TARGET=%~2\"\r\n\
-                   goto run\r\n\
-                 )\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :run\r\n\
-                 if \"%MODE%\"==\"info\" (\r\n\
-                   echo %TARGET% | findstr /C:\"split1\" >nul && (type \"{}\" & exit /b 0)\r\n\
-                   type \"{}\" & exit /b 0\r\n\
-                 )\r\n\
-                 echo RPM_DL^|downloading^|131072^|262144^|NA^|50.0%%^|131072.0^|128.00KiB/s^|1^|00:01^|1^|2^|Queue IPC.mp4 1>&2\r\n\
-                 type \"{}\"\r\n\
-                 exit /b 0\r\n",
-                split_info_path.display(),
-                prog_info_path.display(),
-                done_payload.display(),
-            );
-            fs::write(&ytdlp, ytdlp_script).expect("write ytdlp stub");
-
-            let ffplay = work.path().join("p3_ffplay.cmd");
-            fs::write(
-                &ffplay,
-                format!("@echo off\r\necho %* > \"{}\"\r\n", ffplay_log.display()),
-            )
-            .expect("write ffplay stub");
-            (ytdlp, ffplay)
-        };
-
-        #[cfg(unix)]
-        let (ytdlp_stub, ffplay_stub) = {
-            use std::os::unix::fs::PermissionsExt;
-            let ytdlp = work.path().join("p3_ytdlp.sh");
-            let ytdlp_script = format!(
-                "#!/bin/sh\n\
-                 case \"$*\" in\n\
-                   *--dump-single-json*split1*) cat '{}' ; exit 0 ;;\n\
-                   *--dump-single-json*) cat '{}' ; exit 0 ;;\n\
-                 esac\n\
-                 echo 'RPM_DL|downloading|131072|262144|NA|50.0%|131072.0|128.00KiB/s|1|00:01|1|2|Queue IPC.mp4' >&2\n\
-                 cat '{}'\n",
-                split_info_path.display(),
-                prog_info_path.display(),
-                done_payload.display(),
-            );
-            fs::write(&ytdlp, ytdlp_script).expect("write ytdlp sh");
-            let mut perms = fs::metadata(&ytdlp).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&ytdlp, perms).expect("chmod");
-
-            let ffplay = work.path().join("p3_ffplay.sh");
-            fs::write(
-                &ffplay,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
-                    ffplay_log.display()
-                ),
-            )
-            .expect("write ffplay sh");
-            let mut perms = fs::metadata(&ffplay).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&ffplay, perms).expect("chmod");
-            (ytdlp, ffplay)
-        };
+        let ytdlp_stub = crate::process::fixtures::media_stub(
+            work.path(),
+            "preview",
+            &[&done_payload, &split_info_path, &prog_info_path],
+        );
+        let ffplay_stub =
+            crate::process::fixtures::media_stub(work.path(), "player", &[&ffplay_log]);
 
         let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
         let mut settings = state.get_settings().expect("get settings");
@@ -1574,6 +1530,10 @@ mod tests {
                 commands::list_history,
                 commands::queue::list_queue,
                 commands::queue::get_queue_snapshot,
+                commands::queue::get_download_archive_status,
+                commands::queue::clear_download_archive,
+                commands::queue::set_post_queue_action,
+                commands::queue::cancel_post_queue_action,
                 commands::queue::add_queue_item,
                 commands::queue::add_queue_items,
                 commands::queue::import_queue_batch_text,
@@ -1620,6 +1580,39 @@ mod tests {
                 },
             )
         };
+
+        let archive = data.path().join(storage::DOWNLOAD_ARCHIVE_FILENAME);
+        fs::write(&archive, "youtube one\nyoutube two\n").unwrap();
+        let status: storage::DownloadArchiveStatus =
+            invoke_cmd("get_download_archive_status", serde_json::json!({}))
+                .unwrap()
+                .deserialize()
+                .unwrap();
+        assert_eq!(status.entry_count, 2);
+        let cleared: usize = invoke_cmd("clear_download_archive", serde_json::json!({}))
+            .unwrap()
+            .deserialize()
+            .unwrap();
+        assert_eq!(cleared, 2);
+        assert!(!archive.exists());
+        let armed: queue::PostQueueAction = invoke_cmd(
+            "set_post_queue_action",
+            serde_json::json!({"action":"quit_app"}),
+        )
+        .unwrap()
+        .deserialize()
+        .unwrap();
+        assert_eq!(armed, queue::PostQueueAction::QuitApp);
+        let cancelled: bool = invoke_cmd("cancel_post_queue_action", serde_json::json!({}))
+            .unwrap()
+            .deserialize()
+            .unwrap();
+        assert!(cancelled);
+        assert!(
+            !fs::read_to_string(data.path().join(SETTINGS_FILENAME))
+                .unwrap()
+                .contains("post_queue")
+        );
 
         // 1. add_queue_item validation error + valid add
         let bad_add = invoke_cmd(
@@ -1965,29 +1958,7 @@ mod tests {
         )
         .expect("write done");
 
-        #[cfg(windows)]
-        let stub = {
-            let p = work.path().join("notify_ytdlp.cmd");
-            fs::write(
-                &p,
-                format!(
-                    "@echo off\r\ntype \"{}\"\r\nexit /b 0\r\n",
-                    done_file.display()
-                ),
-            )
-            .expect("write cmd");
-            p
-        };
-        #[cfg(unix)]
-        let stub = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = work.path().join("notify_ytdlp.sh");
-            fs::write(&p, format!("#!/bin/sh\ncat '{}'\n", done_file.display())).expect("write sh");
-            let mut perms = fs::metadata(&p).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).expect("chmod");
-            p
-        };
+        let stub = crate::process::fixtures::media_stub(work.path(), "done", &[&done_file]);
 
         // Session 1: persist a queue item and force its DB status to `downloading` (crash simulation).
         let crashed_id = {
@@ -2080,65 +2051,11 @@ mod tests {
         )
         .expect("write vtt payload");
 
-        #[cfg(windows)]
-        let stub_path = {
-            let p = work.path().join("stub_transcript_ipc.cmd");
-            let script = format!(
-                "@echo off\r\n\
-                 set MODE=meta\r\n\
-                 set OUTTMPL=\r\n\
-                 :loop\r\n\
-                 if \"%~1\"==\"\" goto run\r\n\
-                 if \"%~1\"==\"--flat-playlist\" set MODE=list\r\n\
-                 if \"%~1\"==\"--write-subs\" set MODE=sub\r\n\
-                 if \"%~1\"==\"--write-auto-subs\" set MODE=sub\r\n\
-                 if \"%~1\"==\"-o\" (\r\n\
-                   set \"OUTTMPL=%~2\"\r\n\
-                   shift\r\n\
-                 )\r\n\
-                 shift\r\n\
-                 goto loop\r\n\
-                 :run\r\n\
-                 if \"%MODE%\"==\"list\" (type \"{}\" & exit /b 0)\r\n\
-                 if \"%MODE%\"==\"meta\" (type \"{}\" & exit /b 0)\r\n\
-                 for %%I in (\"%OUTTMPL%\") do set \"OUTDIR=%%~dpI\"\r\n\
-                 copy /y \"{}\" \"%OUTDIR%tv1.en.vtt\" >nul\r\n\
-                 exit /b 0\r\n",
-                list_payload.display(),
-                meta_payload.display(),
-                vtt_payload.display()
-            );
-            fs::write(&p, script).expect("write stub cmd");
-            p
-        };
-        #[cfg(unix)]
-        let stub_path = {
-            use std::os::unix::fs::PermissionsExt;
-            let p = work.path().join("stub_transcript_ipc.sh");
-            let script = format!(
-                "#!/bin/sh\n\
-                 case \"$*\" in\n\
-                   *--flat-playlist*) cat '{}' ; exit 0 ;;\n\
-                   *--write-subs*|*--write-auto-subs*)\n\
-                     outdir=\"\"\n\
-                     while [ $# -gt 0 ]; do\n\
-                       if [ \"$1\" = \"-o\" ]; then outdir=$(dirname \"$2\"); shift; fi\n\
-                       shift\n\
-                     done\n\
-                     cp '{}' \"$outdir/tv1.en.vtt\"\n\
-                     exit 0 ;;\n\
-                   *) cat '{}' ; exit 0 ;;\n\
-                 esac\n",
-                list_payload.display(),
-                vtt_payload.display(),
-                meta_payload.display()
-            );
-            fs::write(&p, script).expect("write stub sh");
-            let mut perms = fs::metadata(&p).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).expect("chmod");
-            p
-        };
+        let stub_path = crate::process::fixtures::media_stub(
+            work.path(),
+            "transcript",
+            &[&list_payload, &vtt_payload, &meta_payload],
+        );
 
         let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
         let mut settings = state.get_settings().expect("get settings");

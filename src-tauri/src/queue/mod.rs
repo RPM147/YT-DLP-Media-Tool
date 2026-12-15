@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
+use crate::power::SleepInhibitor;
 use crate::queue::batch::{
     BatchExtractResult, extract_urls_from_drop, extract_urls_from_file, extract_urls_from_text,
 };
@@ -106,12 +107,39 @@ pub struct QueueSummary {
     pub overall_progress_pct: f64,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PostQueueAction {
+    #[default]
+    None,
+    OpenFolder,
+    QuitApp,
+    SleepSystem,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostQueueCountdownStatus {
+    pub active: bool,
+    pub action: PostQueueAction,
+    pub remaining_seconds: u64,
+    pub total_seconds: u64,
+}
+
+#[derive(Default)]
+struct PostQueueState {
+    action: PostQueueAction,
+    countdown: PostQueueCountdownStatus,
+    cancel: Option<CancellationToken>,
+}
+
 /// Full queue state snapshot returned to UI subscribers on initial load or reconnect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueueSnapshot {
     pub summary: QueueSummary,
     pub items: Vec<QueueItem>,
     pub schedule: ScheduleStatus,
+    pub post_queue_action: PostQueueAction,
+    pub post_queue_countdown: PostQueueCountdownStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,6 +166,14 @@ pub enum QueueEvent {
         summary: QueueSummary,
         items: Vec<QueueItem>,
         schedule: ScheduleStatus,
+        post_queue_action: PostQueueAction,
+        post_queue_countdown: PostQueueCountdownStatus,
+    },
+    PostQueueActionUpdated {
+        action: PostQueueAction,
+    },
+    PostQueueCountdown {
+        countdown: PostQueueCountdownStatus,
     },
     QueueStarted {
         max_concurrent: u32,
@@ -227,6 +263,7 @@ struct QueuePoolState {
     pending_cancellations: HashSet<String>,
     removed_ids: HashSet<String>,
     run_progress: HashMap<String, f64>,
+    last_output_dir: Option<PathBuf>,
     completed_in_run: usize,
     failed_in_run: usize,
     cancelled_in_run: usize,
@@ -248,6 +285,7 @@ impl Default for QueuePoolState {
             pending_cancellations: HashSet::new(),
             removed_ids: HashSet::new(),
             run_progress: HashMap::new(),
+            last_output_dir: None,
             completed_in_run: 0,
             failed_in_run: 0,
             cancelled_in_run: 0,
@@ -294,9 +332,15 @@ impl QueuePoolState {
 /// configurable concurrency (`1..=4`), live `tauri::ipc::Channel` streaming, scheduling,
 /// and OS taskbar/notification integration.
 pub struct QueueManager {
+    data_dir: PathBuf,
+    sleep_inhibitor: Arc<SleepInhibitor>,
+    has_other_active_work: Arc<dyn Fn() -> bool + Send + Sync>,
+    post_queue: Mutex<PostQueueState>,
+    countdown_seconds: u64,
+    countdown_tick: Duration,
+    batch_lock: Mutex<()>,
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
-    managed_bin_dir: PathBuf,
     active_downloads: ActiveDownloads,
     os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     events_tx: broadcast::Sender<QueueEvent>,
@@ -312,7 +356,9 @@ impl QueueManager {
     pub fn new(
         db: Database,
         settings: Arc<RwLock<AppSettings>>,
-        managed_bin_dir: PathBuf,
+        data_dir: PathBuf,
+        sleep_inhibitor: Arc<SleepInhibitor>,
+        has_other_active_work: Arc<dyn Fn() -> bool + Send + Sync>,
         active_downloads: ActiveDownloads,
         os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     ) -> Arc<Self> {
@@ -326,11 +372,17 @@ impl QueueManager {
         Arc::new(Self {
             db,
             settings,
-            managed_bin_dir,
+            data_dir,
+            scheduler: QueueScheduler::with_inhibitor(sleep_inhibitor.clone()),
+            sleep_inhibitor,
+            has_other_active_work,
+            post_queue: Mutex::default(),
+            countdown_seconds: 30,
+            countdown_tick: Duration::from_secs(1),
+            batch_lock: Mutex::new(()),
             active_downloads,
             os_sink,
             events_tx,
-            scheduler: QueueScheduler::new(),
             runtime: Arc::new(Mutex::new(QueuePoolState {
                 max_concurrent: initial_concurrency,
                 ..Default::default()
@@ -344,6 +396,151 @@ impl QueueManager {
 
     pub fn is_running(&self) -> bool {
         self.running_flag.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn configure_countdown(&mut self, seconds: u64, tick: Duration) {
+        self.countdown_seconds = seconds;
+        self.countdown_tick = tick;
+    }
+
+    pub fn set_post_queue_action(&self, action: PostQueueAction) -> AppResult<PostQueueAction> {
+        let mut post = self
+            .post_queue
+            .lock()
+            .map_err(|_| AppError::Internal("Post-queue lock poisoned".into()))?;
+        self.clear_countdown(&mut post);
+        post.action = action;
+        self.emit(QueueEvent::PostQueueActionUpdated { action });
+        Ok(action)
+    }
+
+    pub fn cancel_post_queue_action(&self) -> bool {
+        let mut post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let armed = post.action != PostQueueAction::None;
+        if armed {
+            post.action = PostQueueAction::None;
+            self.emit(QueueEvent::PostQueueActionUpdated {
+                action: post.action,
+            });
+        }
+        self.clear_countdown(&mut post) || armed
+    }
+
+    pub(crate) fn cancel_countdown(&self) {
+        let mut post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_countdown(&mut post);
+    }
+
+    fn clear_countdown(&self, post: &mut PostQueueState) -> bool {
+        let Some(cancel) = post.cancel.take() else {
+            return false;
+        };
+        cancel.cancel();
+        post.countdown = PostQueueCountdownStatus::default();
+        self.emit(QueueEvent::PostQueueCountdown {
+            countdown: post.countdown,
+        });
+        true
+    }
+
+    fn has_other_active_work(&self) -> bool {
+        self.active_downloads.active_count() != 0 || (self.has_other_active_work)()
+    }
+
+    fn on_queue_finished(self: &Arc<Self>, settings: &AppSettings, last_dir: Option<PathBuf>) {
+        let mut post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let action = std::mem::take(&mut post.action);
+        if action == PostQueueAction::None {
+            return;
+        }
+        self.emit(QueueEvent::PostQueueActionUpdated {
+            action: PostQueueAction::None,
+        });
+        if action == PostQueueAction::OpenFolder {
+            drop(post);
+            let target = last_dir.unwrap_or_else(|| PathBuf::from(&settings.download_path));
+            self.sink().open_output_folder(&target);
+            return;
+        }
+        let cancel = CancellationToken::new();
+        post.cancel = Some(cancel.clone());
+        post.countdown = PostQueueCountdownStatus {
+            active: true,
+            action,
+            remaining_seconds: self.countdown_seconds,
+            total_seconds: self.countdown_seconds,
+        };
+        self.emit(QueueEvent::PostQueueCountdown {
+            countdown: post.countdown,
+        });
+        if self.has_other_active_work() {
+            self.clear_countdown(&mut post);
+            return;
+        }
+        drop(post);
+        let (title, body) = crate::tray::format_post_queue_countdown_notification(
+            settings.language,
+            action,
+            self.countdown_seconds,
+        );
+        self.sink().notify(&title, &body);
+
+        let weak = Arc::downgrade(self);
+        let tick = self.countdown_tick;
+        tokio::spawn(async move {
+            // Wait until the finishing dispatcher's `_exit_guard` flips `running = false`
+            // so the first tick never mistakes the exiting run for a newly started run.
+            if let Some(queue) = weak.upgrade() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = queue.wait_until_idle() => {}
+                }
+            } else {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(tick) => {}
+                }
+                let Some(queue) = weak.upgrade() else { return };
+                let mut post = queue.post_queue.lock().unwrap_or_else(|e| e.into_inner());
+                // A replacement may have been installed while we waited for the lock.
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if queue.is_running() || queue.has_other_active_work() {
+                    queue.clear_countdown(&mut post);
+                    return;
+                }
+                post.countdown.remaining_seconds =
+                    post.countdown.remaining_seconds.saturating_sub(1);
+                if post.countdown.remaining_seconds > 0 {
+                    queue.emit(QueueEvent::PostQueueCountdown {
+                        countdown: post.countdown,
+                    });
+                    continue;
+                }
+                queue.clear_countdown(&mut post);
+                drop(post);
+                // Never invoke the sink under the lock: quit re-enters cancellation.
+                if !queue.is_running() && !queue.has_other_active_work() {
+                    match action {
+                        PostQueueAction::QuitApp => queue.sink().request_quit(),
+                        PostQueueAction::SleepSystem => {
+                            if let Err(error) = queue.sink().request_system_sleep() {
+                                eprintln!("System sleep failed: {error}");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+        });
     }
 
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<QueueEvent> {
@@ -363,6 +560,8 @@ impl QueueManager {
             .send(QueueEvent::Snapshot {
                 summary: snapshot.summary.clone(),
                 items: snapshot.items.clone(),
+                post_queue_action: snapshot.post_queue_action,
+                post_queue_countdown: snapshot.post_queue_countdown,
                 schedule: snapshot.schedule.clone(),
             })
             .is_err()
@@ -388,6 +587,8 @@ impl QueueManager {
                                 .send(QueueEvent::Snapshot {
                                     summary: fresh.summary,
                                     items: fresh.items,
+                                    post_queue_action: fresh.post_queue_action,
+                                    post_queue_countdown: fresh.post_queue_countdown,
                                     schedule: fresh.schedule,
                                 })
                                 .is_err()
@@ -440,7 +641,10 @@ impl QueueManager {
         let items = self.list_items()?;
         let summary = self.compute_summary_from_items(&items);
         let schedule = self.scheduler.status();
+        let post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
         Ok(QueueSnapshot {
+            post_queue_action: post.action,
+            post_queue_countdown: post.countdown,
             summary,
             items,
             schedule,
@@ -576,8 +780,29 @@ impl QueueManager {
         extracted: BatchExtractResult,
         options: Option<DownloadOptions>,
     ) -> AppResult<BatchImportResponse> {
+        let _batch = self
+            .batch_lock
+            .lock()
+            .map_err(|_| AppError::Internal("Batch import lock poisoned".into()))?;
+        let mut pending: HashSet<_> = self
+            .db
+            .list_queue_items()?
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    QueueItemStatus::from_db_str(&item.status),
+                    QueueItemStatus::Queued | QueueItemStatus::Downloading
+                )
+            })
+            .map(|item| normalize_queue_url(&item.url))
+            .collect();
+        let mut duplicate_count = extracted.duplicate_count;
         let mut added_items = Vec::with_capacity(extracted.urls.len());
         for url in extracted.urls {
+            if !pending.insert(normalize_queue_url(&url)) {
+                duplicate_count += 1;
+                continue;
+            }
             let item = self.add_item(QueueAddRequest {
                 url,
                 title: None,
@@ -588,7 +813,7 @@ impl QueueManager {
 
         Ok(BatchImportResponse {
             added_items,
-            duplicate_count: extracted.duplicate_count,
+            duplicate_count,
             skipped_count: extracted.skipped_count,
             source_files: extracted.source_files,
         })
@@ -893,6 +1118,7 @@ impl QueueManager {
             self.wait_until_idle().await;
         }
 
+        self.cancel_countdown();
         let all_items = self.db.list_queue_items()?;
         let queued_items: Vec<&QueueItemRecord> = all_items
             .iter()
@@ -929,6 +1155,7 @@ impl QueueManager {
             for item in &queued_items {
                 state.run_progress.insert(item.id.clone(), 0.0);
             }
+            state.last_output_dir = None;
             state.completed_in_run = 0;
             state.failed_in_run = 0;
             state.cancelled_in_run = 0;
@@ -992,6 +1219,7 @@ impl QueueManager {
     /// Synchronously signals cancellation to any scheduled trigger and all active downloads
     /// (used during app shutdown / window close).
     pub fn cancel_all_nonblocking(&self) {
+        self.cancel_post_queue_action();
         self.scheduler.cancel();
         if let Ok(state) = self.runtime.lock() {
             if let Some(cancel) = &state.run_cancel {
@@ -1118,6 +1346,7 @@ impl QueueManager {
             running_watch_tx: self.running_watch_tx.clone(),
         };
 
+        let sleep_guard = self.sleep_inhibitor.acquire();
         let semaphore = Arc::new(Semaphore::new(max_concurrent as usize));
         let mut workers = JoinSet::new();
 
@@ -1274,8 +1503,8 @@ impl QueueManager {
         let settings = self.read_settings().unwrap_or_default();
         let remaining_queued = self.db.has_queued_items().unwrap_or(false);
 
-        let (completed, failed, cancelled, requeued, final_taskbar) = {
-            let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
+        let (completed, failed, cancelled, requeued, final_taskbar, last_dir) = {
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let completed = state.completed_in_run;
             let failed = state.failed_in_run;
             let cancelled = state.cancelled_in_run;
@@ -1286,7 +1515,14 @@ impl QueueManager {
                 compute_taskbar_progress(false, final_overall, 0, was_stopped && remaining_queued);
             let bar_update = state.take_taskbar_update(final_bar);
 
-            (completed, failed, cancelled, requeued, bar_update)
+            (
+                completed,
+                failed,
+                cancelled,
+                requeued,
+                bar_update,
+                state.last_output_dir.take(),
+            )
         };
 
         self.apply_taskbar_update(final_taskbar);
@@ -1308,6 +1544,10 @@ impl QueueManager {
                     format_queue_completion_notification(settings.language, completed, failed);
                 self.sink().notify(&title, &body);
             }
+        }
+        drop(sleep_guard);
+        if !run_cancel.is_cancelled() && completed + failed > 0 {
+            self.on_queue_finished(&settings, last_dir);
         }
         // `_exit_guard` drops right here, clearing `state.running = false` and flipping
         // `running_watch_tx` to `false` AFTER all events, tray sync, and notifications ran.
@@ -1500,7 +1740,7 @@ impl QueueManager {
 
         // Clean up item token and check if item was deleted mid-flight.
         let (was_removed, was_explicitly_cancelled) = {
-            let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             state.item_tokens.remove(&item_id);
             let removed = state.removed_ids.remove(&item_id);
             let explicit = state.explicitly_cancelled.remove(&item_id);
@@ -1545,8 +1785,9 @@ impl QueueManager {
                 );
 
                 let (overall, bar_update) = {
-                    let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
+                    let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     state.run_progress.insert(item_id.clone(), 100.0);
+                    state.last_output_dir = Some(PathBuf::from(options.output_dir.trim()));
                     state.completed_in_run += 1;
                     let overall = state.overall_run_progress();
                     let bar = compute_taskbar_progress(
@@ -1578,7 +1819,7 @@ impl QueueManager {
                         None,
                     );
                     let (overall, bar_update) = {
-                        let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
+                        let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         state.run_progress.remove(&item_id);
                         state.cancelled_in_run += 1;
                         let overall = state.overall_run_progress();
@@ -1610,7 +1851,7 @@ impl QueueManager {
                         None,
                     );
                     let overall = {
-                        let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
+                        let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                         state.requeued_on_stop += 1;
                         state.run_progress.insert(item_id.clone(), 0.0);
                         state.overall_run_progress()
@@ -1644,7 +1885,7 @@ impl QueueManager {
         );
 
         let (overall, bar_update) = {
-            let mut state = self.runtime.lock().expect("queue runtime mutex poisoned");
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             state.item_tokens.remove(item_id);
             state.run_progress.insert(item_id.to_string(), 100.0);
             state.failed_in_run += 1;
@@ -1674,9 +1915,15 @@ impl QueueManager {
     }
 
     fn resolve_ytdlp_runtime(&self) -> AppResult<ResolvedYtDlpRuntime> {
-        let custom_paths = self.read_settings()?.custom_tool_path_map();
-        let config = ToolSearchConfig::from_runtime(self.managed_bin_dir.clone(), custom_paths);
-        ResolvedYtDlpRuntime::discover(&config)
+        let settings = self.read_settings()?;
+        let custom_paths = settings.custom_tool_path_map();
+        let config = ToolSearchConfig::from_runtime(self.data_dir.join("bin"), custom_paths);
+        let mut runtime = ResolvedYtDlpRuntime::discover(&config)?;
+        runtime.paths.download_archive_path = Some(crate::storage::resolve_download_archive_path(
+            &self.data_dir,
+            &settings,
+        ));
+        Ok(runtime)
     }
 
     fn sink(&self) -> Arc<dyn OsIntegrationSink> {
@@ -1801,9 +2048,49 @@ fn compute_idle_progress_from_items(items: &[QueueItem]) -> f64 {
     ((sum / (active_items.len() as f64)) * 100.0).round() / 100.0
 }
 
+pub fn normalize_queue_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut url) = url::Url::parse(trimmed) else {
+        return trimmed.to_owned();
+    };
+    url.set_fragment(None);
+    // URL parsing normalizes HTTP(S) host names, schemes and default ports.
+    if matches!(url.scheme(), "http" | "https")
+        && url.port().is_none()
+        && !url.query_pairs().any(|(key, _)| key == "list")
+    {
+        let id = match url.host_str() {
+            Some("youtu.be") => url
+                .path()
+                .strip_prefix('/')
+                .map(|p| p.trim_end_matches('/').to_owned()),
+            Some("www.youtube.com" | "m.youtube.com" | "youtube.com") if url.path() == "/watch" => {
+                url.query_pairs()
+                    .find(|(key, _)| key == "v")
+                    .map(|(_, v)| v.into_owned())
+            }
+            _ => None,
+        };
+        if let Some(id) = id.filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        }) {
+            return format!("https://www.youtube.com/watch?v={id}");
+        }
+    }
+    if url.path() == "/" && url.query().is_none() {
+        return url.as_str().trim_end_matches('/').to_owned();
+    }
+    url.into()
+}
+
 fn default_options_from_settings(settings: &AppSettings, url: &str) -> DownloadOptions {
     DownloadOptions {
         url: url.to_string(),
+        custom_format: None,
+        use_download_archive: settings.use_download_archive,
         quality: settings.default_quality.clone(),
         format: settings.default_format.clone(),
         output_dir: settings.download_path.clone(),
@@ -1905,12 +2192,27 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingOsSink {
+        folders: Mutex<Vec<PathBuf>>,
+        actions: Mutex<Vec<PostQueueAction>>,
         taskbar_updates: Mutex<Vec<TaskbarProgressUpdate>>,
         notifications: Mutex<Vec<(String, String)>>,
         tray_states: Mutex<Vec<(bool, AppLanguage)>>,
     }
 
     impl OsIntegrationSink for RecordingOsSink {
+        fn request_quit(&self) {
+            self.actions.lock().unwrap().push(PostQueueAction::QuitApp);
+        }
+        fn request_system_sleep(&self) -> AppResult<()> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(PostQueueAction::SleepSystem);
+            Ok(())
+        }
+        fn open_output_folder(&self, path: &Path) {
+            self.folders.lock().unwrap().push(path.to_owned());
+        }
         fn set_taskbar_progress(&self, update: TaskbarProgressUpdate) {
             self.taskbar_updates.lock().expect("lock").push(update);
         }
@@ -1964,16 +2266,15 @@ mod tests {
         let queue = QueueManager::new(
             db,
             Arc::new(RwLock::new(settings)),
-            work_dir.join("bin"),
+            work_dir.to_owned(),
+            Arc::new(SleepInhibitor::new(false).unwrap()),
+            Arc::new(|| false),
             ActiveDownloads::default(),
             Arc::new(RwLock::new(os_sink_dyn)),
         );
         (queue, sink, out_dir)
     }
 
-    /// Creates a cross-platform stub `yt-dlp` script that tracks real OS-level concurrent
-    /// overlap by writing start/end timestamps and active slot files, emitting progress,
-    /// and emitting `RPM_DONE:` with an actual file on disk.
     fn write_concurrency_tracking_stub(
         work_dir: &Path,
         out_dir: &Path,
@@ -1983,92 +2284,201 @@ mod tests {
         let media = out_dir.join("queued_sample.mp4");
         fs::write(&media, vec![0u8; 512 * 1024]).expect("write media");
 
-        #[cfg(windows)]
-        {
-            let ps_script = work_dir.join("parallel_stub.ps1");
-            let code = format!(
-                r#"
-$url = $args[-1]
-$statsDir = '{stats}'
-$mediaPath = '{media}'
-$slotId = [Guid]::NewGuid().ToString("N")
-$slotFile = Join-Path $statsDir ("active_" + $slotId + ".tmp")
-$sampleFile = Join-Path $statsDir ("sample_" + $slotId + ".txt")
-Set-Content -Path $slotFile -Value $PID
-try {{
-    Start-Sleep -Milliseconds 120
-    $activeCount = (Get-ChildItem -Path $statsDir -Filter "active_*.tmp" | Measure-Object).Count
-    Set-Content -Path $sampleFile -Value $activeCount
-    [Console]::Error.WriteLine("RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|queued_sample.mp4")
-    Start-Sleep -Milliseconds 220
-    [Console]::Error.WriteLine("RPM_DL|downloading|524288|524288|NA|100.0%|262144.0|256.00KiB/s|0|00:00|2|2|queued_sample.mp4")
-    [Console]::Error.WriteLine("RPM_PP|started|Merger|queued_sample.mp4")
-    $json = @{{
-        title = "Title " + ($url -replace '^.*/', '')
-        ext = "mp4"
-        webpage_url = $url
-        filepath = $mediaPath
-    }} | ConvertTo-Json -Compress
-    [Console]::Out.WriteLine("RPM_DONE:" + $json)
-}} finally {{
-    Remove-Item -Path $slotFile -Force -ErrorAction SilentlyContinue
-}}
-"#,
-                stats = stats_dir.display().to_string().replace('\'', "''"),
-                media = media.display().to_string().replace('\'', "''"),
-            );
-            fs::write(&ps_script, code).expect("write ps1");
+        crate::process::fixtures::media_stub(work_dir, "parallel", &[&media, stats_dir])
+    }
 
-            let cmd_path = work_dir.join("parallel_stub.cmd");
-            fs::write(
-                &cmd_path,
-                format!(
-                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
-                    ps_script.display()
-                ),
+    #[test]
+    fn normalization_preserves_playlists_and_skips_only_pending_items() {
+        assert_eq!(
+            normalize_queue_url(" HTTP://Example.COM:80/#hash "),
+            "http://example.com"
+        );
+        assert_eq!(normalize_queue_url("not a url "), "not a url");
+        let canonical = "https://www.youtube.com/watch?v=A_b-1";
+        for url in [
+            "https://youtu.be/A_b-1?t=42",
+            "https://m.youtube.com/watch?x=1&v=A_b-1#abc",
+            "HTTPS://WWW.YOUTUBE.COM:443/watch?v=A_b-1",
+        ] {
+            assert_eq!(normalize_queue_url(url), canonical);
+        }
+        let playlist = "https://www.youtube.com/watch?v=A_b-1&list=abc";
+        assert_eq!(normalize_queue_url(playlist), playlist);
+        let work = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let (queue, _, _) = create_test_queue(
+            db.clone(),
+            work.path(),
+            Path::new("stub"),
+            1,
+            false,
+            AppLanguage::En,
+        );
+        db.append_queue_item(canonical, "video", "{}", "queued")
+            .unwrap();
+        for status in ["downloading", "error", "cancelled", "done"] {
+            db.append_queue_item(
+                &format!("https://example.org/{status}"),
+                status,
+                "{}",
+                status,
             )
-            .expect("write cmd");
-            cmd_path
+            .unwrap();
         }
+        let result = queue.import_batch_text(&format!("https://youtu.be/A_b-1\n{playlist}\nhttps://example.org/downloading#xyz\nhttps://example.org/done\nhttps://example.org/error\nhttps://example.org/cancelled\nhttps://youtu.be/other\nhttps://m.youtube.com/watch?v=other"),None).unwrap();
+        assert_eq!(result.duplicate_count, 3);
+        assert_eq!(result.added_items.len(), 5);
+        assert_eq!(result.added_items[0].url, playlist);
+    }
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let sh_path = work_dir.join("parallel_stub.sh");
-            let code = format!(
-                r#"#!/bin/sh
-URL=""
-for arg in "$@"; do URL="$arg"; done
-STATS="{stats}"
-MEDIA="{media}"
-SLOT_ID="$$_$(date +%s%N)"
-SLOT="$STATS/active_${SLOT_ID}.tmp"
-SAMPLE="$STATS/sample_${SLOT_ID}.txt"
-touch "$SLOT"
-trap 'rm -f "$SLOT"' EXIT
-sleep 0.12
-COUNT=$(ls "$STATS"/active_*.tmp 2>/dev/null | wc -l | tr -d ' ')
-echo "$COUNT" > "$SAMPLE"
-echo "RPM_DL|downloading|262144|524288|NA|50.0%|262144.0|256.00KiB/s|1|00:01|1|2|queued_sample.mp4" >&2
-sleep 0.22
-echo "RPM_DL|downloading|524288|524288|NA|100.0%|262144.0|256.00KiB/s|0|00:00|2|2|queued_sample.mp4" >&2
-echo "RPM_PP|started|Merger|queued_sample.mp4" >&2
-printf 'RPM_DONE:{{"title":"Title %s","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$(basename "$URL")" "$URL" "$MEDIA"
-"#,
-                stats = stats_dir.display(),
-                media = media.display(),
+    #[tokio::test]
+    async fn schedule_replacement_and_cancel_release_guard_synchronously() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            Path::new("stub"),
+            1,
+            false,
+            AppLanguage::En,
+        );
+        queue.schedule("23:59").unwrap();
+        assert_eq!(queue.sleep_inhibitor.active_count(), 1);
+        queue
+            .schedule_at_utc(
+                chrono::Utc::now() + chrono::Duration::hours(1),
+                "later".into(),
+                "later".into(),
+            )
+            .unwrap();
+        assert_eq!(queue.sleep_inhibitor.active_count(), 1);
+        assert!(queue.schedule("invalid").is_err());
+        assert_eq!(queue.sleep_inhibitor.active_count(), 1);
+        assert!(queue.cancel_schedule());
+        assert_eq!(queue.sleep_inhibitor.active_count(), 0);
+    }
+
+    async fn countdown_events(rx: &mut broadcast::Receiver<QueueEvent>) -> Vec<u64> {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut ticks = Vec::new();
+            loop {
+                if let QueueEvent::PostQueueCountdown { countdown } = rx.recv().await.unwrap() {
+                    ticks.push(countdown.remaining_seconds);
+                    if !countdown.active {
+                        return ticks;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn natural_finish_consumes_action_opens_last_folder_and_counts_down_once() {
+        let work = tempdir().unwrap();
+        let stub = crate::process::fixtures::media_stub(work.path(), "empty", &[]);
+        let (mut queue, sink, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            &stub,
+            1,
+            false,
+            AppLanguage::Tr,
+        );
+        Arc::get_mut(&mut queue)
+            .unwrap()
+            .configure_countdown(3, Duration::from_millis(2));
+        let dir = work.path().join("custom");
+        let opts = DownloadOptions {
+            output_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        for action in [
+            PostQueueAction::OpenFolder,
+            PostQueueAction::QuitApp,
+            PostQueueAction::SleepSystem,
+        ] {
+            let mut rx = queue.subscribe_broadcast();
+            queue
+                .import_batch_text("https://example.org/video", Some(opts.clone()))
+                .unwrap();
+            queue.set_post_queue_action(action).unwrap();
+            assert_eq!(queue.snapshot().unwrap().post_queue_action, action);
+            queue.start().await.unwrap();
+            queue.wait_until_idle().await;
+            assert_eq!(queue.sleep_inhibitor.active_count(), 0);
+            assert_eq!(
+                queue.snapshot().unwrap().post_queue_action,
+                PostQueueAction::None
             );
-            fs::write(&sh_path, code).expect("write sh");
-            let mut perms = fs::metadata(&sh_path).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&sh_path, perms).expect("chmod");
-            sh_path
+            if action != PostQueueAction::OpenFolder {
+                assert_eq!(countdown_events(&mut rx).await, [3, 2, 1, 0]);
+                assert!(!queue.snapshot().unwrap().post_queue_countdown.active);
+            }
         }
+        assert_eq!(*sink.folders.lock().unwrap(), [dir]);
+        assert_eq!(
+            *sink.actions.lock().unwrap(),
+            [PostQueueAction::QuitApp, PostQueueAction::SleepSystem]
+        );
+        let notifications = sink.notifications.lock().unwrap();
+        assert_eq!(notifications.len(), 2);
+        assert!(notifications[1].1.contains("3 saniye"));
+    }
+
+    #[tokio::test]
+    async fn countdown_cancels_on_replacement_restart_shutdown_and_other_work() {
+        let work = tempdir().unwrap();
+        let (mut queue, sink, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            Path::new("stub"),
+            1,
+            false,
+            AppLanguage::En,
+        );
+        let busy = Arc::new(AtomicBool::new(false));
+        let flag = busy.clone();
+        let mgr = Arc::get_mut(&mut queue).unwrap();
+        mgr.configure_countdown(2, Duration::from_millis(2));
+        mgr.has_other_active_work = Arc::new(move || flag.load(Ordering::Acquire));
+        let mut rx = queue.subscribe_broadcast();
+        for case in 0..7 {
+            queue
+                .set_post_queue_action(PostQueueAction::SleepSystem)
+                .unwrap();
+            queue.on_queue_finished(&AppSettings::default(), None);
+            assert!(queue.snapshot().unwrap().post_queue_countdown.active);
+            let mut download = None;
+            match case {
+                0 => assert!(queue.cancel_post_queue_action()),
+                1 => {
+                    queue.set_post_queue_action(PostQueueAction::None).unwrap();
+                }
+                2 => {
+                    queue
+                        .set_post_queue_action(PostQueueAction::QuitApp)
+                        .unwrap();
+                }
+                3 => {
+                    queue.start().await.unwrap();
+                }
+                4 => queue.cancel_all_nonblocking(),
+                5 => download = Some(queue.active_downloads.register("single".into()).unwrap()),
+                _ => busy.store(true, Ordering::Release),
+            }
+            assert_eq!(countdown_events(&mut rx).await, [2, 0]);
+            drop(download);
+            assert!(!queue.snapshot().unwrap().post_queue_countdown.active);
+        }
+        assert!(sink.actions.lock().unwrap().is_empty());
     }
 
     #[test]
     fn default_queue_options_inherit_advanced_settings() {
         let settings = AppSettings {
+            use_download_archive: true,
             output_template: "%(id)s.%(ext)s".into(),
             rate_limit: Some("2M".into()),
             proxy_url: Some("http://localhost:80".into()),
@@ -2083,6 +2493,7 @@ printf 'RPM_DONE:{{"title":"Title %s","ext":"mp4","webpage_url":"%s","filepath":
             options: None,
         };
         let (_, _, options) = prepare_queue_item_input(&request, &settings).unwrap();
+        assert!(options.use_download_archive && options.custom_format.is_none());
         assert_eq!(options.output_template, settings.output_template);
         assert_eq!(options.rate_limit, settings.rate_limit);
         assert_eq!(options.proxy_url, settings.proxy_url);
@@ -2140,7 +2551,15 @@ printf 'RPM_DONE:{{"title":"Title %s","ext":"mp4","webpage_url":"%s","filepath":
             queue.export_batch_file(&path, true).unwrap().exported_count,
             5
         );
-        let imported = queue.import_batch_file(&path, None).unwrap();
+        let (fresh, _, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            Path::new("stub"),
+            2,
+            false,
+            AppLanguage::En,
+        );
+        let imported = fresh.import_batch_file(&path, None).unwrap();
         assert_eq!(
             imported
                 .added_items
@@ -2295,79 +2714,7 @@ printf 'RPM_DONE:{{"title":"Title %s","ext":"mp4","webpage_url":"%s","filepath":
         let pid_file = work.path().join("slow_pids.txt");
 
         // Stub that hangs & spawns a grandchild when URL contains `slow`, and completes fast otherwise.
-        #[cfg(windows)]
-        let stub = {
-            let ps_script = work.path().join("cancel_stub.ps1");
-            let code = format!(
-                r#"
-$url = $args[-1]
-$pidFile = '{pid_file}'
-$mediaPath = '{media}'
-if ($url -like '*slow*') {{
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'powershell.exe'
-    $psi.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $child = [System.Diagnostics.Process]::Start($psi)
-    Set-Content -Path $pidFile -Value "$PID,$($child.Id)"
-    [Console]::Error.WriteLine("RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|slow.mp4")
-    Start-Sleep -Seconds 60
-}} else {{
-    Start-Sleep -Milliseconds 250
-    [Console]::Error.WriteLine("RPM_DL|downloading|65536|65536|NA|100.0%|65536.0|64KiB/s|0|00:00|NA|NA|fast.mp4")
-    $json = @{{ title = "Fast Video"; ext = "mp4"; webpage_url = $url; filepath = $mediaPath }} | ConvertTo-Json -Compress
-    [Console]::Out.WriteLine("RPM_DONE:" + $json)
-}}
-"#,
-                pid_file = pid_file.display().to_string().replace('\'', "''"),
-                media = media.display().to_string().replace('\'', "''"),
-            );
-            fs::write(&ps_script, code).expect("write ps1");
-            let cmd = work.path().join("cancel_stub.cmd");
-            fs::write(
-                &cmd,
-                format!(
-                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
-                    ps_script.display()
-                ),
-            )
-            .expect("write cmd");
-            cmd
-        };
-
-        #[cfg(unix)]
-        let stub = {
-            use std::os::unix::fs::PermissionsExt;
-            let sh = work.path().join("cancel_stub.sh");
-            let code = format!(
-                r#"#!/bin/sh
-URL=""
-for arg in "$@"; do URL="$arg"; done
-case "$URL" in
-  *slow*)
-    sleep 60 &
-    GC=$!
-    echo "$$,$GC" > "{pid_file}"
-    echo "RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|slow.mp4" >&2
-    wait
-    ;;
-  *)
-    sleep 0.25
-    echo "RPM_DL|downloading|65536|65536|NA|100.0%|65536.0|64KiB/s|0|00:00|NA|NA|fast.mp4" >&2
-    printf 'RPM_DONE:{{"title":"Fast Video","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$URL" "{media}"
-    ;;
-esac
-"#,
-                pid_file = pid_file.display(),
-                media = media.display(),
-            );
-            fs::write(&sh, code).expect("write sh");
-            let mut perms = fs::metadata(&sh).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&sh, perms).expect("chmod");
-            sh
-        };
+        let stub = crate::process::fixtures::media_stub(work.path(), "tree", &[&media, &pid_file]);
 
         let (queue, _sink, _) =
             create_test_queue(db.clone(), work.path(), &stub, 3, false, AppLanguage::En);
@@ -2550,6 +2897,7 @@ esac
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        assert_eq!(queue.sleep_inhibitor.active_count(), 0);
     }
 
     #[tokio::test]
@@ -2564,73 +2912,11 @@ esac
         let fail_flag = work.path().join("should_fail.flag");
         fs::write(&fail_flag, b"1").expect("write fail flag");
 
-        #[cfg(windows)]
-        let stub = {
-            let ps_script = work.path().join("stop_retry_stub.ps1");
-            let code = format!(
-                r#"
-$url = $args[-1]
-$started = '{started}'
-$failFlag = '{fail_flag}'
-$mediaPath = '{media}'
-if ($url -like '*sleepy*') {{
-    Set-Content -Path $started -Value '1'
-    Start-Sleep -Seconds 60
-}}
-if (Test-Path $failFlag) {{
-    [Console]::Error.WriteLine("ERROR: simulated transient failure")
-    exit 1
-}}
-$json = @{{ title = "Recovered Video"; ext = "mp4"; webpage_url = $url; filepath = $mediaPath }} | ConvertTo-Json -Compress
-[Console]::Out.WriteLine("RPM_DONE:" + $json)
-"#,
-                started = started_marker.display().to_string().replace('\'', "''"),
-                fail_flag = fail_flag.display().to_string().replace('\'', "''"),
-                media = media.display().to_string().replace('\'', "''"),
-            );
-            fs::write(&ps_script, code).expect("write ps1");
-            let cmd = work.path().join("stop_retry_stub.cmd");
-            fs::write(
-                &cmd,
-                format!(
-                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
-                    ps_script.display()
-                ),
-            )
-            .expect("write cmd");
-            cmd
-        };
-
-        #[cfg(unix)]
-        let stub = {
-            use std::os::unix::fs::PermissionsExt;
-            let sh = work.path().join("stop_retry_stub.sh");
-            let code = format!(
-                r#"#!/bin/sh
-URL=""
-for arg in "$@"; do URL="$arg"; done
-case "$URL" in
-  *sleepy*)
-    touch "{started}"
-    sleep 60
-    ;;
-esac
-if [ -f "{fail_flag}" ]; then
-  echo "ERROR: simulated transient failure" >&2
-  exit 1
-fi
-printf 'RPM_DONE:{{"title":"Recovered Video","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$URL" "{media}"
-"#,
-                started = started_marker.display(),
-                fail_flag = fail_flag.display(),
-                media = media.display(),
-            );
-            fs::write(&sh, code).expect("write sh");
-            let mut perms = fs::metadata(&sh).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&sh, perms).expect("chmod");
-            sh
-        };
+        let stub = crate::process::fixtures::media_stub(
+            work.path(),
+            "stop",
+            &[&media, &started_marker, &fail_flag],
+        );
 
         let (queue, _sink, _) =
             create_test_queue(db.clone(), work.path(), &stub, 1, false, AppLanguage::En);
@@ -2644,6 +2930,9 @@ printf 'RPM_DONE:{{"title":"Recovered Video","ext":"mp4","webpage_url":"%s","fil
             })
             .expect("add sleepy");
 
+        queue
+            .set_post_queue_action(PostQueueAction::SleepSystem)
+            .unwrap();
         queue.start().await.expect("start sleepy");
         let wait_started = tokio::time::Instant::now() + Duration::from_secs(10);
         while !started_marker.is_file() && tokio::time::Instant::now() < wait_started {
@@ -2654,11 +2943,18 @@ printf 'RPM_DONE:{{"title":"Recovered Video","ext":"mp4","webpage_url":"%s","fil
             "sleepy download must have started"
         );
 
+        assert_eq!(queue.sleep_inhibitor.active_count(), 1);
         let requeued = tokio::time::timeout(Duration::from_secs(10), queue.stop())
             .await
             .expect("stop() timed out")
             .expect("stop queue");
         assert_eq!(requeued, 1);
+        assert_eq!(queue.sleep_inhibitor.active_count(), 0);
+        assert_eq!(
+            queue.snapshot().unwrap().post_queue_action,
+            PostQueueAction::SleepSystem
+        );
+        assert!(queue.cancel_post_queue_action());
         assert!(!queue.is_running());
         assert_eq!(
             queue.list_items().expect("list")[0].status,
@@ -2714,79 +3010,7 @@ printf 'RPM_DONE:{{"title":"Recovered Video","ext":"mp4","webpage_url":"%s","fil
         fs::write(&media, vec![0u8; 64 * 1024]).expect("write media");
         let pid_file = work.path().join("removable_pids.txt");
 
-        #[cfg(windows)]
-        let stub = {
-            let ps_script = work.path().join("remove_active_stub.ps1");
-            let code = format!(
-                r#"
-$url = $args[-1]
-$pidFile = '{pid_file}'
-$mediaPath = '{media}'
-if ($url -like '*removable*') {{
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'powershell.exe'
-    $psi.Arguments = '-NoProfile -NonInteractive -Command "Start-Sleep -Seconds 60"'
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $child = [System.Diagnostics.Process]::Start($psi)
-    Set-Content -Path $pidFile -Value "$PID,$($child.Id)"
-    [Console]::Error.WriteLine("RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|removable.mp4")
-    Start-Sleep -Seconds 60
-}} else {{
-    Start-Sleep -Milliseconds 250
-    [Console]::Error.WriteLine("RPM_DL|downloading|65536|65536|NA|100.0%|65536.0|64KiB/s|0|00:00|NA|NA|dynamic_ok.mp4")
-    $json = @{{ title = "Dynamic OK"; ext = "mp4"; webpage_url = $url; filepath = $mediaPath }} | ConvertTo-Json -Compress
-    [Console]::Out.WriteLine("RPM_DONE:" + $json)
-}}
-"#,
-                pid_file = pid_file.display().to_string().replace('\'', "''"),
-                media = media.display().to_string().replace('\'', "''"),
-            );
-            fs::write(&ps_script, code).expect("write ps1");
-            let cmd = work.path().join("remove_active_stub.cmd");
-            fs::write(
-                &cmd,
-                format!(
-                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
-                    ps_script.display()
-                ),
-            )
-            .expect("write cmd");
-            cmd
-        };
-
-        #[cfg(unix)]
-        let stub = {
-            use std::os::unix::fs::PermissionsExt;
-            let sh = work.path().join("remove_active_stub.sh");
-            let code = format!(
-                r#"#!/bin/sh
-URL=""
-for arg in "$@"; do URL="$arg"; done
-case "$URL" in
-  *removable*)
-    sleep 60 &
-    GC=$!
-    echo "$$,$GC" > "{pid_file}"
-    echo "RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|removable.mp4" >&2
-    wait
-    ;;
-  *)
-    sleep 0.25
-    echo "RPM_DL|downloading|65536|65536|NA|100.0%|65536.0|64KiB/s|0|00:00|NA|NA|dynamic_ok.mp4" >&2
-    printf 'RPM_DONE:{{"title":"Dynamic OK","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$URL" "{media}"
-    ;;
-esac
-"#,
-                pid_file = pid_file.display(),
-                media = media.display(),
-            );
-            fs::write(&sh, code).expect("write sh");
-            let mut perms = fs::metadata(&sh).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&sh, perms).expect("chmod");
-            sh
-        };
+        let stub = crate::process::fixtures::media_stub(work.path(), "tree", &[&media, &pid_file]);
 
         let (queue, _sink, _) =
             create_test_queue(db.clone(), work.path(), &stub, 2, false, AppLanguage::En);
@@ -2901,69 +3125,8 @@ esac
         fs::write(&media, vec![0u8; 32 * 1024]).expect("write media");
         let hold_started = work.path().join("hold_started.flag");
 
-        #[cfg(windows)]
-        let stub = {
-            let ps_script = work.path().join("clear_stub.ps1");
-            let code = format!(
-                r#"
-$url = $args[-1]
-$hold = '{hold}'
-$mediaPath = '{media}'
-if ($url -like '*hold*') {{
-    Set-Content -Path $hold -Value '1'
-    [Console]::Error.WriteLine("RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|hold.mp4")
-    Start-Sleep -Seconds 60
-}} else {{
-    [Console]::Error.WriteLine("RPM_DL|downloading|32768|32768|NA|100.0%|32768.0|32KiB/s|0|00:00|NA|NA|fast_done.mp4")
-    $json = @{{ title = "Fast Done"; ext = "mp4"; webpage_url = $url; filepath = $mediaPath }} | ConvertTo-Json -Compress
-    [Console]::Out.WriteLine("RPM_DONE:" + $json)
-}}
-"#,
-                hold = hold_started.display().to_string().replace('\'', "''"),
-                media = media.display().to_string().replace('\'', "''"),
-            );
-            fs::write(&ps_script, code).expect("write ps1");
-            let cmd = work.path().join("clear_stub.cmd");
-            fs::write(
-                &cmd,
-                format!(
-                    "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" %*\r\n",
-                    ps_script.display()
-                ),
-            )
-            .expect("write cmd");
-            cmd
-        };
-
-        #[cfg(unix)]
-        let stub = {
-            use std::os::unix::fs::PermissionsExt;
-            let sh = work.path().join("clear_stub.sh");
-            let code = format!(
-                r#"#!/bin/sh
-URL=""
-for arg in "$@"; do URL="$arg"; done
-case "$URL" in
-  *hold*)
-    touch "{hold}"
-    echo "RPM_DL|downloading|1000|10000|NA|10.0%|1000.0|1KiB/s|9|00:09|NA|NA|hold.mp4" >&2
-    sleep 60
-    ;;
-  *)
-    echo "RPM_DL|downloading|32768|32768|NA|100.0%|32768.0|32KiB/s|0|00:00|NA|NA|fast_done.mp4" >&2
-    printf 'RPM_DONE:{{"title":"Fast Done","ext":"mp4","webpage_url":"%s","filepath":"%s"}}\n' "$URL" "{media}"
-    ;;
-esac
-"#,
-                hold = hold_started.display(),
-                media = media.display(),
-            );
-            fs::write(&sh, code).expect("write sh");
-            let mut perms = fs::metadata(&sh).expect("meta").permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&sh, perms).expect("chmod");
-            sh
-        };
+        let stub =
+            crate::process::fixtures::media_stub(work.path(), "clear", &[&media, &hold_started]);
 
         let (queue, sink, _) =
             create_test_queue(db.clone(), work.path(), &stub, 1, false, AppLanguage::En);

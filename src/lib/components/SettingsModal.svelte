@@ -9,10 +9,15 @@
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
     copyToClipboard,
+    clearDownloadArchive,
+    getDownloadArchiveStatus,
+    isTauriRuntime,
+    parseAppError,
     createDefaultSettings,
     pickDirectory,
     pickFile,
     type AppSettings,
+    type DownloadArchiveStatus,
     type ToolKind,
     type ToolSource,
   } from "../api";
@@ -20,6 +25,7 @@
   import {
     applyThemeToDocument,
     downloadsStore,
+    queueStore,
     settingsStore,
     toastStore,
     toolsStore,
@@ -35,6 +41,61 @@
   let activeTab = $derived(uiStore.settingsTab);
   let draft = $state<AppSettings>(createDefaultSettings());
   let initializedForOpen = false;
+  let archive = $state<DownloadArchiveStatus | null>(null);
+  let archiveError = $state("");
+  let confirmingClear = $state(false);
+  let clearing = $state(false);
+  let refreshArchive = $state(0);
+  let pathChanged = $derived((draft.download_archive_path?.trim() || null)
+    !== (settingsStore.data.download_archive_path ?? null));
+  let clearDisabled = $derived(pathChanged || !archive?.exists || clearing || settingsStore.saving
+    || downloadsStore.isActive || queueStore.summary.downloading > 0);
+
+  $effect(() => {
+    if (!open || activeTab !== "advanced") return;
+    refreshArchive;
+    let cancelled = false;
+    archive = null;
+    archiveError = "";
+    confirmingClear = false;
+    if (!isTauriRuntime()) return;
+    void getDownloadArchiveStatus().then((status) => {
+      if (!cancelled) archive = status;
+    }).catch((err) => {
+      if (!cancelled) archiveError = parseAppError(err).message;
+    });
+    return () => { cancelled = true; };
+  });
+
+  async function browseArchive() {
+    try {
+      const path = await pickFile(t("settings.archivePath"), [
+        { name: t("settings.archiveFile"), extensions: ["txt"] },
+      ], draft.download_archive_path ?? archive?.path);
+      if (path) draft.download_archive_path = path;
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    }
+  }
+
+  async function clearArchive() {
+    if (clearDisabled) return;
+    if (!confirmingClear) {
+      confirmingClear = true;
+      return;
+    }
+    confirmingClear = false;
+    clearing = true;
+    try {
+      const count = await clearDownloadArchive();
+      toastStore.success(t("settings.archiveCleared", { count }));
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    } finally {
+      clearing = false;
+      refreshArchive++;
+    }
+  }
 
   const tabs: { id: SettingsTabId; labelKey: TranslationKey; icon: IconName }[] = [
     { id: "general", labelKey: "settings.tabGeneral", icon: "settings" },
@@ -49,6 +110,11 @@
         const current = untrack(() => settingsStore.data);
         draft = {
           ...current,
+          download_presets: current.download_presets.map((preset) => ({
+            ...preset,
+            subtitle_langs: [...preset.subtitle_langs],
+            sponsorblock_categories: [...preset.sponsorblock_categories],
+          })),
           sponsorblock_categories: [...current.sponsorblock_categories],
           cookie_source: { ...current.cookie_source },
           custom_tool_paths: { ...current.custom_tool_paths },
@@ -120,9 +186,11 @@
   }
 
   function resetToDefaults() {
+    confirmingClear = false;
     const defaults = createDefaultSettings();
     draft = {
       ...defaults,
+      download_presets: draft.download_presets,
       download_path: draft.download_path || defaults.download_path,
       transcript_output_path: draft.transcript_output_path || defaults.transcript_output_path,
     };
@@ -424,6 +492,15 @@
                   </div>
                 </div>
               </label>
+
+              <label class="flex cursor-pointer items-start gap-3">
+                <input type="checkbox" bind:checked={draft.prevent_sleep_while_active}
+                  class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+                <span>
+                  <span class="block text-xs font-semibold">{t("settings.preventSleep")}</span>
+                  <span class="text-[11px]" style="color: var(--text-muted)">{t("settings.preventSleepDesc")}</span>
+                </span>
+              </label>
             </div>
           </div>
         {:else if activeTab === "advanced"}
@@ -468,6 +545,64 @@
                 />
               </label>
             </div>
+
+            <section class="panel-inset space-y-3 p-4 text-xs">
+              <h3 class="font-semibold">{t("settings.archiveTitle")}</h3>
+              <label class="flex items-center gap-2">
+                <input type="checkbox" class="h-4 w-4 accent-[var(--accent)]" bind:checked={draft.use_download_archive} />
+                {t("settings.archiveDefault")}
+              </label>
+              <div class="flex flex-wrap items-center gap-2">
+                <input class="input-field min-w-48 flex-1 px-3 py-2" aria-label={t("settings.archivePath")}
+                  placeholder={t("settings.archivePath")} value={draft.download_archive_path ?? ""}
+                  oninput={(event) => {
+                    confirmingClear = false;
+                    draft.download_archive_path = event.currentTarget.value || null;
+                  }} />
+                <button type="button" class="btn-secondary px-3 py-2" onclick={() => {
+                  confirmingClear = false;
+                  void browseArchive();
+                }}>{t("common.browse")}</button>
+                <button type="button" class="btn-ghost px-3 py-2" disabled={!draft.download_archive_path}
+                  onclick={() => {
+                    confirmingClear = false;
+                    draft.download_archive_path = null;
+                  }}>{t("settings.archiveReset")}</button>
+              </div>
+              {#if pathChanged}
+                <p style="color: var(--yellow)">{t("settings.archivePending")}</p>
+              {/if}
+              {#if archive}
+                <p class="break-all" style="color: var(--text-secondary)">{t("settings.archiveActive", { path: archive.path })}</p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="badge-muted mr-auto rounded-full px-3 py-1">{t("settings.archiveCount", { count: archive.entry_count })}</span>
+                  <button type="button" class="btn-secondary px-3 py-1.5"
+                    onclick={() => {
+                      const dir = archive!.path.replace(/[^\\/]+$/, "");
+                      if (dir) void uiStore.openPath(dir);
+                    }}>
+                    {t("common.openFolder")}
+                  </button>
+                  <button type="button" class="btn-danger px-3 py-1.5" disabled={clearDisabled}
+                    onclick={() => void clearArchive()}>
+                    {confirmingClear ? t("common.confirmClear") : t("settings.clearArchive")}
+                  </button>
+                  {#if confirmingClear}
+                    <button type="button" class="btn-ghost px-2 py-1.5" onclick={() => (confirmingClear = false)}>{t("common.cancel")}</button>
+                  {/if}
+                </div>
+                {#if confirmingClear}
+                  <p class="break-all" role="alert" style="color: var(--red)">{t("settings.archiveDeleteWarning", { path: archive.path })}</p>
+                {/if}
+              {:else if archiveError}
+                <p role="alert" style="color: var(--red)">{archiveError}</p>
+                <button type="button" class="btn-secondary px-3 py-1.5" onclick={() => refreshArchive++}>{t("common.retry")}</button>
+              {:else if isTauriRuntime()}
+                <p>{t("common.loading")}</p>
+              {:else}
+                <p>{t("app.browserPreviewNotice")}</p>
+              {/if}
+            </section>
 
             <AdvancedDownloadControls bind:options={draft} />
 
@@ -797,7 +932,7 @@
           </button>
           <button
             type="button"
-            disabled={settingsStore.saving}
+            disabled={settingsStore.saving || clearing}
             onclick={() => void saveAll()}
             class="btn-primary px-5 py-2 text-xs"
           >

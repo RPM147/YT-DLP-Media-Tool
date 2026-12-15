@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { DEFAULT_OUTPUT_TEMPLATE, copyToClipboard, parseAppError, pickFile, saveFile, type QueueItemStatus } from "../lib/api";
+  import { DEFAULT_OUTPUT_TEMPLATE, copyToClipboard, parseAppError, pickFile, saveFile, type PostQueueAction, type QueueItemStatus } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
@@ -12,6 +12,16 @@
   import { formatBytes, formatCountdown, formatSpeed } from "../lib/utils/format";
 
   let quickUrl = $state<string>("");
+  let updatingAction = $state(false);
+  const actions: PostQueueAction[] = ["none", "open_folder", "quit_app", "sleep_system"];
+
+  async function changeAction(select: HTMLSelectElement) {
+    updatingAction = true;
+    await queueStore.setPostQueueAction(select.value as PostQueueAction);
+    select.value = queueStore.postQueueAction;
+    updatingAction = false;
+  }
+
   let batchText = $state<string>("");
   let scheduleInput = $state<string>("");
   let showBatchDrawer = $state<boolean>(false);
@@ -36,7 +46,7 @@
 
   async function importBatchText() {
     if (!batchText.trim()) return;
-    const opts = downloadsStore.buildCurrentOptions();
+    const opts = { ...downloadsStore.buildCurrentOptions(), custom_format: null };
     const res = await queueStore.importText(batchText, opts);
     if (res && res.added_items.length > 0) {
       batchText = "";
@@ -59,7 +69,7 @@
   async function importBatchFile() {
     const picked = await pickFile(t("queue.importFile"), textFilters());
     if (!picked) return;
-    const opts = downloadsStore.buildCurrentOptions();
+    const opts = { ...downloadsStore.buildCurrentOptions(), custom_format: null };
     await queueStore.importFile(picked, opts);
   }
 
@@ -428,6 +438,24 @@
           </div>
         </div>
       {/if}
+      <div class="mt-3 space-y-1.5 border-t pt-3 text-xs" style="border-color: var(--surface-0)">
+        <label class="flex flex-wrap items-center justify-between gap-2 font-semibold">
+          {t("queue.whenFinished")}
+          <select class="input-field min-w-0 px-2 py-1.5 font-normal" value={queueStore.postQueueAction}
+            disabled={updatingAction || queueStore.postQueueCountdown.active}
+            onchange={(event) => void changeAction(event.currentTarget)}>
+            {#each actions as action (action)}
+              <option value={action}>{t(`queue.action.${action}`)}</option>
+            {/each}
+          </select>
+        </label>
+        <p class="text-[11px]" style="color: var(--text-muted)">{t("queue.oneShot")}</p>
+        {#if queueStore.postQueueCountdown.active}
+          <span class="badge-yellow inline-block rounded-full px-2 py-1">
+            {t("queue.countdown")} · {t("queue.seconds", { seconds: queueStore.postQueueCountdown.remaining_seconds })}
+          </span>
+        {/if}
+      </div>
     </section>
   </div>
 
@@ -494,6 +522,12 @@
                   <span class="badge-muted rounded px-1.5 py-0.5">
                     {opts.audio_quality === "best" ? t("options.audioBest") : `${opts.audio_quality} kbps`}
                   </span>
+                {/if}
+                {#if opts.custom_format}
+                  <span class="badge-accent break-all rounded px-1.5 py-0.5">{t("queue.stream", { selector: opts.custom_format })}</span>
+                {/if}
+                {#if opts.use_download_archive}
+                  <span class="badge-muted rounded px-1.5 py-0.5">{t("queue.archive")}</span>
                 {/if}
                 {#if opts.output_template && opts.output_template !== DEFAULT_OUTPUT_TEMPLATE}
                   <span class="badge-muted rounded px-1.5 py-0.5" title={opts.output_template}>{t("queue.template")}</span>

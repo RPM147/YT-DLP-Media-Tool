@@ -145,7 +145,33 @@ export interface AdvancedDownloadOptions {
   sponsorblock_categories: string[];
 }
 
+export interface DownloadPreset extends Omit<AdvancedDownloadOptions, "proxy_url"> {
+  id: string;
+  name: string;
+  quality: string;
+  format: string;
+  audio_quality: string;
+  subtitles: boolean;
+  subtitle_langs: string[];
+  embed_thumbnail: boolean;
+  embed_metadata: boolean;
+  write_description: boolean;
+  output_dir?: string | null;
+  use_download_archive: boolean;
+}
+
+export interface DownloadArchiveStatus {
+  path: string;
+  exists: boolean;
+  entry_count: number;
+  file_size_bytes: number;
+}
+
 export interface AppSettings extends AdvancedDownloadOptions {
+  download_presets: DownloadPreset[];
+  use_download_archive: boolean;
+  download_archive_path?: string | null;
+  prevent_sleep_while_active: boolean;
   download_path: string;
   default_quality: string;
   default_format: string;
@@ -202,6 +228,9 @@ export interface BrowserProfileStatus {
 }
 
 export interface FormatOption {
+  language?: string | null;
+  audio_channels?: number | null;
+  dynamic_range?: string | null;
   format_id: string;
   ext: string;
   format_note?: string | null;
@@ -264,6 +293,8 @@ export interface SearchResult {
 }
 
 export interface DownloadOptions extends AdvancedDownloadOptions {
+  custom_format?: string | null;
+  use_download_archive: boolean;
   url: string;
   quality: string;
   format: string;
@@ -300,6 +331,7 @@ export interface DownloadedFileInfo {
 }
 
 export interface DownloadResult {
+  skipped_archive_count: number;
   download_id: string;
   items: DownloadedFileInfo[];
   history_entries: HistoryEntry[];
@@ -396,7 +428,18 @@ export interface ScheduleStatus {
   remaining_seconds?: number | null;
 }
 
+export type PostQueueAction = "none" | "open_folder" | "quit_app" | "sleep_system";
+
+export interface PostQueueCountdownStatus {
+  active: boolean;
+  action: PostQueueAction;
+  remaining_seconds: number;
+  total_seconds: number;
+}
+
 export interface QueueSnapshot {
+  post_queue_action: PostQueueAction;
+  post_queue_countdown: PostQueueCountdownStatus;
   summary: QueueSummary;
   items: QueueItem[];
   schedule: ScheduleStatus;
@@ -415,12 +458,9 @@ export interface BatchImportResponse {
 }
 
 export type QueueEvent =
-  | {
-      event: "snapshot";
-      summary: QueueSummary;
-      items: QueueItem[];
-      schedule: ScheduleStatus;
-    }
+  | ({ event: "snapshot" } & QueueSnapshot)
+  | { event: "post_queue_action_updated"; action: PostQueueAction }
+  | { event: "post_queue_countdown"; countdown: PostQueueCountdownStatus }
   | {
       event: "queue_started";
       max_concurrent: number;
@@ -858,6 +898,10 @@ export function normalizeAdvancedOptions(
 
 export function createDefaultSettings(): AppSettings {
   return {
+    download_presets: [],
+    use_download_archive: false,
+    download_archive_path: null,
+    prevent_sleep_while_active: true,
     download_path: "",
     default_quality: "Best Quality",
     default_format: "mp4",
@@ -898,6 +942,8 @@ export function createDefaultDownloadOptions(
 ): DownloadOptions {
   return {
     url: "",
+    custom_format: null,
+    use_download_archive: settings?.use_download_archive ?? false,
     quality: settings?.default_quality || "Best Quality",
     format: settings?.default_format || "mp4",
     output_dir: settings?.download_path || "",

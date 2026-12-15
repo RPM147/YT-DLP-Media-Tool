@@ -7,10 +7,42 @@ use crate::AppState;
 use crate::error::AppResult;
 use crate::queue::scheduler::ScheduleStatus;
 use crate::queue::{
-    BatchImportResponse, QueueAddRequest, QueueEvent, QueueExportResult, QueueItem, QueueSnapshot,
-    QueueSummary,
+    BatchImportResponse, PostQueueAction, QueueAddRequest, QueueEvent, QueueExportResult,
+    QueueItem, QueueSnapshot, QueueSummary,
 };
+use crate::storage::{self, DownloadArchiveStatus};
 use crate::ytdlp::models::DownloadOptions;
+
+#[tauri::command]
+pub async fn get_download_archive_status(
+    state: State<'_, AppState>,
+) -> AppResult<DownloadArchiveStatus> {
+    let path = state.download_archive_path()?;
+    tokio::task::spawn_blocking(move || storage::inspect_download_archive(&path))
+        .await
+        .map_err(|err| crate::error::AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn clear_download_archive(state: State<'_, AppState>) -> AppResult<usize> {
+    let path = state.download_archive_path()?;
+    tokio::task::spawn_blocking(move || storage::clear_download_archive(&path))
+        .await
+        .map_err(|err| crate::error::AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
+pub async fn set_post_queue_action(
+    action: PostQueueAction,
+    state: State<'_, AppState>,
+) -> AppResult<PostQueueAction> {
+    state.queue.set_post_queue_action(action)
+}
+
+#[tauri::command]
+pub async fn cancel_post_queue_action(state: State<'_, AppState>) -> AppResult<bool> {
+    Ok(state.queue.cancel_post_queue_action())
+}
 
 #[tauri::command]
 pub async fn list_queue(state: State<'_, AppState>) -> AppResult<Vec<QueueItem>> {

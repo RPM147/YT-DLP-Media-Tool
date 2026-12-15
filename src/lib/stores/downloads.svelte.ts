@@ -10,12 +10,14 @@ import {
   parseAppError,
   type AppSettings,
   type DownloadOptions,
+  type DownloadPreset,
   type DownloadProgressEvent,
   type DownloadResult,
   type PostProcessStage,
   type VideoInfo,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { applyPresetToOptions } from "../presets";
 import { supportsThumbnailEmbed } from "../utils/format";
 import { historyStore } from "./history.svelte";
 import { logsStore } from "./logs.svelte";
@@ -88,6 +90,8 @@ class DownloadsStore {
     this.options = {
       ...this.options,
       ...normalizeAdvancedOptions(settings),
+      use_download_archive: settings.use_download_archive,
+      custom_format: this.options.quality === settings.default_quality ? this.options.custom_format : null,
       quality: settings.default_quality,
       format: settings.default_format,
       output_dir: settings.download_path,
@@ -100,11 +104,17 @@ class DownloadsStore {
     };
   }
 
+  applyPreset(preset: DownloadPreset): void {
+    if (!this.isActive) this.options = applyPresetToOptions(this.options, preset);
+  }
+
   setUrl(url: string, options?: { autoFetch?: boolean }): void {
     if (url.trim() !== this.options.url.trim()) {
       this.infoRequest++;
       this.fetchingInfo = false;
       this.videoInfo = null;
+      this.options.custom_format = null;
+      if (this.lastResult && !this.lastResult.items.length) this.lastResult = null;
     }
     this.options.url = url;
     this.fetchError = null;
@@ -128,12 +138,15 @@ class DownloadsStore {
   }
 
   buildCurrentOptions(urlOverride?: string): DownloadOptions {
+    const url = (urlOverride ?? this.options.url).trim();
     const cleanSubtitleLangs = this.options.subtitle_langs
       .map((l) => l.trim())
       .filter(Boolean);
     return {
       ...this.options,
-      url: (urlOverride ?? this.options.url).trim(),
+      url,
+      custom_format: url === this.options.url.trim() ? this.options.custom_format?.trim() || null : null,
+      use_download_archive: Boolean(this.options.use_download_archive),
       output_dir: this.options.output_dir.trim() || settingsStore.data.download_path,
       ...normalizeAdvancedOptions(this.options),
       subtitle_langs: cleanSubtitleLangs.length > 0 ? cleanSubtitleLangs : ["en"],
@@ -294,9 +307,18 @@ class DownloadsStore {
       this.cancelling = false;
       this.pendingCancelRequested = false;
 
-      const title = result.items[0]?.title || this.videoInfo?.title || url;
-      toastStore.success(t("download.completedToast", { title }));
-      logsStore.append("download", "success", `Download completed: ${title}`);
+      const skipped = result.skipped_archive_count;
+      if (skipped > 0 && !result.items.length) {
+        const message = t("download.skippedArchiveToast", { count: skipped });
+        toastStore.info(message);
+        logsStore.append("download", "info", message);
+        return result;
+      }
+      const message = skipped > 0
+        ? t("download.completedWithSkippedToast", { downloaded: result.items.length, skipped })
+        : t("download.completedToast", { title: result.items[0]?.title || this.videoInfo?.title || url });
+      toastStore.success(message);
+      logsStore.append("download", "success", message);
       void historyStore.refresh();
       return result;
     } catch (err) {

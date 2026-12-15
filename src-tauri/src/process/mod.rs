@@ -570,43 +570,18 @@ pub fn spawn_detached_piped(
 }
 
 #[cfg(test)]
+#[path = "../../tests/fixtures/stubs.rs"]
+pub(crate) mod fixtures;
+
+#[cfg(test)]
 mod tests {
+    use super::fixtures::process_stub_exe;
     use super::*;
     use crate::process::job_object::is_process_alive;
-    use std::path::Path;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, OnceLock};
 
     const POLL_TIMEOUT: Duration = Duration::from_secs(10);
-
-    fn process_stub_exe() -> &'static Path {
-        static STUB: OnceLock<PathBuf> = OnceLock::new();
-        STUB.get_or_init(|| {
-            // Each test binary owns a fresh directory, even if the OS reuses a PID.
-            let dir = tempfile::Builder::new()
-                .prefix(&format!("rpms-process-{}-", std::process::id()))
-                .tempdir()
-                .expect("create process stub directory");
-            let exe = dir
-                .path()
-                .join(format!("process_stub{}", std::env::consts::EXE_SUFFIX));
-            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-            let status = std::process::Command::new(rustc)
-                .args(["--edition=2024", "-C", "debuginfo=0"])
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/fixtures/process_stub.rs"
-                ))
-                .arg("-o")
-                .arg(&exe)
-                .status()
-                .expect("run rustc for process stub");
-            assert!(status.success(), "failed to compile process stub: {status}");
-            // The executable must outlive the test that initialized the OnceLock.
-            let _ = dir.keep();
-            exe
-        })
-    }
 
     async fn wait_until_dead(pid: u32) -> bool {
         let deadline = tokio::time::Instant::now() + POLL_TIMEOUT;

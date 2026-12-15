@@ -68,6 +68,7 @@ struct TranscriptQueueRuntime {
 /// Claiming, cancelling, removing, clearing, and finalizing the active item all coordinate under
 /// `runtime` so DB `'running'` status and `active_item_id` never diverge.
 pub struct TranscriptQueueManager {
+    sleep_inhibitor: Arc<crate::power::SleepInhibitor>,
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
     os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
@@ -86,6 +87,7 @@ impl TranscriptQueueManager {
         db: Database,
         settings: Arc<RwLock<AppSettings>>,
         managed_bin_dir: PathBuf,
+        sleep_inhibitor: Arc<crate::power::SleepInhibitor>,
         os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     ) -> Arc<Self> {
         let settings_for_factory = Arc::clone(&settings);
@@ -99,7 +101,14 @@ impl TranscriptQueueManager {
             Ok(Arc::new(CliYtDlpTranscriptAdapter::new(runtime)))
         });
 
-        Self::with_adapter_factory(db, settings, os_sink, factory, default_sleeper())
+        Self::with_adapter_factory(
+            db,
+            settings,
+            os_sink,
+            factory,
+            default_sleeper(),
+            sleep_inhibitor,
+        )
     }
 
     pub fn with_adapter_factory(
@@ -108,11 +117,13 @@ impl TranscriptQueueManager {
         os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
         adapter_factory: AdapterFactoryFn,
         sleeper: SleeperFn,
+        sleep_inhibitor: Arc<crate::power::SleepInhibitor>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(TRANSCRIPT_EVENT_CHANNEL_CAPACITY);
         let (running_watch_tx, _) = watch::channel(false);
 
         Arc::new(Self {
+            sleep_inhibitor,
             db,
             settings,
             os_sink,
@@ -129,6 +140,15 @@ impl TranscriptQueueManager {
 
     pub fn is_running(&self) -> bool {
         self.running_flag.load(Ordering::Acquire)
+    }
+
+    pub fn has_active_work(&self) -> bool {
+        self.is_running()
+            || self
+                .active_single_runs
+                .lock()
+                .map(|runs| !runs.is_empty())
+                .unwrap_or(true)
     }
 
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<TranscriptEvent> {
@@ -622,6 +642,7 @@ impl TranscriptQueueManager {
             }
         }
 
+        let _sleep = self.sleep_inhibitor.acquire();
         let mut panic_guard = WorkerPanicGuard {
             db: self.db.clone(),
             runtime: Arc::clone(&self.runtime),
@@ -914,6 +935,7 @@ impl TranscriptQueueManager {
         request: TranscriptRequest,
         on_event: Option<Channel<TranscriptEvent>>,
     ) -> AppResult<TranscriptReport> {
+        let _sleep = self.sleep_inhibitor.acquire();
         let url = request.url.clone();
         let req = self.prepare_request(&url, Some(request))?;
         let job_id = req

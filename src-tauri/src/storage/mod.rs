@@ -1,9 +1,9 @@
 pub mod db;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,6 +20,8 @@ use crate::ytdlp::models::{
     CookieSource, DEFAULT_OUTPUT_TEMPLATE, SponsorBlockMode, default_sponsorblock_categories,
 };
 
+pub const DOWNLOAD_ARCHIVE_FILENAME: &str = "download-archive.txt";
+pub const MAX_CUSTOM_PRESETS: usize = 50;
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DATABASE_FILENAME: &str = "app.db";
 pub const LEGACY_SETTINGS_FILENAME: &str = ".mediafetch_settings.json";
@@ -42,6 +44,202 @@ pub enum AppLanguage {
     #[default]
     En,
     Tr,
+}
+
+/// Only reusable download preferences belong here. Credentials and per-video selectors stay out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DownloadPreset {
+    pub id: String,
+    pub name: String,
+    pub quality: String,
+    pub format: String,
+    pub audio_quality: String,
+    pub subtitles: bool,
+    pub subtitle_langs: Vec<String>,
+    pub embed_thumbnail: bool,
+    pub embed_metadata: bool,
+    pub embed_chapters: bool,
+    pub write_description: bool,
+    pub output_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<String>,
+    pub sponsorblock_mode: SponsorBlockMode,
+    pub sponsorblock_categories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub use_download_archive: bool,
+}
+
+impl Default for DownloadPreset {
+    fn default() -> Self {
+        let opts = crate::ytdlp::models::DownloadOptions::default();
+        Self {
+            id: String::new(),
+            name: String::new(),
+            quality: opts.quality,
+            format: opts.format,
+            audio_quality: opts.audio_quality,
+            subtitles: opts.subtitles,
+            subtitle_langs: opts.subtitle_langs,
+            embed_thumbnail: opts.embed_thumbnail,
+            embed_metadata: opts.embed_metadata,
+            embed_chapters: opts.embed_chapters,
+            write_description: opts.write_description,
+            output_template: opts.output_template,
+            rate_limit: opts.rate_limit,
+            sponsorblock_mode: opts.sponsorblock_mode,
+            sponsorblock_categories: opts.sponsorblock_categories,
+            output_dir: None,
+            use_download_archive: false,
+        }
+    }
+}
+
+impl DownloadPreset {
+    fn sanitize(&mut self, ids: &mut HashSet<String>) -> bool {
+        use crate::ytdlp::models::{AUDIO_QUALITIES, VIDEO_QUALITIES};
+        if self.name.trim().is_empty()
+            || self.name.chars().any(char::is_control)
+            || self.id.chars().any(char::is_control)
+        {
+            return false;
+        }
+        self.id = self.id.trim().to_owned();
+        if self.id.is_empty() || self.id.starts_with("builtin-") || !ids.insert(self.id.clone()) {
+            return false;
+        }
+        self.name = self
+            .name
+            .trim()
+            .chars()
+            .take(60)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        self.quality = VIDEO_QUALITIES
+            .iter()
+            .copied()
+            .find(|q| q.eq_ignore_ascii_case(self.quality.trim()))
+            .unwrap_or("Best Quality")
+            .to_owned();
+        self.format = crate::ytdlp::args::effective_output_format(&self.quality, &self.format);
+        self.audio_quality = AUDIO_QUALITIES
+            .iter()
+            .copied()
+            .find(|q| q.eq_ignore_ascii_case(self.audio_quality.trim()))
+            .unwrap_or("192")
+            .to_owned();
+        let mut langs = HashSet::new();
+        self.subtitle_langs.retain_mut(|lang| {
+            if lang.chars().any(char::is_control) {
+                return false;
+            }
+            *lang = lang.trim().to_owned();
+            !lang.is_empty() && !lang.starts_with("--") && langs.insert(lang.clone())
+        });
+        if self.subtitle_langs.is_empty() {
+            self.subtitle_langs = Self::default().subtitle_langs;
+        }
+        self.output_template = validate_output_template(&self.output_template)
+            .unwrap_or_else(|_| DEFAULT_OUTPUT_TEMPLATE.to_owned());
+        self.rate_limit = validate_rate_limit(self.rate_limit.as_deref()).unwrap_or_default();
+        self.sponsorblock_categories =
+            normalize_sponsorblock_categories(&self.sponsorblock_categories, false)
+                .unwrap_or_default();
+        if self.sponsorblock_categories.is_empty() {
+            self.sponsorblock_categories = default_sponsorblock_categories();
+        }
+        self.output_dir = self
+            .output_dir
+            .as_deref()
+            .filter(|s| !s.chars().any(char::is_control) && !s.trim().is_empty())
+            .map(|s| s.trim().to_owned());
+        true
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DownloadArchiveStatus {
+    pub path: String,
+    pub exists: bool,
+    pub entry_count: usize,
+    pub file_size_bytes: u64,
+}
+
+pub fn validate_download_archive_path(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(raw) = raw else { return Ok(None) };
+    let path = raw.trim();
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::Validation(
+            "Control characters in archive path".into(),
+        ));
+    }
+    if path.is_empty() {
+        return Ok(None);
+    }
+    // Only a drive prefix may contain a colon, never an NTFS stream name.
+    let rest = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    let filename = rest.rsplit(['/', '\\']).next().unwrap_or_default();
+    if rest.contains(':')
+        || Path::new(path)
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        || rest.split(['/', '\\']).any(|part| part == "..")
+        || !Path::new(filename)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+    {
+        return Err(AppError::Validation(
+            "Expected a .txt download archive without parent traversal or alternate streams".into(),
+        ));
+    }
+    Ok(Some(path.to_owned()))
+}
+
+pub fn resolve_download_archive_path(data_dir: &Path, settings: &AppSettings) -> PathBuf {
+    data_dir.join(
+        settings
+            .download_archive_path
+            .as_deref()
+            .unwrap_or(DOWNLOAD_ARCHIVE_FILENAME),
+    )
+}
+
+pub fn inspect_download_archive(path: &Path) -> AppResult<DownloadArchiveStatus> {
+    let mut status = DownloadArchiveStatus {
+        path: path.to_string_lossy().into_owned(),
+        exists: false,
+        entry_count: 0,
+        file_size_bytes: 0,
+    };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(status),
+        Err(err) => return Err(err.into()),
+    };
+    status.exists = true;
+    status.file_size_bytes = file.metadata()?.len();
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with('#') {
+            status.entry_count += 1;
+        }
+    }
+    Ok(status)
+}
+
+pub fn clear_download_archive(path: &Path) -> AppResult<usize> {
+    let status = inspect_download_archive(path)?;
+    if status.exists {
+        fs::remove_file(path)?;
+    }
+    Ok(status.entry_count)
 }
 
 /// Persistent user configuration (`%APPDATA%/RPMsMediaTool/settings.json`).
@@ -75,6 +273,11 @@ pub struct AppSettings {
     pub transcript_delay: f64,
 
     // New v3 fields
+    pub download_presets: Vec<DownloadPreset>,
+    pub use_download_archive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_archive_path: Option<String>,
+    pub prevent_sleep_while_active: bool,
     pub output_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<String>,
@@ -97,6 +300,10 @@ impl Default for AppSettings {
         let downloads_dir = default_downloads_dir();
         let transcript_dir = downloads_dir.join("Transcripts");
         Self {
+            download_presets: Vec::new(),
+            use_download_archive: false,
+            download_archive_path: None,
+            prevent_sleep_while_active: true,
             download_path: downloads_dir.to_string_lossy().into_owned(),
             default_quality: "Best Quality".to_string(),
             default_format: "mp4".to_string(),
@@ -142,6 +349,13 @@ impl AppSettings {
     /// are always internally consistent.
     pub fn sanitize(&mut self) {
         let defaults = Self::default();
+
+        let mut ids = HashSet::new();
+        self.download_presets
+            .retain_mut(|p| ids.len() < MAX_CUSTOM_PRESETS && p.sanitize(&mut ids));
+        self.download_archive_path =
+            validate_download_archive_path(self.download_archive_path.as_deref())
+                .unwrap_or_default();
 
         let normalize_non_empty = |field: &mut String, fallback: String| {
             let trimmed = field.trim();
@@ -478,6 +692,86 @@ pub fn load_or_init_settings(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn presets_are_bounded_safe_and_backward_compatible() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.download_presets.is_empty() && settings.prevent_sleep_while_active);
+        assert!(!settings.use_download_archive && settings.download_archive_path.is_none());
+        settings.download_presets = serde_json::from_value(serde_json::json!([
+            {"id":"builtin-1","name":"reserved"}, {"id":"x","name":" "}, {"id":"x","name":"a\nb"},
+            {"id":"", "name":"empty id"},
+            {"id":" x ", "name":format!("  {} ", "ş".repeat(61)), "quality":" audio ONLY ", "format":" MP3 ",
+            "audio_quality":" bad ", "subtitle_langs":[" tr ","tr","--bad","en\n"], "rate_limit":"1m",
+            "output_template":"../bad", "output_dir":"bad\n", "sponsorblock_categories":[" INTRO ","intro","bad"],
+            "proxy_url":"ignored","cookie_source":{},"url":"ignored","custom_format":"1", "use_download_archive":true},
+            {"id":"x","name":"duplicate"}
+        ])).unwrap();
+        settings.download_archive_path = Some("bad.exe".into());
+        settings.sanitize();
+        assert!(settings.download_archive_path.is_none());
+        assert_eq!(settings.download_presets.len(), 1);
+        let preset = &settings.download_presets[0];
+        assert_eq!(preset.name, "ş".repeat(60));
+        assert_eq!(preset.quality, "Audio Only");
+        assert_eq!(preset.format, "mp3");
+        assert_eq!(preset.audio_quality, "192");
+        assert_eq!(preset.subtitle_langs, ["tr"]);
+        assert_eq!(preset.sponsorblock_categories, ["intro"]);
+        assert_eq!(preset.output_template, DEFAULT_OUTPUT_TEMPLATE);
+        assert!(preset.output_dir.is_none() && preset.use_download_archive);
+        assert_eq!(preset.rate_limit.as_deref(), Some("1M"));
+        let json = serde_json::to_value(preset).unwrap();
+        for key in ["proxy_url", "cookie_source", "url", "custom_format"] {
+            assert!(json.get(key).is_none());
+        }
+        settings
+            .download_presets
+            .extend((0..60).map(|n| DownloadPreset {
+                id: n.to_string(),
+                name: "ok".into(),
+                ..Default::default()
+            }));
+        settings.sanitize();
+        assert_eq!(settings.download_presets.len(), MAX_CUSTOM_PRESETS);
+    }
+
+    #[test]
+    fn validates_archive_paths_counts_entries_and_clears() {
+        for bad in [
+            "a.exe",
+            "a.exe:stream.txt",
+            "a.txt:evil.txt",
+            "a\n.txt",
+            "foo.txt\t",
+            "x.txt/",
+        ] {
+            assert!(validate_download_archive_path(Some(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(
+            validate_download_archive_path(Some(r" C:\Data\A.TXT "))
+                .unwrap()
+                .as_deref(),
+            Some(r"C:\Data\A.TXT")
+        );
+        let dir = tempdir().unwrap();
+        let path = resolve_download_archive_path(dir.path(), &AppSettings::default());
+        assert_eq!(path, dir.path().join(DOWNLOAD_ARCHIVE_FILENAME));
+        let missing = inspect_download_archive(&path).unwrap();
+        assert!(!missing.exists);
+        assert_eq!((missing.entry_count, missing.file_size_bytes), (0, 0));
+        let text = "# header\r\n   # note\n\n youtube abc\n  \nyoutube def";
+        fs::write(&path, text).unwrap();
+        let status = inspect_download_archive(&path).unwrap();
+        assert!(status.exists);
+        assert_eq!(
+            (status.entry_count, status.file_size_bytes),
+            (2, text.len() as u64)
+        );
+        assert_eq!(clear_download_archive(&path).unwrap(), 2);
+        assert!(!path.exists());
+        assert_eq!(clear_download_archive(&path).unwrap(), 0);
+    }
 
     #[test]
     fn advanced_download_settings_upgrade_sanitize_and_round_trip() {
