@@ -369,7 +369,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it("SettingsModal only checks on click and opens release links and copies the digest", async () => {
     const release = {
-      current_version: "3.1.0", latest_version: "3.2.0", latest_tag: "v3.2.0",
+      current_version: "3.2.0", latest_version: "3.2.1", latest_tag: "v3.2.1",
       update_available: true, release_url: "https://example.com/release",
       installer_url: "https://example.com/setup.exe", checksum_url: "https://example.com/setup.sha256",
       installer_sha256: "ab".repeat(32),
@@ -389,10 +389,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
     flushSync();
     const button = (text: string) => Array.from(target.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === text)!;
-    expect(target.textContent).toContain("v3.1.0");
+    expect(target.textContent).toContain("v3.2.0");
     expect(invoke).not.toHaveBeenCalled();
     button("Check for Updates").click();
-    await vi.waitFor(() => expect(target.textContent).toContain("v3.2.0"));
+    await vi.waitFor(() => expect(target.textContent).toContain(release.latest_tag));
     expect(invoke).toHaveBeenCalledWith("check_app_update", undefined);
     button("Open Release Page").click();
     button("Download Installer").click();
@@ -938,7 +938,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
           case "get_app_info":
             return {
               name: "RPM's Media Tool",
-              version: "3.1.0",
+              version: "3.2.0",
               app_id: "rpms.mediatool.downloader.3.0",
               platform: "windows",
             } as T;

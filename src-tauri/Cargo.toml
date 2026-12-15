@@ -1,6 +1,6 @@
 [package]
 name = "rpms-media-tool"
-version = "3.1.0"
+version = "3.2.0"
 description = "Modern desktop media downloader and transcript archiver powered by yt-dlp and FFmpeg"
 authors = ["Furkan-FS"]
 edition = "2024"

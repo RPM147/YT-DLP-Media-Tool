@@ -1,14 +1,14 @@
-# RPM's Media Tool v3.1
+# RPM's Media Tool v3.2
 
 [English](README.md) | **Türkçe**
 
-Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.1.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
+Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.2.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
 Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde](CHANGELOG.md) bulabilirsiniz.
 
 ## Windows kurulumu
 
-1. [v3.1.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.1.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.1.0/RPMs-Media-Tool_3.1.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+1. [v3.2.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.2.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.2.0/RPMs-Media-Tool_3.2.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.2.0/RPMs-Media-Tool_3.2.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
 2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
 3. **Ayarlar → Araçlar & Güncelleme** bölümünden araç yollarını ve sürümlerini kontrol edin. Uygulamanın sürümünü GitHub'daki son sürümle karşılaştırmak için **Güncellemeleri Denetle** düğmesine tıklayın. Yönetilen `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesini kullanın.
 4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
@@ -16,7 +16,7 @@ Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde
 Kurulum paketi dijital imza taşımaz. İndirme klasöründe aşağıdaki PowerShell komutunu çalıştırın ve sonucu özet dosyasındaki ilk değerle karşılaştırın. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.1.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.2.0_x64-setup.exe
 ```
 
 ### Araçların seçim sırası
@@ -35,7 +35,9 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 | Sayfa | İşlevler |
 | --- | --- |
 | İndir | Medya bilgilerini inceleyin, oynatma listelerini süzün ve öğe veya aralık seçin. MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus veya M4A kaydedin. Kaliteyi, bit hızını, eşzamanlı parça sayısını ve kırpma aralığını ayarlayın. Özel dosya adı şablonu belirleyin, indirme hızını sınırlayın veya HTTP ya da SOCKS vekil sunucusu kullanın. Bölümleri, desteklenen altyazıları, üst verileri ve kapak görsellerini gömün. Açıklamayı kaydedin. Seçtiğiniz SponsorBlock kategorilerindeki kısımları işaretleyin veya çıkarın. Hızı ve kalan süreyi izleyin veya indirmeyi iptal edin. |
-| Kuyruk | Bağlantıları topluca yapıştırın, sürükleyip bırakın veya metin dosyasından alın. Her öğenin hedef klasörünü, biçimini ve seçeneklerini görün. Bekleyen işleri tek tek duraklatıp sürdürün. İşleri sıralayın, iptal edin, yeniden deneyin veya temizleyin. Bekleyen ve başarısız olanlar dahil tamamlanmamış işlerin bağlantılarını yeniden içe aktarabileceğiniz bir `.txt` dosyasına kaydedin. |
+| Ön ayarlar ve akışlar | 1080p MP4, MP3 podcast veya altyazılı MKV için hazır ön ayarlardan birini seçin. Kendi ayarlarınızı da kaydedebilirsiniz. **Akış ve kodek seçimi** bölümünde video kodeğine ve ses diline göre filtreleyin. HDR bilgisini ve tahmini dosya boyutlarını karşılaştırıp görüntü ve ses akışlarını seçin. |
+| İndirme arşivi | **Arşivdeki videoları atla** seçeneğini açtığınızda `yt-dlp`, indirdiği videoların kimliklerini bir metin dosyasına kaydeder ve dosyada kayıtlı videoları atlar (`--download-archive`). Ayarlar bölümünden dosyayı seçebilir ve kayıt sayısını görebilirsiniz. |
+| Kuyruk | Bağlantıları topluca yapıştırın, sürükleyip bırakın veya metin dosyasından alın. Kuyrukta bekleyen veya indirilmekte olan bir bağlantıyı eklediğinizde uyarı alırsınız. Toplu içe aktarmada yinelenen bağlantılar otomatik olarak atlanır. Her öğenin hedef klasörünü, biçimini ve seçeneklerini görün. Bekleyen işleri tek tek duraklatıp sürdürün. İşleri sıralayın, iptal edin, yeniden deneyin veya temizleyin. Bekleyen ve başarısız olanlar dahil tamamlanmamış işlerin bağlantılarını yeniden içe aktarabileceğiniz bir `.txt` dosyasına kaydedin. |
 | Arama | YouTube'da arayın ve sonuçları İndir, Kuyruk veya Oynatıcı sayfasına gönderin. |
 | Transkriptler | Video, oynatma listesi ve kanalları ayrı bir kuyrukta sırayla arşivleyin. Dil önceliği belirleyin, elle hazırlanmış altyazıları veya gerekirse otomatik altyazıları kullanın. Zaman damgalarını ve altyazı satırlarını koruyup TXT, Markdown veya iki biçimi birlikte kaydedin. |
 | Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya `ffplay` ile açın. DASH ses ve görüntü akışları ayrıysa `ffmpeg` bunları birleştirip `ffplay`'e iletir. Uygulama her iki harici oynatma yönteminde de komut kabuğu kullanmadan çalışır. `yt-dlp` HTTP başlıklarından yalnızca `Cookie`, `Referer` ve `User-Agent` değerlerini doğrulayıp aktarır. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
@@ -44,9 +46,13 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 
 **Kuyruk ayarları** aynı anda 1–4 indirme çalıştırmanıza izin verir (varsayılan 2). Yerel saatle `HH:mm` veya `YYYY-MM-DD HH:mm` biçiminde başlangıç planlayın. Başlangıç saatine kadar uygulamayı açık tutun.
 
+**Kuyruk tamamlandığında** menüsünden tek seferlik bir işlem seçin. **Çıktı klasörünü aç** seçeneğiyle kuyruk biter bitmez klasör açılır. **Uygulamadan çık** veya **Bilgisayarı uyku moduna al** seçeneğini işaretlerseniz 30 saniyelik geri sayım başlar. İptal etmek için `Esc` tuşuna basın veya yeni bir indirme başlatın.
+
 **Transkript seçenekleri** arasında aralık sınırları, yeniden deneme, gecikme, dosya yazmadan deneme, yalnızca üst veri alma, yeniden işleme, kaldığı yerden sürdürme ve eksik biçimleri onarma bulunur. İş geçmişini inceleyebilir, dosyaları önizleyebilir, içeriklerinde arama yapabilir ve raporları, Markdown dizinini veya JSON/CSV kataloglarını açabilirsiniz.
 
-**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Uygulama çerez kaynağı seçiminizi `settings.json` dosyasına kaydeder ve her açılışta geri yükler. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar.
+**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Varsayılan olarak uygulama indirme ve transkript işlemleri sırasında veya kuyruğun başlama saatini beklerken Windows’un uyku moduna geçmesini önler. Ekran yine de kapanabilir.
+
+Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Uygulama çerez kaynağı seçiminizi `settings.json` dosyasına kaydeder ve her açılışta geri yükler. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar.
 
 ## Veriler ve geçiş
 
@@ -120,6 +126,7 @@ Tüm fazlar tamamlandı. [Python v2.3 kaynak koduna](https://github.com/RPM147/Y
 | 7 | NSIS paketi, izole kurulum ve güncelleme testleri, eski dosyaların temizliği | Tamamlandı |
 | 8 | Bağımlılık denetimi, masaüstü güvenliği, aramada bellek sınırları, arayüz düzeltmeleri ve v3.0.0 yayını | Tamamlandı |
 | v3.1 | Gelişmiş indirme seçenekleri, kuyruk dışa aktarımı ve öğe bazında duraklatma, oynatıcıda HTTP başlıkları, kalıcı çerez kaynağı, güncelleme denetimi, Windows CI ve otomatik NSIS yayını | Tamamlandı |
+| v3.2 | İndirme ön ayarları, akış seçimi, isteğe bağlı indirme arşivi, yinelenen bağlantıların denetimi, uyku modunu engelleme ve kuyruk sonunda tek seferlik işlemler | Tamamlandı |
 
 ## Katkılar ve lisans
 

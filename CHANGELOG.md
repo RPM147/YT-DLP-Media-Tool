@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-16
+
 ### Added
 
 - Start with a preset for 1080p video, MP3 podcasts or MKV archives. Save up to 50 of your own, optionally including the output folder.
@@ -65,7 +67,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.0.0
 [legacy-python-v2.3]: https://github.com/RPM147/YT-DLP-Media-Tool/tree/legacy-python-v2.3
