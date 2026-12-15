@@ -28,7 +28,7 @@ futures-util = "0.3"
 sha2 = "0.10"
 hex = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-dirs = "6"
+dirs = "7"
 dunce = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 uuid = { version = "1", features = ["v4"] }
