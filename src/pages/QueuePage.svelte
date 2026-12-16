@@ -495,12 +495,18 @@
                 <span class={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(item.status)}`}>
                   {t(`queue.status.${item.status}` as TranslationKey)}
                 </span>
-                <span class="badge-muted rounded px-1.5 py-0.5 text-[10px] uppercase">
-                  {item.options.format}
-                </span>
-                <span class="badge-muted rounded px-1.5 py-0.5 text-[10px]">
-                  {item.options.quality}
-                </span>
+                {#if opts.subtitle_only}
+                  <span class="badge-accent rounded px-1.5 py-0.5 text-[10px]">{t("options.subtitleOnly")}</span>
+                {:else}
+                  <span class="badge-muted rounded px-1.5 py-0.5 text-[10px] uppercase">{opts.format}</span>
+                  <span class="badge-muted rounded px-1.5 py-0.5 text-[10px]">{opts.quality}</span>
+                {/if}
+                {#if (opts.subtitles || opts.subtitle_only) && opts.subtitle_format}
+                  <span class="badge-muted rounded px-1.5 py-0.5 text-[10px]">{opts.subtitle_format.toUpperCase()}</span>
+                {/if}
+                {#if !opts.subtitle_only && opts.subtitles && opts.subtitle_embed}
+                  <span class="badge-accent rounded px-1.5 py-0.5 text-[10px]">{t("queue.embedSubs")}</span>
+                {/if}
                 <h3 class="min-w-0 max-w-full truncate text-sm font-semibold" style="color: var(--text-primary);">
                   {item.title || item.url}
                 </h3>
@@ -518,12 +524,12 @@
                   <Icon name="folder" size={13} />
                   <span class="truncate font-mono">{opts.output_dir}</span>
                 </button>
-                {#if opts.quality === "Audio Only"}
+                {#if !opts.subtitle_only && opts.quality === "Audio Only"}
                   <span class="badge-muted rounded px-1.5 py-0.5">
                     {opts.audio_quality === "best" ? t("options.audioBest") : `${opts.audio_quality} kbps`}
                   </span>
                 {/if}
-                {#if opts.custom_format}
+                {#if !opts.subtitle_only && opts.custom_format}
                   <span class="badge-accent break-all rounded px-1.5 py-0.5">{t("queue.stream", { selector: opts.custom_format })}</span>
                 {/if}
                 {#if opts.use_download_archive}
@@ -538,7 +544,7 @@
                 {#if opts.proxy_url}
                   <span class="badge-muted rounded px-1.5 py-0.5">{t("queue.proxy")}</span>
                 {/if}
-                {#if opts.embed_chapters}
+                {#if !opts.subtitle_only && opts.embed_chapters}
                   <span class="badge-muted rounded px-1.5 py-0.5">{t("queue.chapters")}</span>
                 {/if}
                 {#if opts.sponsorblock_mode === "mark" || opts.sponsorblock_mode === "remove"}

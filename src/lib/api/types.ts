@@ -13,6 +13,8 @@ export const SPONSORBLOCK_CATEGORIES = [
   "sponsor", "intro", "outro", "selfpromo", "interaction",
 ] as const;
 
+export const SUBTITLE_FORMATS = ["srt", "vtt", "ass", "lrc"] as const;
+export const SUBTITLE_EMBED_SUPPORTED = ["mp4", "mkv", "webm"] as const;
 export const AUDIO_FORMATS = ["mp3", "aac", "flac", "wav", "opus", "m4a"] as const;
 export const VIDEO_FORMATS = ["mp4", "webm", "mkv"] as const;
 export const AUDIO_QUALITIES = ["best", "320", "256", "192", "128", "96"] as const;
@@ -123,6 +125,43 @@ export interface AppUpdateCheckResult {
   published_at?: string | null;
 }
 
+export interface AppUpdateDownloadResult {
+  version: string;
+  latest_tag: string;
+  installer_name: string;
+  path: string;
+  sha256: string;
+  size_bytes: number;
+}
+
+export type AppUpdateDownloadEvent =
+  | { event: "started"; version: string; installer_name: string; total_bytes: number | null }
+  | { event: "progress"; downloaded_bytes: number; total_bytes: number | null; percent: number }
+  | { event: "verifying" }
+  | { event: "verified"; result: AppUpdateDownloadResult }
+  | { event: "cancelled" }
+  | { event: "error"; code: string; message: string };
+
+export type ClipboardEvent =
+  | { event: "status_changed"; enabled: boolean }
+  | { event: "media_url_detected"; url: string; host: string };
+
+export interface TranscriptMergeExportRequest {
+  root_dir: string;
+  output_path: string;
+  channel_slug?: string | null;
+  file_paths?: string[] | null;
+  strip_timestamps?: boolean;
+}
+
+export interface TranscriptMergeExportResult {
+  path: string;
+  video_count: number;
+  total_words: number;
+  estimated_tokens: number;
+  skipped_duplicates: number;
+}
+
 export interface ToolInstallResult {
   tool: ToolKind;
   path: string;
@@ -152,6 +191,10 @@ export interface DownloadPreset extends Omit<AdvancedDownloadOptions, "proxy_url
   format: string;
   audio_quality: string;
   subtitles: boolean;
+  subtitle_include_auto: boolean;
+  subtitle_embed: boolean;
+  subtitle_format?: string | null;
+  subtitle_only: boolean;
   subtitle_langs: string[];
   embed_thumbnail: boolean;
   embed_metadata: boolean;
@@ -176,6 +219,10 @@ export interface AppSettings extends AdvancedDownloadOptions {
   default_quality: string;
   default_format: string;
   default_audio_quality: string;
+  subtitle_include_auto: boolean;
+  subtitle_embed: boolean;
+  subtitle_format?: string | null;
+  clipboard_watcher_enabled: boolean;
   embed_subtitles: boolean;
   embed_thumbnail: boolean;
   embed_metadata: boolean;
@@ -260,6 +307,13 @@ export interface PlaylistEntry {
   upload_date?: string | null;
 }
 
+export interface SubtitleTrackInfo {
+  lang: string;
+  name?: string | null;
+  is_auto: boolean;
+  formats: string[];
+}
+
 export interface VideoInfo {
   id: string;
   title: string;
@@ -275,6 +329,7 @@ export interface VideoInfo {
   stream_url?: string | null;
   filesize?: number | null;
   filesize_approx?: number | null;
+  available_subtitles: SubtitleTrackInfo[];
   is_playlist: boolean;
   playlist_count?: number | null;
   formats: FormatOption[];
@@ -300,6 +355,10 @@ export interface DownloadOptions extends AdvancedDownloadOptions {
   format: string;
   output_dir: string;
   subtitles: boolean;
+  subtitle_include_auto: boolean;
+  subtitle_embed: boolean;
+  subtitle_format?: string | null;
+  subtitle_only: boolean;
   subtitle_langs: string[];
   audio_quality: string;
   playlist_items?: string | null;
@@ -906,6 +965,10 @@ export function createDefaultSettings(): AppSettings {
     default_quality: "Best Quality",
     default_format: "mp4",
     default_audio_quality: "192",
+    subtitle_include_auto: true,
+    subtitle_embed: false,
+    subtitle_format: null,
+    clipboard_watcher_enabled: false,
     embed_subtitles: false,
     embed_thumbnail: false,
     ...normalizeAdvancedOptions(),
@@ -948,6 +1011,10 @@ export function createDefaultDownloadOptions(
     format: settings?.default_format || "mp4",
     output_dir: settings?.download_path || "",
     subtitles: settings?.embed_subtitles ?? false,
+    subtitle_include_auto: settings?.subtitle_include_auto ?? true,
+    subtitle_embed: settings?.subtitle_embed ?? false,
+    subtitle_format: settings?.subtitle_format ?? null,
+    subtitle_only: false,
     subtitle_langs: ["en", "tr"],
     audio_quality: settings?.default_audio_quality || "192",
     playlist_items: null,

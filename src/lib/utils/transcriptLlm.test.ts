@@ -1,0 +1,45 @@
+import { describe, expect, it } from "vitest";
+import type { TranscriptPreviewResult } from "../api";
+import { estimateTokenCount, formatTranscriptForLlm, stripTranscriptTimestamps } from "./transcriptLlm";
+
+const preview: TranscriptPreviewResult = {
+  file: {
+    title: "A lesson", path: "C:/lesson.md", relative_path: "lesson.md", file_name: "lesson.md",
+    basename: "lesson", format: "md", timestamps: true, size_bytes: 250, channel_slug: "slug",
+  },
+  content: "---\nsecret: ignored\n---",
+  body: "# A lesson\r\n\r\n[00:00:01] Hello!\r\n\r\n\r\n[01:23]\tWorld",
+  frontmatter: {}, line_count: 6, word_count: 2, truncated: false, matches: [], total_matches: 0,
+};
+
+describe("LLM transcript formatting", () => {
+  it("matches the Rust prefix rules and preserves indentation on other lines and CRLF", () => {
+    const text = "[01:23] Hi\r\n [123:00:42] there\n[01:02:03]ok\n[1:2] keep [11:22]";
+    expect(stripTranscriptTimestamps(text)).toBe("Hi\r\nthere\nok\n[1:2] keep [11:22]");
+    const invalid = "  [1:00:00] a\n[1234:56:78] b\n[00:00:00:00] c\n  [music]\n[00:0x] d";
+    expect(stripTranscriptTimestamps(invalid)).toBe(invalid);
+  });
+
+  it("rounds up the larger of the word and character estimates", () => {
+    expect(estimateTokenCount(0, 0)).toBe(0);
+    expect(estimateTokenCount(3, 8)).toBe(4);
+    expect(estimateTokenCount(2, 17)).toBe(5);
+  });
+
+  it("uses the cleaned body once, includes available metadata and counts the complete Markdown", () => {
+    const result = formatTranscriptForLlm({
+      ...preview, file: { ...preview.file, url: "https://example.org", upload_date: "20261216" },
+      frontmatter: { channel: "Kanal", uploader: "other" },
+    });
+    const text = "# A lesson\n- Channel: Kanal\n- URL: https://example.org\n- Date: 20261216\n\nHello!\n\nWorld";
+    expect(result).toEqual({ text, words: 14, tokens: Math.ceil(text.length / 4) });
+  });
+
+  it("falls back to uploader and slug, omitting absent fields", () => {
+    expect(formatTranscriptForLlm({ ...preview, frontmatter: { channel: " ", uploader: "Alice" } }).text)
+      .toContain("- Channel: Alice");
+    expect(formatTranscriptForLlm(preview).text).toBe("# A lesson\n- Channel: slug\n\nHello!\n\nWorld");
+    expect(formatTranscriptForLlm({ ...preview, file: { ...preview.file, channel_slug: null } }).text)
+      .toBe("# A lesson\n\nHello!\n\nWorld");
+  });
+});

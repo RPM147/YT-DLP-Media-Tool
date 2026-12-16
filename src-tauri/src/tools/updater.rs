@@ -9,6 +9,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -21,6 +22,7 @@ pub const USER_AGENT: &str = concat!(
 );
 pub const APP_GITHUB_OWNER: &str = "RPM147";
 pub const APP_GITHUB_REPO: &str = "YT-DLP-Media-Tool";
+pub const MAX_APP_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_APP_RELEASE_BYTES: usize = 2 * 1024 * 1024;
 const GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_WEB_BASE: &str = "https://github.com";
@@ -103,9 +105,61 @@ pub struct AppUpdateCheckResult {
     pub published_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppUpdateDownloadResult {
+    pub version: String,
+    pub latest_tag: String,
+    pub installer_name: String,
+    pub path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AppUpdateDownloadEvent {
+    Started {
+        version: String,
+        installer_name: String,
+        total_bytes: Option<u64>,
+    },
+    Progress {
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        percent: f64,
+    },
+    Verifying,
+    Verified {
+        result: AppUpdateDownloadResult,
+    },
+    Cancelled,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
 /// Builds a shared HTTP client configured with rustls, timeouts, and a proper User-Agent.
 pub fn build_http_client() -> AppResult<Client> {
     Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("Too many redirects");
+            }
+            // Reject a downgrade or unrelated redirect before making the request.
+            if let Some(origin) = attempt.previous().first() {
+                let next = attempt.url();
+                if origin.host_str() == Some("api.github.com")
+                    && (next.scheme() != "https" || next.host_str() != Some("api.github.com"))
+                {
+                    return attempt.error("Untrusted GitHub API redirect");
+                }
+                if is_github_asset(origin) && !is_github_asset(next) {
+                    return attempt.error("Untrusted release asset redirect");
+                }
+            }
+            attempt.follow()
+        }))
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(60))
@@ -653,6 +707,303 @@ pub async fn check_official_app_update(
     check_app_update_from_api_url(client, &url, current_version).await
 }
 
+fn is_github_asset(url: &url::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| host == "github.com" || host.ends_with(".githubusercontent.com"))
+}
+
+pub fn validate_trusted_release_asset_url(raw: &str, allow_local_http: bool) -> AppResult<String> {
+    let validated = validate_http_url(raw)?;
+    let url = url::Url::parse(raw)
+        .map_err(|_| AppError::Validation("Invalid release asset URL".into()))?;
+    let local = allow_local_http
+        && url.scheme() == "http"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    if !local && !is_github_asset(&url) {
+        return Err(AppError::Validation("Untrusted release asset URL".into()));
+    }
+    Ok(validated)
+}
+
+pub fn validate_installer_filename(name: &str) -> AppResult<String> {
+    if name.chars().count() > 120
+        || name.trim() != name
+        || name.contains("..")
+        || name.contains(['/', '\\', ':', '"', '<', '>', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+        || !name.to_ascii_lowercase().ends_with("-setup.exe")
+    {
+        return Err(AppError::Validation("Invalid installer filename".into()));
+    }
+    Ok(name.to_owned())
+}
+
+pub fn compute_file_sha256(path: &Path) -> AppResult<String> {
+    let mut file = File::open(path)?;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut hash = Sha256::new();
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn check_installer_hash(name: &str, expected: &str, actual: &str) -> AppResult<()> {
+    if !expected.eq_ignore_ascii_case(actual) {
+        return Err(AppError::ChecksumMismatch {
+            artifact: name.into(),
+            expected: expected.into(),
+            actual: actual.into(),
+        });
+    }
+    Ok(())
+}
+
+pub fn verify_staged_app_installer(
+    path: &Path,
+    expected_sha256: &str,
+    installer_name: &str,
+) -> AppResult<()> {
+    validate_installer_filename(installer_name)?;
+    let meta = fs::symlink_metadata(path)?;
+    if path.file_name().and_then(|s| s.to_str()) != Some(installer_name)
+        || !meta.is_file()
+        || meta.is_symlink()
+        || meta.len() == 0
+        || meta.len() > MAX_APP_INSTALLER_BYTES
+    {
+        return Err(AppError::Validation("Invalid staged installer".into()));
+    }
+    check_installer_hash(installer_name, expected_sha256, &compute_file_sha256(path)?)
+}
+
+struct PartialInstaller(PathBuf);
+impl Drop for PartialInstaller {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn remove_old_installers(dir: &Path, current: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.eq_ignore_ascii_case(current)
+            && name.to_ascii_lowercase().ends_with("-setup.exe")
+            && entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+async fn stream_installer<F: FnMut(AppUpdateDownloadEvent)>(
+    response: reqwest::Response,
+    mut file: tokio::fs::File,
+    token: &CancellationToken,
+    on_event: &mut F,
+) -> AppResult<(u64, String)> {
+    let total_bytes = response.content_length();
+    let mut hash = Sha256::new();
+    let mut downloaded_bytes = 0u64;
+    let mut last_bytes = 0;
+    let mut last_tick = std::time::Instant::now();
+    let mut stream = response.bytes_stream();
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(AppError::Cancelled),
+            next = stream.next() => next,
+        };
+        let Some(chunk) = chunk else { break };
+        let data = chunk?;
+        downloaded_bytes += data.len() as u64;
+        if downloaded_bytes > MAX_APP_INSTALLER_BYTES {
+            return Err(AppError::Validation("Installer exceeds 256 MiB".into()));
+        }
+        file.write_all(&data).await?;
+        hash.update(&data);
+        if downloaded_bytes - last_bytes >= 128 * 1024
+            || last_tick.elapsed() >= Duration::from_millis(100)
+        {
+            let percent = total_bytes
+                .filter(|&n| n > 0)
+                .map_or(0.0, |n| 100.0 * downloaded_bytes as f64 / n as f64);
+            on_event(AppUpdateDownloadEvent::Progress {
+                downloaded_bytes,
+                total_bytes,
+                percent,
+            });
+            last_tick = std::time::Instant::now();
+            last_bytes = downloaded_bytes;
+        }
+    }
+    if downloaded_bytes == 0 || total_bytes.is_some_and(|n| n != downloaded_bytes) {
+        return Err(AppError::Network(
+            "Empty or incomplete installer download".into(),
+        ));
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    if last_bytes != downloaded_bytes || total_bytes.is_none() {
+        on_event(AppUpdateDownloadEvent::Progress {
+            downloaded_bytes,
+            total_bytes,
+            percent: 100.0,
+        });
+    }
+    Ok((downloaded_bytes, hex::encode(hash.finalize())))
+}
+
+pub async fn download_and_verify_app_update_from_api_url<F>(
+    client: &Client,
+    api_url: &str,
+    current_version: &str,
+    updates_dir: &Path,
+    cancel_token: CancellationToken,
+    allow_local_http: bool,
+    mut on_event: F,
+) -> AppResult<AppUpdateDownloadResult>
+where
+    F: FnMut(AppUpdateDownloadEvent) + Send,
+{
+    let result: AppResult<AppUpdateDownloadResult> = async {
+        let check = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            check = check_app_update_from_api_url(client,api_url,current_version) => check?,
+        };
+        if !check.update_available {
+            return Err(AppError::Validation(
+                "Application is already up to date".into(),
+            ));
+        }
+        let installer_name =
+            validate_installer_filename(check.installer_name.as_deref().unwrap_or_default())?;
+        let validate = |url: &str| validate_trusted_release_asset_url(url, allow_local_http);
+        let spec = ResolvedArtifact {
+            artifact_name: installer_name.clone(),
+            download_url: validate(check.installer_url.as_deref().unwrap_or_default())?,
+            checksum_url: check.checksum_url.as_deref().map(validate).transpose()?,
+            expected_sha256: check.installer_sha256,
+            release_tag: Some(check.latest_tag.clone()),
+            packaging: ArtifactPackaging::DirectBinary {
+                target_filename: installer_name.clone(),
+            },
+        };
+        let (expected, response) = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => return Err(AppError::Cancelled),
+            result = async {
+                let expected = resolve_expected_sha256(client,&spec,Some(allow_local_http)).await?;
+                let response = client.get(&spec.download_url).send().await?.error_for_status()?;
+                Ok::<_,AppError>((expected,response))
+            } => result?,
+        };
+        validate(response.url().as_str())?;
+        if !response.status().is_success() {
+            return Err(AppError::Network("Installer download failed".into()));
+        }
+        let total_bytes = response.content_length();
+        if total_bytes.is_some_and(|n| n > MAX_APP_INSTALLER_BYTES) {
+            return Err(AppError::Validation("Installer exceeds 256 MiB".into()));
+        }
+        on_event(AppUpdateDownloadEvent::Started {
+            version: check.latest_version.clone(),
+            installer_name: installer_name.clone(),
+            total_bytes,
+        });
+        fs::create_dir_all(updates_dir)?;
+        let metadata = fs::symlink_metadata(updates_dir)?;
+        #[cfg(windows)]
+        let redirected = std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0;
+        #[cfg(not(windows))]
+        let redirected = metadata.is_symlink();
+        if !metadata.is_dir() || redirected {
+            return Err(AppError::Validation("Invalid updates directory".into()));
+        }
+        let dir = dunce::canonicalize(updates_dir)?;
+        let path = dir.join(&installer_name);
+        let part_path = dir.join(format!("{installer_name}.{}.part", Uuid::new_v4()));
+        let file = File::create_new(&part_path)?;
+        let part = PartialInstaller(part_path);
+        let (size_bytes, sha256) = stream_installer(
+            response,
+            tokio::fs::File::from_std(file),
+            &cancel_token,
+            &mut on_event,
+        )
+        .await?;
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        on_event(AppUpdateDownloadEvent::Verifying);
+        check_installer_hash(&installer_name, &expected, &sha256)?;
+        if cancel_token.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        fs::rename(&part.0, &path)?;
+        remove_old_installers(&dir, &installer_name);
+        Ok(AppUpdateDownloadResult {
+            version: check.latest_version,
+            latest_tag: check.latest_tag,
+            installer_name,
+            path: path.to_string_lossy().into_owned(),
+            sha256,
+            size_bytes,
+        })
+    }
+    .await;
+    on_event(match &result {
+        Ok(result) => AppUpdateDownloadEvent::Verified {
+            result: result.clone(),
+        },
+        Err(AppError::Cancelled) => AppUpdateDownloadEvent::Cancelled,
+        Err(err) => AppUpdateDownloadEvent::Error {
+            code: err.code().into(),
+            message: err.to_string(),
+        },
+    });
+    result
+}
+
+pub async fn download_and_verify_official_app_update<F>(
+    client: &Client,
+    current_version: &str,
+    updates_dir: &Path,
+    cancel_token: CancellationToken,
+    on_event: F,
+) -> AppResult<AppUpdateDownloadResult>
+where
+    F: FnMut(AppUpdateDownloadEvent) + Send,
+{
+    let url =
+        format!("{GITHUB_API_BASE}/repos/{APP_GITHUB_OWNER}/{APP_GITHUB_REPO}/releases/latest");
+    download_and_verify_app_update_from_api_url(
+        client,
+        &url,
+        current_version,
+        updates_dir,
+        cancel_token,
+        false,
+        on_event,
+    )
+    .await
+}
+
 /// Resolves release assets from a GitHub Releases API JSON endpoint.
 pub async fn resolve_release_from_api_url(
     client: &Client,
@@ -786,10 +1137,17 @@ async fn read_bounded_text(response: reqwest::Response, max_bytes: usize) -> App
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-async fn resolve_expected_sha256(client: &Client, spec: &ResolvedArtifact) -> AppResult<String> {
+async fn resolve_expected_sha256(
+    client: &Client,
+    spec: &ResolvedArtifact,
+    app_allow_local_http: Option<bool>,
+) -> AppResult<String> {
     let manifest_hash = match &spec.checksum_url {
         Some(url) => {
             let response = client.get(url).send().await?;
+            if let Some(allow_local) = app_allow_local_http {
+                validate_trusted_release_asset_url(response.url().as_str(), allow_local)?;
+            }
             if !response.status().is_success() {
                 return Err(AppError::Network(format!(
                     "Failed to download checksum file {} (HTTP {})",
@@ -1087,7 +1445,7 @@ pub async fn install_resolved_artifact(
     managed_bin_dir: &Path,
     requested_tool: ToolKind,
 ) -> AppResult<ToolInstallResult> {
-    let expected_sha256 = resolve_expected_sha256(client, spec).await?;
+    let expected_sha256 = resolve_expected_sha256(client, spec, None).await?;
     fs::create_dir_all(managed_bin_dir)?;
     cleanup_stale_old_files(managed_bin_dir);
 
@@ -1275,6 +1633,269 @@ mod tests {
         });
 
         (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn app_update_restricts_asset_hosts_and_installer_names() {
+        for host in [
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "cdn.githubusercontent.com",
+        ] {
+            assert!(
+                validate_trusted_release_asset_url(&format!("https://{host}/file"), false).is_ok()
+            );
+        }
+        for bad in [
+            "http://github.com/app",
+            "https://evilgithubusercontent.com/file",
+            "https://github.com.example.org/file",
+            "https://evil.test@github.com/file",
+            "https://github.com@bad.test/file",
+            "ftp://github.com/file",
+            "http://example.com",
+        ] {
+            assert!(validate_trusted_release_asset_url(bad, true).is_err());
+        }
+        for url in ["http://127.0.0.1:1234/a", "http://localhost/file"] {
+            assert!(validate_trusted_release_asset_url(url, false).is_err());
+            assert!(validate_trusted_release_asset_url(url, true).is_ok());
+        }
+        assert!(validate_installer_filename("Media Tool_x64-SETUP.EXE").is_ok());
+        for bad in [
+            "app.exe",
+            "../x-setup.exe",
+            r"a\b-setup.exe",
+            "x:y-setup.exe",
+            "a\n-setup.exe",
+            "x..y-setup.exe",
+            "x-setup.exe.cmd",
+            &format!("{}-setup.exe", "x".repeat(111)),
+        ] {
+            assert!(validate_installer_filename(bad).is_err());
+        }
+    }
+
+    const INSTALLER: &str = "Media_x64-setup.exe";
+    async fn mock_app_download(
+        dir: &Path,
+        bytes: Vec<u8>,
+        digest: Option<&str>,
+        manifest: Option<&str>,
+        cancel_on_progress: bool,
+    ) -> (
+        AppResult<AppUpdateDownloadResult>,
+        Vec<AppUpdateDownloadEvent>,
+    ) {
+        let (assets, server) = spawn_mock_http_server(HashMap::from([
+            (
+                "/installer".into(),
+                (200, "application/octet-stream".into(), bytes),
+            ),
+            (
+                "/manifest".into(),
+                (
+                    200,
+                    "text/plain".into(),
+                    format!("{} *{INSTALLER}\n", manifest.unwrap_or_default()).into_bytes(),
+                ),
+            ),
+        ]))
+        .await;
+        let mut files = vec![serde_json::json!({
+            "name": INSTALLER, "browser_download_url": format!("{assets}/installer"),
+            "digest":digest.map(|hash|format!("sha256:{hash}"))
+        })];
+        if manifest.is_some() {
+            files.push(serde_json::json!({"name":format!("{INSTALLER}.sha256"),"browser_download_url":format!("{assets}/manifest")}));
+        }
+        let body = serde_json::json!({"tag_name":"v3.3.0","assets":files});
+        let (api, api_server) = spawn_mock_http_server(HashMap::from([(
+            "/latest".into(),
+            (
+                200,
+                "application/json".into(),
+                serde_json::to_vec(&body).unwrap(),
+            ),
+        )]))
+        .await;
+        let token = CancellationToken::new();
+        let mut events = Vec::new();
+        let result = download_and_verify_app_update_from_api_url(
+            &Client::builder().no_proxy().build().unwrap(),
+            &format!("{api}/latest"),
+            "3.2.0",
+            dir,
+            token.clone(),
+            true,
+            |event| {
+                if cancel_on_progress && matches!(event, AppUpdateDownloadEvent::Progress { .. }) {
+                    assert!(
+                        fs::read_dir(dir)
+                            .unwrap()
+                            .flatten()
+                            .any(|f| f.path().extension().is_some_and(|s| s == "part"))
+                    );
+                    token.cancel();
+                }
+                events.push(event);
+            },
+        )
+        .await;
+        server.abort();
+        api_server.abort();
+        assert!(
+            !fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .any(|f| f.path().extension().is_some_and(|s| s == "part"))
+        );
+        (result, events)
+    }
+
+    #[tokio::test]
+    async fn app_update_streams_verifies_publishes_and_rechecks_before_launch() {
+        let dir = tempdir().unwrap();
+        let stale = dir.path().join("old-setup.exe");
+        let unrelated = dir.path().join("other.exe");
+        for path in [&stale, &unrelated, &dir.path().join(INSTALLER)] {
+            fs::write(path, b"old").unwrap();
+        }
+        let bytes = vec![42; 400_000];
+        let hash = sha256_hex(&bytes);
+        let (result, events) =
+            mock_app_download(dir.path(), bytes.clone(), Some(&hash), Some(&hash), false).await;
+        let result = result.unwrap();
+        assert_eq!(result.version, "3.3.0");
+        assert_eq!(result.size_bytes, 400_000);
+        assert_eq!(result.sha256, hash);
+        assert!(matches!(
+            events.first(),
+            Some(AppUpdateDownloadEvent::Started {
+                total_bytes: Some(400_000),
+                ..
+            })
+        ));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AppUpdateDownloadEvent::Progress {
+                downloaded_bytes: 400_000,
+                percent: 100.0,
+                ..
+            }
+        )));
+        assert!(
+            matches!(&events[events.len()-2..],[AppUpdateDownloadEvent::Verifying,AppUpdateDownloadEvent::Verified{result:r}] if r==&result)
+        );
+        assert!(!stale.exists() && unrelated.exists());
+        let path = Path::new(&result.path);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        verify_staged_app_installer(path, &hash, INSTALLER).unwrap();
+        assert!(verify_staged_app_installer(path, &hash, "other-setup.exe").is_err());
+        fs::write(path, b"tampered").unwrap();
+        assert!(matches!(
+            verify_staged_app_installer(path, &hash, INSTALLER),
+            Err(AppError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn app_update_rejects_missing_and_conflicting_checksums_before_download() {
+        let dir = tempdir().unwrap();
+        let (result, events) = mock_app_download(dir.path(), vec![1], None, None, false).await;
+        assert!(matches!(result, Err(AppError::Validation(_))));
+        assert!(matches!(
+            events.as_slice(),
+            [AppUpdateDownloadEvent::Error { .. }]
+        ));
+        let (result, events) = mock_app_download(
+            dir.path(),
+            vec![1],
+            Some(&"ab".repeat(32)),
+            Some(&"cd".repeat(32)),
+            false,
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::ChecksumMismatch { .. })));
+        assert!(matches!(
+            events.as_slice(),
+            [AppUpdateDownloadEvent::Error { .. }]
+        ));
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn app_update_mismatch_and_cancel_remove_partial_file_and_preserve_prior_installer() {
+        let dir = tempdir().unwrap();
+        let original = dir.path().join(INSTALLER);
+        fs::write(&original, b"previous").unwrap();
+        let (result, events) =
+            mock_app_download(dir.path(), vec![1], None, Some(&"ab".repeat(32)), false).await;
+        assert!(matches!(result, Err(AppError::ChecksumMismatch { .. })));
+        assert!(
+            matches!(events.last(),Some(AppUpdateDownloadEvent::Error{code,..}) if code=="CHECKSUM_MISMATCH")
+        );
+        let (result, events) = mock_app_download(
+            dir.path(),
+            vec![1; 500_000],
+            Some(&"ab".repeat(32)),
+            None,
+            true,
+        )
+        .await;
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert_eq!(events.last(), Some(&AppUpdateDownloadEvent::Cancelled));
+        assert_eq!(fs::read(original).unwrap(), b"previous");
+    }
+
+    #[tokio::test]
+    async fn app_update_refuses_untrusted_urls_and_current_version() {
+        for (tag, asset, checksum) in [
+            ("v3.2.0", "https://github.com/a", "https://github.com/b"),
+            (
+                "v3.3.0",
+                "https://example.invalid/a",
+                "https://github.com/b",
+            ),
+            (
+                "v3.3.0",
+                "https://github.com/a",
+                "https://example.invalid/b",
+            ),
+        ] {
+            let body = serde_json::json!({"tag_name":tag,"assets":[
+                {"name":INSTALLER,"browser_download_url":asset},
+                {"name":"checks.sha256","browser_download_url":checksum}
+            ]});
+            let (base, server) = spawn_mock_http_server(HashMap::from([(
+                "/latest".into(),
+                (
+                    200,
+                    "application/json".into(),
+                    serde_json::to_vec(&body).unwrap(),
+                ),
+            )]))
+            .await;
+            let client = Client::builder()
+                .no_proxy()
+                .resolve_to_addrs("github.com", &[])
+                .resolve_to_addrs("example.invalid", &[])
+                .build()
+                .unwrap();
+            let result = download_and_verify_app_update_from_api_url(
+                &client,
+                &format!("{base}/latest"),
+                "3.2.0",
+                tempdir().unwrap().path(),
+                CancellationToken::new(),
+                false,
+                |_| {},
+            )
+            .await;
+            server.abort();
+            assert!(matches!(result, Err(AppError::Validation(_))));
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ use crate::ytdlp::args::{
 use crate::ytdlp::cookies::detect_cookie_db_locked;
 use crate::ytdlp::models::{
     CookieSource, DownloadOptions, DownloadProgressEvent, DownloadResult, DownloadedFileInfo,
-    FormatOption, PlaylistEntry, SearchResult, VideoInfo,
+    FormatOption, PlaylistEntry, SearchResult, SubtitleTrackInfo, VideoInfo,
 };
 use crate::ytdlp::progress::{CompletionRecord, ParsedOutputLine, parse_ytdlp_line, strip_ansi};
 
@@ -465,7 +465,43 @@ pub fn parse_video_info_json(raw: &str) -> AppResult<VideoInfo> {
         read_str(obj, "url")
     };
 
+    let mut available_subtitles = Vec::new();
+    for (key, is_auto) in [("subtitles", false), ("automatic_captions", true)] {
+        let Some(tracks) = obj.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        for (lang, variants) in tracks {
+            let Some(variants) = variants.as_array() else {
+                continue;
+            };
+            if lang.trim().is_empty()
+                || lang.eq_ignore_ascii_case("live_chat")
+                || variants.is_empty()
+            {
+                continue;
+            }
+            let mut name = None;
+            let mut formats = Vec::new();
+            for variant in variants.iter().filter_map(Value::as_object) {
+                name = name.or_else(|| read_str(variant, "name"));
+                if let Some(ext) = read_str(variant, "ext") {
+                    formats.push(ext);
+                }
+            }
+            formats.sort();
+            formats.dedup();
+            available_subtitles.push(SubtitleTrackInfo {
+                lang: lang.clone(),
+                name,
+                is_auto,
+                formats,
+            });
+        }
+    }
+    available_subtitles.sort_by(|a, b| (a.is_auto, &a.lang).cmp(&(b.is_auto, &b.lang)));
+
     Ok(VideoInfo {
+        available_subtitles,
         http_headers: extract_allowlisted_http_headers(obj),
         id,
         title,
@@ -840,6 +876,7 @@ where
     };
 
     let mut skipped_archive_count = 0;
+    let mut subtitle_paths = Vec::new();
     let mut completed_records: Vec<CompletionRecord> = Vec::new();
     let mut last_destination: Option<String> = None;
 
@@ -930,6 +967,16 @@ where
                         last_destination = Some(fp.clone());
                     }
                     push_unique_completion_record(&mut completed_records, rec);
+                }
+                ParsedOutputLine::SubtitleFile(path) => {
+                    if options.subtitle_only && !subtitle_paths.contains(&path) {
+                        subtitle_paths.push(path);
+                    }
+                    on_event(DownloadProgressEvent::Log {
+                        download_id: download_id.clone(),
+                        stream: stream_name.to_owned(),
+                        line: item.line,
+                    });
                 }
                 ParsedOutputLine::Destination(path) => {
                     last_destination = Some(path);
@@ -1033,6 +1080,34 @@ where
         return Err(err);
     }
 
+    if options.subtitle_only && completed_records.is_empty() {
+        // A generic Destination can also be a temporary download or description.
+        last_destination = None;
+        let format = args::validate_subtitle_format(options.subtitle_format.as_deref())?;
+        for path in subtitle_paths {
+            let original = PathBuf::from(path);
+            let resolved = format
+                .as_ref()
+                .map(|fmt| original.with_extension(fmt))
+                .filter(|path| path.is_file())
+                .unwrap_or(original);
+            if resolved.is_file() {
+                push_unique_completion_record(
+                    &mut completed_records,
+                    CompletionRecord {
+                        filepath: Some(resolved.to_string_lossy().into_owned()),
+                        title: None,
+                        ext: None,
+                        webpage_url: None,
+                        original_url: None,
+                        filesize: None,
+                        filesize_approx: None,
+                    },
+                );
+            }
+        }
+    }
+
     let items: Vec<DownloadedFileInfo> = if !completed_records.is_empty() {
         completed_records
             .into_iter()
@@ -1102,6 +1177,74 @@ mod tests {
     use super::*;
     use crate::ytdlp::models::PostProcessStage;
     use tempfile::tempdir;
+
+    #[test]
+    fn tracks_are_sorted_and_exclude_live_chat_and_signed_links() {
+        let info = parse_video_info_json(r#"{"subtitles":{"tr":[{"ext":"vtt"}],"en":[{"ext":"vtt","name":" ","url":"private"},{"ext":"srt","name":" English "},{"name":"ignored","ext":"vtt"}],"LIVE_CHAT":[{}]},"automatic_captions":{"de":[{"ext":"srv3"}],"live_chat":[{}]}}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&info.available_subtitles).unwrap(),
+            serde_json::json!([
+                {"lang":"en","name":"English","formats":["srt","vtt"],"is_auto":false},
+                {"lang":"tr","formats":["vtt"],"is_auto":false},
+                {"lang":"de","formats":["srv3"],"is_auto":true}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_only_records_unique_converted_and_original_paths() {
+        let dir = tempdir().unwrap();
+        let converted = dir.path().join("One.en.srt");
+        let other = dir.path().join("One.tr.vtt");
+        fs::write(&converted, "English").unwrap();
+        fs::write(&other, "Turkish").unwrap();
+        let lines = dir.path().join("lines");
+        let first = format!(
+            "[info] Writing video subtitles to: {}",
+            converted.with_extension("vtt").display()
+        );
+        fs::write(
+            &lines,
+            format!(
+                "{first}\n{first}\n[info] Writing video subtitles to: {}\n",
+                other.display()
+            ),
+        )
+        .unwrap();
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: media_stub(dir.path(), "done", &[&lines]),
+            paths: Default::default(),
+        };
+        let opts = DownloadOptions {
+            url: "https://example.org/sub".into(),
+            output_dir: dir.path().display().to_string(),
+            subtitle_only: true,
+            subtitle_format: Some("SRT".into()),
+            ..Default::default()
+        };
+        let db = Database::open_in_memory().unwrap();
+        let mut logs = 0;
+        let result = run_download(
+            &opts,
+            &runtime,
+            &db,
+            50,
+            &ActiveDownloads::default(),
+            |event| {
+                if matches!(event, DownloadProgressEvent::Log { .. }) {
+                    logs += 1;
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(logs, 3);
+        assert_eq!(result.items.len(), 2);
+        assert_eq!(result.items[0].file_path.as_deref(), converted.to_str());
+        assert_eq!(result.items[1].file_path.as_deref(), other.to_str());
+        assert_eq!(result.history_entries[0].ext, "srt");
+        assert_eq!(db.list_history(None, None).unwrap().len(), 2);
+    }
 
     #[test]
     fn stream_metadata_is_optional_and_serialized() {

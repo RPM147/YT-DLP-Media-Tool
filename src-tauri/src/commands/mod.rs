@@ -15,11 +15,11 @@ pub use queue::{
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,
     cancel_transcript_run, clear_transcript_jobs, clear_transcript_queue, delete_transcript_job,
-    get_transcript_queue_snapshot, list_transcript_files, list_transcript_jobs,
-    list_transcript_queue, read_transcript_preview, remove_transcript_queue_item,
-    reorder_transcript_queue, retry_failed_transcript_queue_items, retry_transcript_queue_item,
-    run_transcript, search_transcripts, start_transcript_queue, stop_transcript_queue,
-    subscribe_transcript_events,
+    export_merged_transcripts, get_transcript_queue_snapshot, list_transcript_files,
+    list_transcript_jobs, list_transcript_queue, read_transcript_preview,
+    remove_transcript_queue_item, reorder_transcript_queue, retry_failed_transcript_queue_items,
+    retry_transcript_queue_item, run_transcript, search_transcripts, start_transcript_queue,
+    stop_transcript_queue, subscribe_transcript_events,
 };
 pub use ytdlp::{
     cancel_download, detect_browser_profiles, download_media, get_info, get_playlist_entries,
@@ -38,7 +38,7 @@ use crate::{AppInfo, AppState, build_app_info};
 
 // Output folders are user-selectable. Resolve links before checking the actual file type.
 fn checked_output_path(path: &Path) -> AppResult<PathBuf> {
-    use crate::ytdlp::models::{AUDIO_FORMATS, VIDEO_FORMATS};
+    use crate::ytdlp::models::{AUDIO_FORMATS, SUBTITLE_FORMATS, VIDEO_FORMATS};
     let target = dunce::canonicalize(path)?;
     let metadata = target.metadata()?;
     let ext = target
@@ -49,6 +49,7 @@ fn checked_output_path(path: &Path) -> AppResult<PathBuf> {
     if metadata.is_dir()
         || (metadata.is_file()
             && (VIDEO_FORMATS.contains(&ext.as_str())
+                || SUBTITLE_FORMATS.contains(&ext.as_str())
                 || AUDIO_FORMATS.contains(&ext.as_str())
                 || matches!(
                     ext.as_str(),
@@ -84,8 +85,54 @@ pub async fn get_tools_status(state: State<'_, AppState>) -> AppResult<ToolsStat
 }
 
 #[tauri::command]
+pub async fn subscribe_clipboard_events(
+    on_event: tauri::ipc::Channel<crate::clipboard::ClipboardEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<bool> {
+    state.clipboard_watcher.attach_channel(on_event)
+}
+
+#[tauri::command]
 pub async fn check_app_update(state: State<'_, AppState>) -> AppResult<AppUpdateCheckResult> {
     state.check_app_update().await
+}
+
+#[tauri::command]
+pub async fn download_app_update(
+    on_event: tauri::ipc::Channel<crate::tools::updater::AppUpdateDownloadEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<crate::tools::updater::AppUpdateDownloadResult> {
+    state
+        .download_app_update(|event| {
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_app_update_download(state: State<'_, AppState>) -> AppResult<bool> {
+    state.cancel_app_update_download()
+}
+
+#[tauri::command]
+pub async fn launch_verified_app_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let _guard = state.app_update_lock.lock().await;
+    if state.is_quitting() {
+        return Err(crate::error::AppError::Cancelled);
+    }
+    #[cfg(windows)]
+    let read_guard = state.lock_staged_app_installer()?;
+    let path = state.prepare_verified_app_update_launch()?;
+    crate::process::spawn_detached(&crate::process::ProcessSpec::new(&path).no_window(false))?;
+    #[cfg(windows)]
+    drop(read_guard);
+    state.mark_quitting();
+    state.cancel_all_background_work();
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -140,6 +187,10 @@ mod tests {
             "index.md",
             "videos.csv",
             "a.txt",
+            "a.srt",
+            "a.VTT",
+            "a.ass",
+            "a.lrc",
         ] {
             let path = folder.join(file);
             std::fs::write(&path, b"sample").unwrap();

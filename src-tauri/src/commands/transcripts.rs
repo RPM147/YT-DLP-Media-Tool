@@ -148,6 +148,15 @@ pub async fn clear_transcript_jobs(state: State<'_, AppState>) -> AppResult<usiz
 }
 
 #[tauri::command]
+pub async fn export_merged_transcripts(
+    request: crate::transcripts::TranscriptMergeExportRequest,
+) -> AppResult<crate::transcripts::TranscriptMergeExportResult> {
+    tokio::task::spawn_blocking(move || crate::transcripts::export_merged_transcripts(&request))
+        .await
+        .map_err(|err| crate::error::AppError::Internal(err.to_string()))?
+}
+
+#[tauri::command]
 pub async fn list_transcript_files(root_dir: String) -> AppResult<Vec<TranscriptPreviewFile>> {
     let dir = root_dir.trim().to_string();
     tokio::task::spawn_blocking(move || preview_list_files(Path::new(&dir)))

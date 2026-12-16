@@ -1,6 +1,7 @@
 <script lang="ts">
   import { i18n, t, type TranslationKey } from "../i18n/index.svelte";
   import {
+    clipboardStore,
     downloadsStore,
     logsStore,
     queueStore,
@@ -115,6 +116,14 @@
 
   <!-- Utility Footer -->
   <div class="space-y-2 border-t p-3" style="border-color: var(--surface-0);">
+    {#if settingsStore.data.clipboard_watcher_enabled}
+      <button type="button" class="badge-accent flex w-full cursor-pointer items-center justify-center gap-2 rounded-full px-2 py-1.5 text-xs"
+        disabled={settingsStore.saving} title={t("clipboard.disable")} onclick={() => void clipboardStore.setEnabled(false)}>
+        <Icon name="clipboard" size={13} />
+        {t("clipboard.on")}
+        <Icon name="x" size={12} />
+      </button>
+    {/if}
     <!-- Cookie Status Pill -->
     <button
       type="button"

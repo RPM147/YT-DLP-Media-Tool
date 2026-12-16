@@ -836,6 +836,7 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
         filesize: None,
         filesize_approx: None,
         is_playlist: false,
+        available_subtitles: vec![],
         playlist_count: None,
         formats: vec![FormatOption {
             language: None,

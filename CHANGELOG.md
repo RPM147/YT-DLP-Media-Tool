@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Turn on clipboard watching in Settings to open supported media links in Download or add them to the queue. The watcher never logs or saves clipboard contents. Turn it off from the sidebar at any time.
+- Pick subtitle languages from detected tracks or type language codes. Include automatic captions, keep the original format or convert to SRT, VTT, ASS or LRC. Embed subtitles in supported videos or download just the subtitles.
+- Copy a transcript as clean Markdown for an LLM with a token estimate. Combine transcripts by channel, file filter or history job into one Markdown file, with the option to remove timestamps.
+- Download app updates in Settings and verify the installer’s SHA256 checksum before launching it. If jobs are running, the app asks for confirmation before cancelling them and quitting for installation.
+
 ## [3.2.0] - 2026-12-16
 
 ### Added

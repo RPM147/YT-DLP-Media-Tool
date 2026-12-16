@@ -7,6 +7,10 @@ export const MAX_CUSTOM_PRESETS = 50;
 export function builtinPresets(): readonly DownloadPreset[] {
   const defaults = {
     audio_quality: "192",
+    subtitle_include_auto: true,
+    subtitle_embed: false,
+    subtitle_format: null,
+    subtitle_only: false,
     subtitles: false,
     embed_thumbnail: true,
     embed_metadata: true,
@@ -61,6 +65,10 @@ function reusable(source: DownloadOptions | DownloadPreset) {
     quality: source.quality,
     format: source.format,
     audio_quality: source.audio_quality,
+    subtitle_include_auto: source.subtitle_include_auto ?? true,
+    subtitle_embed: source.subtitle_embed ?? false,
+    subtitle_format: source.subtitle_format ?? null,
+    subtitle_only: source.subtitle_only ?? false,
     subtitles: source.subtitles,
     subtitle_langs: [...source.subtitle_langs],
     embed_thumbnail: source.embed_thumbnail && supportsThumbnailEmbed(source.format),

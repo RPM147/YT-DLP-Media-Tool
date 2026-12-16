@@ -1080,6 +1080,7 @@ mod tests {
             filesize: None,
             filesize_approx: None,
             is_playlist: false,
+            available_subtitles: vec![],
             playlist_count: None,
             formats,
             entries: vec![],

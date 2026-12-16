@@ -1,10 +1,15 @@
 import {
+  cancelAppUpdateDownload,
   checkAppUpdate,
+  downloadAppUpdate,
   getToolsStatus,
   installOrUpdateTool,
   isTauriRuntime,
+  isCancelledError,
+  launchVerifiedAppUpdate,
   parseAppError,
   type AppUpdateCheckResult,
+  type AppUpdateDownloadResult,
   type ToolInstallResult,
   type ToolKind,
   type ToolsStatusReport,
@@ -18,6 +23,17 @@ class ToolsStore {
   appUpdate = $state<AppUpdateCheckResult | null>(null);
   checkingAppUpdate = $state(false);
   appUpdateError = $state<string | null>(null);
+  downloadingAppUpdate = $state(false);
+  appUpdateProgress = $state<{
+    downloadedBytes: number;
+    totalBytes: number | null;
+    percent: number;
+    verifying: boolean;
+  } | null>(null);
+  verifiedAppUpdate = $state<AppUpdateDownloadResult | null>(null);
+  appUpdateDownloadError = $state<string | null>(null);
+  launchingAppUpdate = $state(false);
+  private updateRequest = 0;
   report = $state<ToolsStatusReport | null>(null);
   loading = $state<boolean>(false);
   installing = $state<Partial<Record<ToolKind, boolean>>>({});
@@ -46,7 +62,9 @@ class ToolsStore {
   }
 
   async checkAppUpdate(): Promise<AppUpdateCheckResult | null> {
-    if (this.checkingAppUpdate) return null;
+    if (this.checkingAppUpdate || this.downloadingAppUpdate || this.launchingAppUpdate) return null;
+    this.verifiedAppUpdate = null;
+    this.appUpdateDownloadError = null;
     this.checkingAppUpdate = true;
     this.appUpdateError = null;
     this.appUpdate = null;
@@ -59,6 +77,103 @@ class ToolsStore {
       return null;
     } finally {
       this.checkingAppUpdate = false;
+    }
+  }
+
+  private reportUpdateError(err: unknown): void {
+    const { message } = parseAppError(err);
+    this.appUpdateDownloadError = message;
+    logsStore.append("tools", "error", message);
+    toastStore.error(message);
+  }
+
+  async downloadAppUpdate(): Promise<AppUpdateDownloadResult | null> {
+    if (this.downloadingAppUpdate || this.checkingAppUpdate || this.launchingAppUpdate) return null;
+    const request = ++this.updateRequest;
+    this.downloadingAppUpdate = true;
+    this.verifiedAppUpdate = null;
+    this.appUpdateDownloadError = null;
+    this.appUpdateProgress = { downloadedBytes: 0, totalBytes: null, percent: 0, verifying: false };
+    logsStore.append("tools", "info", t("tools.downloadingUpdate"));
+    // Both the channel and the command can deliver the same terminal result.
+    let finished = false;
+    const finish = (result: AppUpdateDownloadResult | null, err?: unknown) => {
+      if (finished || request !== this.updateRequest) return;
+      finished = true;
+      this.appUpdateProgress = null;
+      if (result && this.appUpdate && result.version !== this.appUpdate.latest_version) {
+        this.reportUpdateError(new Error(t("tools.releaseChanged")));
+      } else if (result) {
+        this.verifiedAppUpdate = result;
+        const message = t("tools.updateVerified", { version: result.version });
+        logsStore.append("tools", "success", message);
+        toastStore.success(message);
+      } else if (isCancelledError(err)) {
+        const message = t("tools.updateCancelled");
+        logsStore.append("tools", "info", message);
+        toastStore.info(message);
+      } else {
+        this.reportUpdateError(err);
+      }
+    };
+    try {
+      const result = await downloadAppUpdate((event) => {
+        if (finished || request !== this.updateRequest) return;
+        switch (event.event) {
+          case "started":
+            this.appUpdateProgress = { downloadedBytes: 0, totalBytes: event.total_bytes, percent: 0, verifying: false };
+            break;
+          case "progress":
+            this.appUpdateProgress = {
+              downloadedBytes: event.downloaded_bytes, totalBytes: event.total_bytes,
+              percent: event.percent, verifying: false,
+            };
+            break;
+          case "verifying":
+            if (this.appUpdateProgress) this.appUpdateProgress.verifying = true;
+            logsStore.append("tools", "info", t("tools.verifyingUpdate"));
+            break;
+          case "verified":
+            finish(event.result);
+            break;
+          case "cancelled":
+            finish(null, { code: "CANCELLED", message: t("tools.updateCancelled") });
+            break;
+          case "error":
+            finish(null, event);
+        }
+      });
+      finish(result);
+      return request === this.updateRequest ? this.verifiedAppUpdate : null;
+    } catch (err) {
+      finish(null, err);
+      return null;
+    } finally {
+      if (request === this.updateRequest) this.downloadingAppUpdate = false;
+    }
+  }
+
+  async cancelAppUpdateDownload(): Promise<boolean> {
+    if (!this.downloadingAppUpdate) return false;
+    try {
+      return await cancelAppUpdateDownload();
+    } catch (err) {
+      this.reportUpdateError(err);
+      return false;
+    }
+  }
+
+  async launchVerifiedAppUpdate(): Promise<void> {
+    if (this.launchingAppUpdate || this.downloadingAppUpdate || !this.verifiedAppUpdate ||
+        !this.appUpdate?.update_available || this.verifiedAppUpdate.version !== this.appUpdate.latest_version) return;
+    this.launchingAppUpdate = true;
+    this.appUpdateDownloadError = null;
+    try {
+      await launchVerifiedAppUpdate();
+    } catch (err) {
+      this.reportUpdateError(err);
+    } finally {
+      this.launchingAppUpdate = false;
     }
   }
 
@@ -147,6 +262,12 @@ class ToolsStore {
   }
 
   reset(): void {
+    this.updateRequest++;
+    this.downloadingAppUpdate = false;
+    this.appUpdateProgress = null;
+    this.verifiedAppUpdate = null;
+    this.appUpdateDownloadError = null;
+    this.launchingAppUpdate = false;
     this.appUpdate = null;
     this.appUpdateError = null;
     this.checkingAppUpdate = false;

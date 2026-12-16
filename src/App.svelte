@@ -6,6 +6,7 @@
     listenNativeFileDrop,
     parseAppError,
   } from "./lib/api";
+  import ClipboardBanner from "./lib/components/ClipboardBanner.svelte";
   import CookieLockedModal from "./lib/components/CookieLockedModal.svelte";
   import CookieModal from "./lib/components/CookieModal.svelte";
   import Icon from "./lib/components/Icon.svelte";
@@ -17,6 +18,7 @@
   import ToolStatusBanner from "./lib/components/ToolStatusBanner.svelte";
   import { t } from "./lib/i18n/index.svelte";
   import {
+    clipboardStore,
     downloadsStore,
     historyStore,
     logsStore,
@@ -177,6 +179,7 @@
           toolsStore.refresh(),
           uiStore.refreshBrowserProfiles(),
           queueStore.init(),
+          clipboardStore.init(),
           transcriptsStore.init(),
           historyStore.refresh(),
         ]);
@@ -201,6 +204,7 @@
           logsStore.append("app", "warn", `File drop listener unavailable: ${parseAppError(err).message}`);
         }
       } else {
+        await clipboardStore.init();
         logsStore.append("app", "info", t("app.browserPreviewNotice"));
       }
     };
@@ -232,6 +236,7 @@
   <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
     <!-- Missing External Tools Banner -->
     <ToolStatusBanner />
+    <ClipboardBanner />
 
     <!-- Subtle Browser Preview Banner when running outside Tauri -->
     {#if !uiStore.isTauri && settingsStore.loaded}

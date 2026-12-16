@@ -48,6 +48,7 @@ pub enum ParsedOutputLine {
     Progress(ProgressSnapshot),
     PostProcess(PostProcessSnapshot),
     CompletedItem(CompletionRecord),
+    SubtitleFile(String),
     Destination(String),
     ArchiveSkipped(String),
     Other,
@@ -98,6 +99,14 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedOutputLine {
         && let Some(record) = parse_completion_record(rest)
     {
         return ParsedOutputLine::CompletedItem(record);
+    }
+
+    if let Some(path) = trimmed
+        .strip_prefix("[info] Writing video subtitles to:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ParsedOutputLine::SubtitleFile(path.to_owned());
     }
 
     if let Some(snapshot) = parse_fallback_postprocess(trimmed) {
@@ -660,6 +669,18 @@ fn parse_fallback_download_progress(trimmed: &str) -> Option<ProgressSnapshot> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recognizes_only_nonempty_subtitle_paths() {
+        assert_eq!(
+            parse_ytdlp_line(" [info] Writing video subtitles to:  File name.en.vtt  "),
+            ParsedOutputLine::SubtitleFile("File name.en.vtt".into())
+        );
+        assert_eq!(
+            parse_ytdlp_line("[info] Writing video subtitles to:   "),
+            ParsedOutputLine::Other
+        );
+    }
+
     #[test]
     fn recognizes_archive_skips_case_insensitively() {
         let msg = "[download] abc HAS ALREADY BEEN RECORDED in the archive";

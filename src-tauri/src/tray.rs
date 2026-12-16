@@ -181,6 +181,22 @@ pub fn format_post_queue_countdown_notification(
     (title.into(), body)
 }
 
+pub fn format_clipboard_detected_notification(
+    language: AppLanguage,
+    host: &str,
+) -> (String, String) {
+    match language {
+        AppLanguage::En => (
+            "Media link copied".into(),
+            format!("Open the app to download from {host}."),
+        ),
+        AppLanguage::Tr => (
+            "Medya bağlantısı kopyalandı".into(),
+            format!("{host} üzerinden indirmek için uygulamayı açın."),
+        ),
+    }
+}
+
 pub fn format_queue_completion_notification(
     language: AppLanguage,
     completed_count: usize,
@@ -306,6 +322,9 @@ pub fn format_transcript_queue_notification(
 /// and system tray menu label synchronization) so backend queue logic can be tested
 /// deterministically without a live desktop shell.
 pub trait OsIntegrationSink: Send + Sync {
+    fn is_main_window_visible(&self) -> bool {
+        true
+    }
     fn open_output_folder(&self, _path: &std::path::Path) {}
     fn request_quit(&self) {}
     fn request_system_sleep(&self) -> AppResult<()> {
@@ -372,6 +391,14 @@ impl<R: Runtime> TauriOsSink<R> {
 }
 
 impl<R: Runtime> OsIntegrationSink for TauriOsSink<R> {
+    fn is_main_window_visible(&self) -> bool {
+        self.app
+            .get_webview_window(MAIN_WINDOW_LABEL)
+            .is_some_and(|window| {
+                window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false)
+            })
+    }
+
     fn open_output_folder(&self, path: &std::path::Path) {
         if let Ok(target) = dunce::canonicalize(path)
             && target.metadata().is_ok_and(|metadata| metadata.is_dir())

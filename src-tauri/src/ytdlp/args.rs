@@ -4,7 +4,8 @@ use crate::error::{AppError, AppResult};
 use crate::ytdlp::cookies::normalize_browser_name;
 use crate::ytdlp::models::{
     CookieSource, DEFAULT_OUTPUT_TEMPLATE, DownloadOptions, SPONSORBLOCK_CATEGORIES,
-    SponsorBlockMode, THUMBNAIL_EMBED_SUPPORTED, VALID_AUDIO_CODECS, VIDEO_FORMATS,
+    SUBTITLE_EMBED_SUPPORTED, SUBTITLE_FORMATS, SponsorBlockMode, THUMBNAIL_EMBED_SUPPORTED,
+    VALID_AUDIO_CODECS, VIDEO_FORMATS,
 };
 
 const MAX_SECTION_SECONDS: f64 = 31_536_000.0; // 365 days; prevents u64 millisecond overflow
@@ -107,6 +108,16 @@ pub fn validate_output_template(raw: &str) -> AppResult<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+pub fn validate_subtitle_format(raw: Option<&str>) -> AppResult<Option<String>> {
+    let raw = raw.unwrap_or_default();
+    let fmt = raw.trim().to_ascii_lowercase();
+    if contains_control_chars(raw) || (!fmt.is_empty() && !SUBTITLE_FORMATS.contains(&fmt.as_str()))
+    {
+        return Err(AppError::Validation("Unsupported subtitle format".into()));
+    }
+    Ok((!fmt.is_empty()).then_some(fmt))
 }
 
 pub fn validate_rate_limit(raw: Option<&str>) -> AppResult<Option<String>> {
@@ -701,28 +712,37 @@ pub fn build_download_args(
     let is_audio = options.quality.trim().eq_ignore_ascii_case("audio only");
     let effective_fmt = effective_output_format(&options.quality, &options.format);
 
-    let format_selector = match validate_custom_format_selector(options.custom_format.as_deref())? {
-        Some(selector) if is_audio && selector.contains('+') => {
-            return Err(AppError::Validation(
-                "Audio-only downloads require one format ID".into(),
-            ));
-        }
-        Some(selector) => selector,
-        None => build_format_selector(&options.quality, &effective_fmt),
-    };
-    let can_embed_thumbnail =
-        options.embed_thumbnail && THUMBNAIL_EMBED_SUPPORTED.contains(&effective_fmt.as_str());
-    let concurrent_fragments = options.concurrent_fragments.clamp(1, 32);
-
-    let mut args = vec![
-        "-f".to_string(),
-        format_selector,
+    let subtitle_format = validate_subtitle_format(options.subtitle_format.as_deref())?;
+    let mut args = Vec::new();
+    if options.subtitle_only {
+        args.push("--skip-download".into());
+    } else {
+        let format_selector =
+            match validate_custom_format_selector(options.custom_format.as_deref())? {
+                Some(selector) if is_audio && selector.contains('+') => {
+                    return Err(AppError::Validation(
+                        "Audio-only downloads require one format ID".into(),
+                    ));
+                }
+                Some(selector) => selector,
+                None => build_format_selector(&options.quality, &effective_fmt),
+            };
+        push_flag_value(&mut args, "-f", format_selector);
+    }
+    args.extend([
         "--paths".to_string(),
         format!("home:{output_dir}"),
         "-o".to_string(),
         output_template,
-        "--concurrent-fragments".to_string(),
-        concurrent_fragments.to_string(),
+    ]);
+    if !options.subtitle_only {
+        push_flag_value(
+            &mut args,
+            "--concurrent-fragments",
+            options.concurrent_fragments.clamp(1, 32).to_string(),
+        );
+    }
+    args.extend([
         "--newline".to_string(),
         "--progress".to_string(),
         "--no-quiet".to_string(),
@@ -730,13 +750,17 @@ pub fn build_download_args(
         "--no-warnings".to_string(),
         "--color".to_string(),
         "never".to_string(),
-        "--progress-template".to_string(),
-        DOWNLOAD_PROGRESS_TEMPLATE.to_string(),
-        "--progress-template".to_string(),
-        POSTPROCESS_PROGRESS_TEMPLATE.to_string(),
-        "--print".to_string(),
-        DONE_PRINT_TEMPLATE.to_string(),
-    ];
+    ]);
+    if !options.subtitle_only {
+        args.extend([
+            "--progress-template".to_string(),
+            DOWNLOAD_PROGRESS_TEMPLATE.to_string(),
+            "--progress-template".to_string(),
+            POSTPROCESS_PROGRESS_TEMPLATE.to_string(),
+            "--print".to_string(),
+            DONE_PRINT_TEMPLATE.to_string(),
+        ]);
+    }
 
     append_runtime_args(&mut args, runtime);
 
@@ -755,7 +779,7 @@ pub fn build_download_args(
     if let Some(proxy) = validate_proxy_url(options.proxy_url.as_deref())? {
         push_flag_value(&mut args, "--proxy", proxy);
     }
-    if options.embed_chapters {
+    if !options.subtitle_only && options.embed_chapters {
         args.push("--embed-chapters".into());
     }
     let sponsorblock_flag = match options.sponsorblock_mode {
@@ -763,7 +787,9 @@ pub fn build_download_args(
         SponsorBlockMode::Mark => Some("--sponsorblock-mark"),
         SponsorBlockMode::Remove => Some("--sponsorblock-remove"),
     };
-    if let Some(flag) = sponsorblock_flag {
+    if !options.subtitle_only
+        && let Some(flag) = sponsorblock_flag
+    {
         let categories = validate_sponsorblock_categories(&options.sponsorblock_categories)?;
         if categories.is_empty() {
             return Err(AppError::Validation(
@@ -779,27 +805,30 @@ pub fn build_download_args(
         push_flag_value(&mut args, "--playlist-items", items);
     }
 
-    if is_audio {
-        let aq = normalize_audio_quality(&options.audio_quality)?;
-        args.push("-x".to_string());
-        args.push("--audio-format".to_string());
-        args.push(effective_fmt);
-        args.push("--audio-quality".to_string());
-        args.push(aq);
-    } else {
-        args.push("--merge-output-format".to_string());
-        args.push(effective_fmt);
-    }
+    if !options.subtitle_only {
+        let can_embed_thumbnail =
+            options.embed_thumbnail && THUMBNAIL_EMBED_SUPPORTED.contains(&effective_fmt.as_str());
+        if is_audio {
+            let aq = normalize_audio_quality(&options.audio_quality)?;
+            args.push("-x".to_string());
+            args.push("--audio-format".to_string());
+            args.push(effective_fmt.clone());
+            args.push("--audio-quality".to_string());
+            args.push(aq);
+        } else {
+            args.push("--merge-output-format".to_string());
+            args.push(effective_fmt.clone());
+        }
 
-    if can_embed_thumbnail {
-        args.push("--embed-thumbnail".to_string());
-    }
+        if can_embed_thumbnail {
+            args.push("--embed-thumbnail".to_string());
+        }
 
-    if options.embed_metadata || (!is_audio && can_embed_thumbnail) {
-        args.push("--embed-metadata".to_string());
+        if options.embed_metadata || (!is_audio && can_embed_thumbnail) {
+            args.push("--embed-metadata".to_string());
+        }
     }
-
-    if options.subtitles {
+    if options.subtitles || options.subtitle_only {
         let mut langs = Vec::new();
         for raw_lang in &options.subtitle_langs {
             let trimmed = raw_lang.trim();
@@ -819,16 +848,29 @@ pub fn build_download_args(
             langs.join(",")
         };
         args.push("--write-subs".to_string());
-        args.push("--write-auto-subs".to_string());
+        if options.subtitle_include_auto {
+            args.push("--write-auto-subs".to_string());
+        }
         push_flag_value(&mut args, "--sub-langs", joined_langs);
+        if let Some(fmt) = subtitle_format {
+            push_flag_value(&mut args, "--convert-subs", fmt);
+        }
+        if !options.subtitle_only
+            && options.subtitle_embed
+            && !is_audio
+            && SUBTITLE_EMBED_SUPPORTED.contains(&effective_fmt.as_str())
+        {
+            args.push("--embed-subs".into());
+        }
     }
 
     if options.write_description {
         args.push("--write-description".to_string());
     }
 
-    if let Some(section) =
-        build_download_section(options.start_time.as_deref(), options.end_time.as_deref())?
+    if !options.subtitle_only
+        && let Some(section) =
+            build_download_section(options.start_time.as_deref(), options.end_time.as_deref())?
     {
         args.push("--download-sections".to_string());
         args.push(section);
@@ -859,6 +901,91 @@ mod tests {
             output_dir: "C:/Downloads".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn subtitle_flags_are_independent_of_media_processing() {
+        for raw in [None, Some("  ")] {
+            assert_eq!(validate_subtitle_format(raw).unwrap(), None);
+        }
+        for fmt in SUBTITLE_FORMATS {
+            assert_eq!(
+                validate_subtitle_format(Some(&fmt.to_uppercase()))
+                    .unwrap()
+                    .as_deref(),
+                Some(*fmt)
+            );
+        }
+        for raw in ["ttml", "srt\n", "\t", "--exec"] {
+            assert!(validate_subtitle_format(Some(raw)).is_err());
+        }
+        let mut opts = base_download_options();
+        opts.subtitle_format = Some(" SRT ".into());
+        opts.subtitle_embed = true;
+        opts.subtitle_only = true;
+        opts.quality = "Audio Only".into();
+        opts.embed_thumbnail = true;
+        opts.embed_chapters = true;
+        opts.write_description = true;
+        opts.sponsorblock_mode = SponsorBlockMode::Remove;
+        opts.start_time = Some("3".into());
+        opts.rate_limit = Some("1M".into());
+        opts.playlist_items = Some("1-2".into());
+        let runtime = YtDlpRuntimePaths::default();
+        let args = build_download_args(&opts, &runtime).unwrap();
+        assert_eq!(
+            args,
+            [
+                "--skip-download",
+                "--paths",
+                "home:C:/Downloads",
+                "-o",
+                DEFAULT_OUTPUT_TEMPLATE,
+                "--newline",
+                "--progress",
+                "--no-quiet",
+                "--no-simulate",
+                "--no-warnings",
+                "--color",
+                "never",
+                "--limit-rate",
+                "1M",
+                "--playlist-items",
+                "1-2",
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-langs",
+                "en,tr",
+                "--convert-subs",
+                "srt",
+                "--write-description",
+                "--",
+                &opts.url
+            ]
+        );
+        opts.subtitle_only = false;
+        opts.subtitles = true;
+        opts.subtitle_include_auto = false;
+        for quality in ["Audio Only", "720p"] {
+            opts.quality = quality.into();
+            for fmt in SUBTITLE_EMBED_SUPPORTED {
+                opts.format = fmt.to_string();
+                let args = build_download_args(&opts, &runtime).unwrap();
+                assert!(args.iter().any(|s| s == "--write-subs"));
+                assert!(!args.iter().any(|s| s == "--write-auto-subs"));
+                assert!(has_pair(&args, "--convert-subs", "srt"));
+                assert_eq!(args.iter().any(|s| s == "--embed-subs"), quality == "720p");
+            }
+        }
+        opts.subtitles = false;
+        assert!(
+            !build_download_args(&opts, &runtime)
+                .unwrap()
+                .iter()
+                .any(|s| s.ends_with("-subs"))
+        );
+        opts.subtitle_format = Some("bad".into());
+        assert!(build_download_args(&opts, &runtime).is_err());
     }
 
     #[test]

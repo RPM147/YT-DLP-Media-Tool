@@ -29,6 +29,13 @@ pub enum SponsorBlockMode {
     Remove,
 }
 
+pub const SUBTITLE_FORMATS: &[&str] = &["srt", "vtt", "ass", "lrc"];
+pub const SUBTITLE_EMBED_SUPPORTED: &[&str] = &["mp4", "mkv", "webm"];
+
+pub(crate) fn default_subtitle_include_auto() -> bool {
+    true
+}
+
 pub const AUDIO_FORMATS: &[&str] = &["mp3", "aac", "flac", "wav", "opus", "m4a"];
 pub const VIDEO_FORMATS: &[&str] = &["mp4", "webm", "mkv"];
 pub const AUDIO_QUALITIES: &[&str] = &["best", "320", "256", "192", "128", "96"];
@@ -136,6 +143,16 @@ pub struct PlaylistEntry {
     pub upload_date: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleTrackInfo {
+    pub lang: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub is_auto: bool,
+    #[serde(default)]
+    pub formats: Vec<String>,
+}
+
 /// Extracted metadata for a single media item or playlist.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoInfo {
@@ -172,6 +189,8 @@ pub struct VideoInfo {
     #[serde(default)]
     pub formats: Vec<FormatOption>,
     #[serde(default)]
+    pub available_subtitles: Vec<SubtitleTrackInfo>,
+    #[serde(default)]
     pub entries: Vec<PlaylistEntry>,
 }
 
@@ -205,6 +224,14 @@ pub struct DownloadOptions {
     pub format: String,
     pub output_dir: String,
     pub subtitles: bool,
+    #[serde(default = "default_subtitle_include_auto")]
+    pub subtitle_include_auto: bool,
+    #[serde(default)]
+    pub subtitle_embed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_format: Option<String>,
+    #[serde(default)]
+    pub subtitle_only: bool,
     pub subtitle_langs: Vec<String>,
     pub audio_quality: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +266,10 @@ impl Default for DownloadOptions {
             quality: "Best Quality".to_string(),
             format: "mp4".to_string(),
             output_dir: String::new(),
+            subtitle_include_auto: default_subtitle_include_auto(),
+            subtitle_embed: false,
+            subtitle_format: None,
+            subtitle_only: false,
             subtitles: false,
             subtitle_langs: vec!["en".to_string(), "tr".to_string()],
             audio_quality: "192".to_string(),

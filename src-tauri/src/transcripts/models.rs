@@ -684,3 +684,24 @@ pub struct TranscriptDirectorySearchResult {
     pub total_matches: usize,
     pub hits: Vec<TranscriptDirectorySearchHit>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranscriptMergeExportRequest {
+    pub root_dir: String,
+    pub output_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub strip_timestamps: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranscriptMergeExportResult {
+    pub path: String,
+    pub video_count: usize,
+    pub total_words: usize,
+    pub estimated_tokens: usize,
+    pub skipped_duplicates: usize,
+}

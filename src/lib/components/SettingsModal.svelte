@@ -5,6 +5,7 @@
     AUDIO_FORMATS,
     AUDIO_QUALITIES,
     CATPPUCCIN_ACCENT_PRESETS,
+    SUBTITLE_FORMATS,
     TRANSCRIPT_OUTPUT_FORMATS,
     VIDEO_FORMATS,
     VIDEO_QUALITIES,
@@ -24,6 +25,7 @@
   import { t, type TranslationKey } from "../i18n/index.svelte";
   import {
     applyThemeToDocument,
+    clipboardStore,
     downloadsStore,
     queueStore,
     settingsStore,
@@ -33,7 +35,7 @@
     uiStore,
     type SettingsTabId,
   } from "../stores";
-  import { isAudioFormat } from "../utils/format";
+  import { formatBytes, isAudioFormat } from "../utils/format";
   import AdvancedDownloadControls from "./AdvancedDownloadControls.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
 
@@ -50,6 +52,31 @@
     !== (settingsStore.data.download_archive_path ?? null));
   let clearDisabled = $derived(pathChanged || !archive?.exists || clearing || settingsStore.saving
     || downloadsStore.isActive || queueStore.summary.downloading > 0);
+
+  let confirmingInstall = $state(false);
+  let activeWork = $derived(downloadsStore.isActive || queueStore.summary.downloading > 0 ||
+    transcriptsStore.runningSingle || transcriptsStore.summary.running);
+  let verified = $derived(toolsStore.verifiedAppUpdate?.version === toolsStore.appUpdate?.latest_version
+    ? toolsStore.verifiedAppUpdate : null);
+
+  $effect(() => {
+    if (!open || activeTab !== "tools" || !verified || !activeWork) confirmingInstall = false;
+  });
+
+  function launchInstaller() {
+    if (activeWork && !confirmingInstall) {
+      confirmingInstall = true;
+      return;
+    }
+    confirmingInstall = false;
+    void toolsStore.launchVerifiedAppUpdate();
+  }
+
+  function installerFolder(path: string) {
+    const separator = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+    if (separator < 0 || separator === path.length - 1) return "";
+    return path.slice(0, separator === 0 || path[separator - 1] === ":" ? separator + 1 : separator);
+  }
 
   $effect(() => {
     if (!open || activeTab !== "advanced") return;
@@ -177,6 +204,7 @@
     }
     const saved = await settingsStore.save(draft);
     if (saved) {
+      clipboardStore.handleEvent({ event: "status_changed", enabled: saved.clipboard_watcher_enabled });
       uiStore.applySettingsDefaults(saved);
       downloadsStore.applySettingsDefaults(saved);
       transcriptsStore.applySettingsDefaults(saved);
@@ -462,6 +490,14 @@
             <!-- Desktop Integration -->
             <div class="panel-inset space-y-3 p-4">
               <label class="flex cursor-pointer items-start gap-3">
+                <input type="checkbox" bind:checked={draft.clipboard_watcher_enabled}
+                  class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+                <span>
+                  <span class="block text-xs font-semibold">{t("clipboard.title")}</span>
+                  <span class="block text-[11px]" style="color: var(--text-muted);">{t("clipboard.privacy")}</span>
+                </span>
+              </label>
+              <label class="flex cursor-pointer items-start gap-3">
                 <input
                   type="checkbox"
                   bind:checked={draft.minimize_to_tray}
@@ -632,6 +668,29 @@
                   <span>{t("options.writeDescription")}</span>
                 </label>
               </div>
+              <div class="space-y-2.5 border-t pt-3 text-xs" style="border-color: var(--surface-0);">
+                <h3 class="font-semibold">{t("settings.subtitleDefaults")}</h3>
+                <div class="flex flex-wrap items-center gap-4">
+                  <label class="flex items-center gap-2">
+                    {t("options.subtitleFormat")}
+                    <select class="input-field px-2 py-1.5" value={draft.subtitle_format ?? ""}
+                      onchange={(e) => (draft.subtitle_format = e.currentTarget.value || null)}>
+                      <option value="">{t("options.original")}</option>
+                      {#each SUBTITLE_FORMATS as fmt (fmt)}
+                        <option value={fmt}>{fmt.toUpperCase()}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" bind:checked={draft.subtitle_include_auto} class="h-4 w-4 accent-[var(--accent)]" />
+                    {t("options.includeAuto")}
+                  </label>
+                  <label class="flex cursor-pointer items-center gap-2">
+                    <input type="checkbox" bind:checked={draft.subtitle_embed} class="h-4 w-4 accent-[var(--accent)]" />
+                    {t("options.embedSubs")}
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
         {:else if activeTab === "transcripts"}
@@ -756,7 +815,7 @@
                   type="button"
                   class="btn-primary flex items-center gap-1.5 px-3 py-2"
                   onclick={() => void toolsStore.checkAppUpdate()}
-                  disabled={toolsStore.checkingAppUpdate}
+                  disabled={toolsStore.checkingAppUpdate || toolsStore.downloadingAppUpdate || toolsStore.launchingAppUpdate}
                 >
                   <Icon name="refresh" size={13} />
                   {toolsStore.checkingAppUpdate ? t("tools.checkingAppUpdate") : t("tools.checkAppUpdate")}
@@ -767,7 +826,15 @@
                   {toolsStore.appUpdateError}
                 </p>
               {:else if update?.update_available}
+                {@const progress = toolsStore.appUpdateProgress}
                 <div class="flex flex-wrap gap-2">
+                  <button type="button" class="btn-primary flex items-center gap-1.5 px-3 py-1.5"
+                    disabled={!update.installer_url || (!update.checksum_url && !update.installer_sha256) ||
+                      toolsStore.downloadingAppUpdate || toolsStore.launchingAppUpdate}
+                    onclick={() => void toolsStore.downloadAppUpdate()}>
+                    <Icon name="shield" size={14} />
+                    {t("tools.downloadVerify")}
+                  </button>
                   {#each [
                     { label: t("tools.releasePage"), url: update.release_url },
                     { label: t("tools.downloadInstaller"), url: update.installer_url },
@@ -785,7 +852,65 @@
                     {/if}
                   {/each}
                 </div>
-                {#if update.installer_sha256}
+                {#if toolsStore.downloadingAppUpdate && progress}
+                  <div class="flex items-center gap-3">
+                    <div class="min-w-0 flex-1 space-y-1.5 tabular-nums" role="status">
+                      {#if progress.verifying}
+                        {t("tools.verifyingUpdate")}
+                      {:else}
+                        <div class="flex items-center justify-between gap-2">
+                          <span>{t("tools.downloadingUpdate")} {#if progress.totalBytes}{Math.round(progress.percent)}%{/if}</span>
+                          <span>{formatBytes(progress.downloadedBytes)}{progress.totalBytes !== null ? " / " + formatBytes(progress.totalBytes) : ""}</span>
+                        </div>
+                        <progress class="h-2 w-full accent-[var(--accent)]" max="100" value={progress.totalBytes ? progress.percent : undefined}
+                          aria-label={t("tools.downloadingUpdate")}></progress>
+                      {/if}
+                    </div>
+                    <button type="button" class="btn-secondary px-3 py-1.5" onclick={() => void toolsStore.cancelAppUpdateDownload()}>
+                      {t("common.cancel")}
+                    </button>
+                  </div>
+                {/if}
+                {#if toolsStore.appUpdateDownloadError}
+                  <p class="rounded-lg bg-red-500/10 p-2 break-words" style="color: var(--red);" role="alert">
+                    {toolsStore.appUpdateDownloadError}
+                  </p>
+                {/if}
+                {#if verified}
+                  {@const installer = verified}
+                  {@const folder = installerFolder(installer.path)}
+                  <div class="space-y-2 rounded-lg border p-3"
+                    style="border-color: rgba(var(--green-rgb), .4); background: rgba(var(--green-rgb), .08);">
+                    <div class="flex items-center gap-1.5 font-semibold" style="color: var(--green);">
+                      <Icon name="check" size={14} />
+                      {t("tools.updateVerified", { version: installer.version })}
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <code class="select-all break-all text-[11px]">{installer.sha256}</code>
+                      <button type="button" class="btn-ghost shrink-0 p-1" aria-label={t("common.copy")}
+                        onclick={() => void copyDigest(installer.sha256)}><Icon name="copy" size={14} /></button>
+                    </div>
+                    <p class="select-text break-all font-mono text-[11px]">{installer.path}</p>
+                    {#if confirmingInstall}
+                      <p class="rounded-lg bg-red-500/10 p-2" style="color: var(--red);" role="alert">
+                        {t("tools.activeJobsWarning")}
+                      </p>
+                    {/if}
+                    <div class="flex flex-wrap items-center gap-2">
+                      <button type="button" class="btn-secondary px-3 py-1.5" disabled={!folder}
+                        onclick={() => void uiStore.openPath(folder)}>{t("common.openFolder")}</button>
+                      <button type="button" class="btn-primary px-3 py-1.5" onclick={launchInstaller}
+                        disabled={toolsStore.launchingAppUpdate || toolsStore.downloadingAppUpdate}>
+                        {confirmingInstall ? t("tools.confirmInstall") : t("tools.launchInstaller")}
+                      </button>
+                      {#if confirmingInstall}
+                        <button type="button" class="btn-ghost px-3 py-1.5" onclick={() => (confirmingInstall = false)}>
+                          {t("common.cancel")}
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {:else if update.installer_sha256}
                   <div class="flex items-center gap-2" style="color: var(--text-secondary);">
                     <span>SHA256</span>
                     <code class="select-all break-all text-[11px]">{update.installer_sha256}</code>

@@ -15,6 +15,7 @@ import {
 import { setLanguage } from "../i18n/index.svelte";
 import {
   applyThemeToDocument,
+  clipboardStore,
   downloadsStore,
   historyStore,
   logsStore,
@@ -25,6 +26,8 @@ import {
   transcriptsStore,
   uiStore,
 } from "../stores";
+import ClipboardBanner from "./ClipboardBanner.svelte";
+import Sidebar from "./Sidebar.svelte";
 import CookieLockedModal from "./CookieLockedModal.svelte";
 import CookieModal from "./CookieModal.svelte";
 import OptionsCard from "./OptionsCard.svelte";
@@ -37,6 +40,7 @@ import SpeedGraph from "./SpeedGraph.svelte";
 import ToolStatusBanner from "./ToolStatusBanner.svelte";
 
 function resetAll() {
+  clipboardStore.reset();
   downloadsStore.reset();
   queueStore.reset();
   transcriptsStore.reset();
@@ -65,6 +69,193 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   afterEach(() => {
     resetAll();
+  });
+
+  it("ClipboardBanner loads, queues without a stream override, and dismisses detected links", async () => {
+    const fetch = vi.spyOn(downloadsStore, "fetchInfo").mockResolvedValue(null);
+    const add = vi.spyOn(queueStore, "addItem").mockResolvedValue(null);
+    const comp = mount(ClipboardBanner, { target: document.body });
+    const url = "https://youtu.be/test";
+    const detect = () => {
+      clipboardStore.handleEvent({ event: "media_url_detected", url, host: "youtu.be" });
+      flushSync();
+    };
+    uiStore.navigate("queue");
+    detect();
+    expect(document.querySelector("[title]")?.getAttribute("title")).toBe(url);
+    findButton("Load in Download").click();
+    expect(uiStore.activePage).toBe("download");
+    expect(fetch).toHaveBeenCalledWith(url);
+    expect(clipboardStore.detectedUrl).toBeNull();
+    downloadsStore.options.custom_format = "18";
+    detect();
+    findButton("Add to Queue").click();
+    expect(add).toHaveBeenCalledWith({ url, options: expect.objectContaining({ url, custom_format: null }) });
+    expect(clipboardStore.detectedHost).toBeNull();
+    detect();
+    document.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click();
+    flushSync();
+    expect(document.querySelector("button")).toBeNull();
+    expect(add).toHaveBeenCalledTimes(1);
+    fetch.mockRestore();
+    add.mockRestore();
+    await unmount(comp);
+  });
+
+  it("SettingsModal opts into clipboard watching on save, applies subtitle defaults and allows one-click opt-out", async () => {
+    uiStore.openSettings("general");
+    const comp = mount(SettingsModal, { target: document.body });
+    const sidebar = mount(Sidebar, { target: document.body });
+    flushSync();
+    const checkbox = (name: string) => Array.from(document.querySelectorAll("label"))
+      .find((label) => label.textContent?.includes(name))!.querySelector("input")!;
+    expect(document.body.textContent).toContain("never logs or saves clipboard contents");
+    checkbox("Watch the clipboard").click();
+    expect(settingsStore.data.clipboard_watcher_enabled).toBe(false);
+    findButton("Advanced").click();
+    flushSync();
+    checkbox("Include auto-generated captions").click();
+    checkbox("Embed into video").click();
+    const format = document.querySelector('option[value="ass"]')!.closest("select")!;
+    format.value = "ass";
+    format.dispatchEvent(new Event("change", { bubbles: true }));
+    findButton("Save").click();
+    await vi.waitFor(() => expect(uiStore.settingsOpen).toBe(false));
+    expect(downloadsStore.options).toMatchObject({ subtitle_format: "ass", subtitle_include_auto: false, subtitle_embed: true });
+    expect(settingsStore.data.clipboard_watcher_enabled).toBe(true);
+    findButton("Clipboard Watch · ON").click();
+    await vi.waitFor(() => expect(settingsStore.data.clipboard_watcher_enabled).toBe(false));
+    await unmount(sidebar);
+    await unmount(comp);
+  });
+
+  it("OptionsCard filters detected languages, synchronizes CSV and locks media controls in subtitles-only mode", async () => {
+    const options = downloadsStore.options;
+    options.subtitle_include_auto = false;
+    options.subtitle_format = "srt";
+    const availableSubtitles = ["en", "de", "fr", "es", "ko", "sv", "it", "pt", "ja"].map((lang, index) => ({
+      lang, name: index === 1 ? "German" : null, is_auto: index < 2, formats: ["vtt"],
+    }));
+    const comp = mount(OptionsCard, { target: document.body, props: { options, availableSubtitles } });
+    flushSync();
+    const checkbox = (name: string) => Array.from(document.querySelectorAll("label"))
+      .find((label) => label.textContent?.includes(name))!.querySelector("input")!;
+    checkbox("--skip-download").click();
+    flushSync();
+    expect(document.body.textContent).toContain("Subtitles Only · SRT");
+    expect(document.querySelector<HTMLSelectElement>("select")!.disabled).toBe(true);
+    expect(document.querySelector<HTMLInputElement>('input[placeholder="00:00"]')!.disabled).toBe(true);
+    expect(checkbox("Embed Chapters").disabled).toBe(true);
+    expect(checkbox("Embed into video").disabled).toBe(true);
+    const csv = document.querySelector<HTMLInputElement>('input[placeholder="en,tr"]')!;
+    const filter = document.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(document.body.textContent).not.toContain("German");
+    expect(document.querySelector('button[aria-pressed="true"]')?.textContent).toContain("auto");
+    checkbox("Include auto-generated captions").click();
+    filter.value = "GER";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    const chips = document.querySelectorAll<HTMLButtonElement>("button[aria-pressed]");
+    expect(chips).toHaveLength(1);
+    chips[0].click();
+    flushSync();
+    expect(csv.value).toBe("en,tr,de");
+    checkbox("Include auto-generated captions").click();
+    flushSync();
+    expect(chips[0].getAttribute("aria-pressed")).toBe("true");
+    chips[0].click();
+    flushSync();
+    expect(csv.value).toBe("en,tr");
+    expect(document.body.textContent).not.toContain("German");
+    checkbox("Subtitles").click();
+    findButton("Clear").click();
+    flushSync();
+    expect(options.subtitle_only).toBe(false);
+    expect(checkbox("Embed into video").disabled).toBe(false);
+    options.format = "mp3";
+    flushSync();
+    expect(checkbox("Embed into video").disabled).toBe(true);
+    await unmount(comp);
+  });
+
+  it("SettingsModal verifies, copies and opens the parent folder, then confirms installation during active work", async () => {
+    const result = { path: "C:\\updates\\setup.exe", version: "3.3.0", sha256: "ad".repeat(32),
+      installer_name: "setup.exe", latest_tag: "v3.3.0", size_bytes: 1024 };
+    toolsStore.report = { all_available: true, managed_bin_dir: "", tools: [] };
+    toolsStore.appUpdate = { current_version: "3.2.0", latest_version: result.version, latest_tag: result.latest_tag,
+      release_url: "https://example.org", update_available: true, installer_url: "https://example.org/setup.exe" };
+    let resolve!: (value: typeof result) => void;
+    const invoke = vi.fn().mockRejectedValueOnce(new Error("Bad digest"))
+      .mockReturnValueOnce(new Promise<typeof result>((done) => (resolve = done))).mockResolvedValue(undefined);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const openLocalPath = vi.fn();
+    const copyToClipboard = vi.fn().mockResolvedValue(true);
+    setNativeBridge({ openLocalPath, copyToClipboard });
+    uiStore.openSettings("tools");
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    const download = findButton("Download & Verify (SHA256)");
+    expect(download.disabled).toBe(true);
+    toolsStore.appUpdate.checksum_url = "https://example.org/digest";
+    flushSync();
+    download.click();
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("Bad digest"));
+    download.click();
+    const channel = invoke.mock.calls[1][1].onEvent;
+    channel.onmessage({ event: "progress", percent: 50, downloaded_bytes: 512, total_bytes: 1024 });
+    flushSync();
+    expect(download.disabled).toBe(true);
+    expect(document.body.textContent).toContain("512 B / 1.00 KiB");
+    expect(document.querySelector("progress")?.value).toBe(50);
+    channel.onmessage({ event: "verifying" });
+    flushSync();
+    expect(document.body.textContent).toContain("Verifying SHA256");
+    resolve(result);
+    await vi.waitFor(() => expect(document.body.textContent).toContain(result.path));
+    document.querySelector<HTMLButtonElement>('button[aria-label="Copy"]')!.click();
+    expect(copyToClipboard).toHaveBeenCalledWith(result.sha256);
+    findButton("Open Folder").click();
+    expect(openLocalPath).toHaveBeenCalledWith("C:\\updates");
+    downloadsStore.status = "downloading";
+    flushSync();
+    findButton("Launch Installer & Quit").click();
+    flushSync();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("will be cancelled");
+    findButton("Cancel").click();
+    flushSync();
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    findButton("Launch Installer & Quit").click();
+    flushSync();
+    findButton("Cancel Jobs & Install").click();
+    expect(invoke).toHaveBeenCalledWith("launch_verified_app_update", undefined);
+    await unmount(comp);
+  });
+
+  it.each(["queue", "single transcript", "transcript queue", "idle"])("guards installer launch for %s", async (work) => {
+    toolsStore.report = { all_available: true, managed_bin_dir: "", tools: [] };
+    toolsStore.appUpdate = { current_version: "3.2.0", latest_version: "3.3.0", latest_tag: "v3.3.0",
+      release_url: "https://example.org", update_available: true };
+    toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.3.0", sha256: "ab".repeat(32),
+      installer_name: "setup.exe", latest_tag: "v3.3.0", size_bytes: 1024 };
+    queueStore.summary.downloading = work === "queue" ? 1 : 0;
+    transcriptsStore.runningSingle = work === "single transcript";
+    transcriptsStore.summary.running = work === "transcript queue";
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.openSettings("tools");
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    expect(findButton("Open Folder").disabled).toBe(true);
+    findButton("Launch Installer & Quit").click();
+    flushSync();
+    if (work === "idle") {
+      expect(invoke).toHaveBeenCalledWith("launch_verified_app_update", undefined);
+    } else {
+      expect(invoke).not.toHaveBeenCalled();
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain("will be cancelled");
+    }
+    await unmount(comp);
   });
 
   it("PresetBar applies, saves and deletes only custom presets and locks during downloads", async () => {
@@ -109,7 +300,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it("StreamPicker filters tracks, combines selections, resets and respects audio-only mode", async () => {
     downloadsStore.videoInfo = {
-      id: "v", title: "Sample", webpage_url: "https://example.org", is_playlist: false, entries: [], duration: 10,
+      id: "v", title: "Sample", webpage_url: "https://example.org", is_playlist: false, entries: [], available_subtitles: [], duration: 10,
       formats: [
         { format_id: "137", ext: "mp4", vcodec: "avc1.2", height: 1080 },
         { format_id: "248", ext: "webm", vcodec: "vp9", height: 1080, dynamic_range: "HDR10", filesize: 1000000 },

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  subscribeClipboardEvents,
+  exportMergedTranscripts,
+  downloadAppUpdate,
+  cancelAppUpdateDownload,
+  launchVerifiedAppUpdate,
   addQueueEventListener,
   addTranscriptEventListener,
   cancelDownload,
@@ -42,6 +47,29 @@ import {
 describe("typed IPC client & single app-wide Channel subscription manager", () => {
   afterEach(() => {
     resetApiTransport();
+  });
+
+  it("keeps clipboard opt-in and sends no installer path or digest over launch IPC", async () => {
+    const settings = createDefaultSettings();
+    expect(settings).toMatchObject({ clipboard_watcher_enabled: false, subtitle_include_auto: true, subtitle_embed: false });
+    const prefs = { subtitle_format: "vtt", subtitle_embed: true, subtitle_include_auto: false };
+    expect(createDefaultDownloadOptions(prefs)).toMatchObject({ ...prefs, subtitle_only: false });
+    const invoke = vi.fn();
+    const listener = vi.fn();
+    const request = { root_dir: "archive", output_path: "merged.md", strip_timestamps: true };
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await subscribeClipboardEvents(listener);
+    await exportMergedTranscripts(request);
+    await downloadAppUpdate(listener);
+    await cancelAppUpdateDownload();
+    await launchVerifiedAppUpdate();
+    expect(invoke.mock.calls).toEqual([
+      ["subscribe_clipboard_events", { onEvent: { onmessage: listener } }],
+      ["export_merged_transcripts", { request }],
+      ["download_app_update", { onEvent: { onmessage: listener } }],
+      ["cancel_app_update_download", undefined],
+      ["launch_verified_app_update", undefined],
+    ]);
   });
 
   it("uses safe defaults and maps archive and post-queue commands", async () => {

@@ -6,6 +6,8 @@ import {
   resetApiTransport,
   setApiTransport,
   type AppSettings,
+  type AppUpdateDownloadEvent,
+  type ClipboardEvent,
   type DownloadProgressEvent,
   type EventChannelLike,
   type QueueEvent,
@@ -17,6 +19,7 @@ import {
 } from "../api";
 import { getLanguage, setLanguage, t } from "../i18n/index.svelte";
 import {
+  clipboardStore,
   downloadsStore,
   historyStore,
   logsStore,
@@ -29,6 +32,7 @@ import {
 } from "./index";
 
 function resetAllStores() {
+  clipboardStore.reset();
   downloadsStore.reset();
   queueStore.reset();
   transcriptsStore.reset();
@@ -48,6 +52,155 @@ describe("Svelte 5 Runes stores", () => {
 
   afterEach(() => {
     resetAllStores();
+  });
+
+  it("initializes clipboard watching once, clears detections and ignores a reset subscription", async () => {
+    await clipboardStore.init();
+    expect(clipboardStore.initialized).toBe(true);
+    expect(clipboardStore.enabled).toBe(false);
+    clipboardStore.reset();
+    const invoke = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(createDefaultSettings());
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await Promise.all([clipboardStore.init(), clipboardStore.init()]);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(clipboardStore.enabled).toBe(true);
+    const channel: EventChannelLike<ClipboardEvent> = invoke.mock.calls[0][1].onEvent;
+    const link = { event: "media_url_detected" as const, url: "https://youtu.be/abc", host: "youtu.be" };
+    channel.onmessage!(link);
+    expect(clipboardStore.detectedHost).toBe(link.host);
+    channel.onmessage!({ event: "status_changed", enabled: false });
+    expect(clipboardStore.detectedUrl).toBeNull();
+    channel.onmessage!({ event: "status_changed", enabled: true });
+    channel.onmessage!(link);
+    await clipboardStore.setEnabled(false);
+    expect(invoke).toHaveBeenCalledWith("save_settings", { settings: expect.objectContaining({ clipboard_watcher_enabled: false }) });
+    expect(clipboardStore.detectedHost).toBeNull();
+    expect(logsStore.formatPlainText()).not.toContain(link.url);
+    clipboardStore.reset();
+    channel.onmessage!(link);
+    expect(clipboardStore.detectedUrl).toBeNull();
+  });
+
+  it("keeps the latest clipboard status when the initial subscription response arrives late", async () => {
+    const invoke = vi.fn().mockResolvedValue(false);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const init = clipboardStore.init();
+    invoke.mock.calls[0][1].onEvent.onmessage({ event: "status_changed", enabled: true });
+    await init;
+    expect(clipboardStore.enabled).toBe(true);
+  });
+
+  it("syncs subtitle defaults and normalizes conversion and subtitle-only options", async () => {
+    const prefs = { subtitle_include_auto: false, subtitle_embed: true, subtitle_format: "vtt" };
+    downloadsStore.applySettingsDefaults({ ...createDefaultSettings(), ...prefs });
+    expect(downloadsStore.options).toMatchObject(prefs);
+    downloadsStore.options.subtitle_only = true;
+    downloadsStore.options.subtitle_format = " srt ";
+    expect(downloadsStore.buildCurrentOptions()).toMatchObject({ ...prefs, subtitle_only: true, subtitle_format: "srt" });
+    downloadsStore.options.subtitle_format = " ";
+    expect(downloadsStore.buildCurrentOptions().subtitle_format).toBeNull();
+    const invoke = vi.fn().mockResolvedValue({});
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    expect((await settingsStore.save({ ...createDefaultSettings(), ...prefs }))?.subtitle_format).toBeNull();
+  });
+
+  it("combines channel and text filters, resets missing channels and exports selected files", async () => {
+    const files = ["z", "a", "a", ""].map((channel_slug, i) => ({
+      channel_slug, path: "root/" + i, title: i === 2 ? "other" : "Sample", file_name: String(i),
+    }));
+    const result = { path: "out.md", video_count: 1, total_words: 3, estimated_tokens: 4, skipped_duplicates: 0 };
+    const invoke = vi.fn().mockResolvedValueOnce(files).mockResolvedValueOnce(result)
+      .mockResolvedValueOnce([files[0]]).mockRejectedValueOnce(new Error("Folder unavailable"));
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await transcriptsStore.loadPreviewFiles("root");
+    expect(transcriptsStore.previewChannels).toEqual(["a", "z"]);
+    transcriptsStore.previewChannelFilter = "a";
+    transcriptsStore.previewFileFilter = "sample";
+    expect(transcriptsStore.filteredPreviewFiles).toEqual([files[1]]);
+    transcriptsStore.mergeStripTimestamps = true;
+    const pending = transcriptsStore.exportMerged("out.md", { channelSlug: "a", filePaths: ["root/1"] });
+    expect(transcriptsStore.exportingMerge).toBe(true);
+    expect(await pending).toEqual(result);
+    expect(invoke).toHaveBeenCalledWith("export_merged_transcripts", { request: {
+      root_dir: "root", output_path: "out.md", channel_slug: "a", file_paths: ["root/1"], strip_timestamps: true,
+    } });
+    expect(toastStore.items[0].action?.label).toBe(t("common.openFile"));
+    await transcriptsStore.loadPreviewFiles();
+    expect(transcriptsStore.previewChannelFilter).toBe("all");
+    expect(await transcriptsStore.exportMerged("bad.md")).toBeNull();
+    expect(toastStore.items.at(-1)?.message).toBe("Folder unavailable");
+    expect(transcriptsStore.exportingMerge).toBe(false);
+  });
+
+  it("keeps the latest export selection when an older folder scan finishes late", async () => {
+    let finish!: (files: unknown[]) => void;
+    const invoke = vi.fn().mockReturnValueOnce(new Promise<unknown[]>((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce([{ path: "new/demo.md", channel_slug: "current" }]);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const oldScan = transcriptsStore.loadPreviewFiles("old");
+    await transcriptsStore.loadPreviewFiles("new");
+    finish([{ path: "old/demo.md", channel_slug: "old" }]);
+    await oldScan;
+    expect(transcriptsStore.previewChannels).toEqual(["current"]);
+    expect(transcriptsStore.filteredPreviewFiles[0].path).toBe("new/demo.md");
+  });
+
+  it("tracks verification and launches only a matching installer, clearing it on a fresh check", async () => {
+    const release = { current_version: "3.2.0", latest_version: "3.3.0", latest_tag: "v3.3.0",
+      release_url: "https://example.org", update_available: true };
+    const result = { version: "3.3.0", path: "C:/updates/setup.exe", latest_tag: release.latest_tag,
+      installer_name: "setup.exe", sha256: "ab".repeat(32), size_bytes: 100 };
+    let resolve!: (value: typeof result) => void;
+    const invoke = vi.fn().mockReturnValueOnce(new Promise<typeof result>((done) => (resolve = done)))
+      .mockRejectedValueOnce(new Error("Launch failed")).mockResolvedValueOnce(release);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    toolsStore.appUpdate = release;
+    const pending = toolsStore.downloadAppUpdate();
+    const channel: EventChannelLike<AppUpdateDownloadEvent> = invoke.mock.calls[0][1].onEvent;
+    channel.onmessage!({ event: "started", version: result.version, installer_name: result.installer_name, total_bytes: 100 });
+    channel.onmessage!({ event: "progress", downloaded_bytes: 50, total_bytes: 100, percent: 50 });
+    expect(toolsStore.appUpdateProgress).toMatchObject({ downloadedBytes: 50, percent: 50 });
+    channel.onmessage!({ event: "verifying" });
+    expect(toolsStore.appUpdateProgress?.verifying).toBe(true);
+    channel.onmessage!({ event: "verified", result });
+    resolve(result);
+    expect(await pending).toEqual(result);
+    expect(toastStore.items).toHaveLength(1);
+    expect(toolsStore.appUpdateProgress).toBeNull();
+    toolsStore.appUpdate = { ...release, latest_version: "3.4.0" };
+    await toolsStore.launchVerifiedAppUpdate();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    toolsStore.appUpdate = release;
+    const launch = toolsStore.launchVerifiedAppUpdate();
+    expect(toolsStore.launchingAppUpdate).toBe(true);
+    await launch;
+    expect(toolsStore.appUpdateDownloadError).toBe("Launch failed");
+    expect(toolsStore.launchingAppUpdate).toBe(false);
+    await toolsStore.checkAppUpdate();
+    expect(toolsStore.verifiedAppUpdate).toBeNull();
+    expect(toolsStore.appUpdateDownloadError).toBeNull();
+  });
+
+  it("cancels an update without reporting failure and reports checksum errors just once", async () => {
+    const error = { code: "CHECKSUM_MISMATCH", message: "Mismatch" };
+    let reject!: (err: unknown) => void;
+    const invoke = vi.fn().mockReturnValueOnce(new Promise((_, fail) => (reject = fail)))
+      .mockResolvedValueOnce(true).mockRejectedValueOnce(error);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const pending = toolsStore.downloadAppUpdate();
+    expect(await toolsStore.cancelAppUpdateDownload()).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cancel_app_update_download", undefined);
+    invoke.mock.calls[0][1].onEvent.onmessage({ event: "cancelled" });
+    reject({ code: "CANCELLED", message: "Cancelled" });
+    await pending;
+    expect(toolsStore.appUpdateDownloadError).toBeNull();
+    const retry = toolsStore.downloadAppUpdate();
+    invoke.mock.calls[2][1].onEvent.onmessage({ event: "error", ...error });
+    await retry;
+    expect(toolsStore.appUpdateDownloadError).toBe("Mismatch");
+    expect(toolsStore.downloadingAppUpdate).toBe(false);
+    expect(toolsStore.verifiedAppUpdate).toBeNull();
+    expect(toastStore.items.map((item) => item.variant)).toEqual(["info", "error"]);
   });
 
   it("keeps stream IDs scoped to the current URL and syncs the archive default", () => {

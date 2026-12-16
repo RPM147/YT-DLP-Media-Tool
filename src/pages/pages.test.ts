@@ -13,6 +13,7 @@ import {
 } from "../lib/api";
 import { setLanguage } from "../lib/i18n/index.svelte";
 import {
+  clipboardStore,
   downloadsStore,
   historyStore,
   logsStore,
@@ -32,6 +33,7 @@ import SearchPage from "./SearchPage.svelte";
 import TranscriptPage from "./TranscriptPage.svelte";
 
 function resetAll() {
+  clipboardStore.reset();
   downloadsStore.reset();
   queueStore.reset();
   transcriptsStore.reset();
@@ -56,6 +58,72 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
 
   afterEach(() => {
     resetAll();
+  });
+
+  it("TranscriptPage copies cleaned previews, warns about truncation and merges only filtered files", async () => {
+    const files = ["Alpha", "Beta", "Beta"].map((channel_slug, index) => ({
+      channel_slug, title: index === 2 ? "News" : "Lesson", path: "root/" + index + ".md",
+      relative_path: index + ".md", file_name: index + ".md", basename: String(index),
+      format: "md", timestamps: true, size_bytes: 42,
+    }));
+    transcriptsStore.activeTab = "preview";
+    transcriptsStore.previewRootDir = "root";
+    transcriptsStore.previewFiles = files;
+    transcriptsStore.previewResult = {
+      file: files[1], body: "[01:23] Intro", content: "---\nmeta\n---\n[01:23] Intro",
+      frontmatter: {}, line_count: 1, word_count: 2, truncated: true, matches: [], total_matches: 0,
+    };
+    const saveFile = vi.fn().mockResolvedValueOnce(null).mockResolvedValue("out.md");
+    const copyToClipboard = vi.fn().mockResolvedValue(true);
+    const openLocalPath = vi.fn();
+    setNativeBridge({ saveFile, copyToClipboard, openLocalPath });
+    const invoke = vi.fn().mockResolvedValue({ path: "out.md", video_count: 1, total_words: 1, estimated_tokens: 2 });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const comp = mount(TranscriptPage, { target: document.body });
+    flushSync();
+    const button = (text: string) => Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === text)!;
+    expect(document.body.textContent).toContain("≈ 4 tokens");
+    button("Copy for LLM").click();
+    await vi.waitFor(() => expect(toastStore.items[0]?.detail).toContain("truncated"));
+    expect(copyToClipboard).toHaveBeenCalledWith("# Lesson\n- Channel: Beta\n\nIntro");
+    const channels = document.querySelector<HTMLSelectElement>('select[aria-label="Filter by channel"]')!;
+    channels.value = "Beta";
+    channels.dispatchEvent(new Event("change", { bubbles: true }));
+    const filter = document.querySelector<HTMLInputElement>('input[placeholder="Filter files..."]')!;
+    filter.value = "zzz";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    const merge = button("Export Combined Markdown");
+    expect(merge.disabled).toBe(true);
+    filter.value = "lesson";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    Array.from(document.querySelectorAll("label")).find((l) => l.textContent?.includes("Strip timestamps"))!
+      .querySelector("input")!.click();
+    flushSync();
+    merge.click();
+    await Promise.resolve();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(saveFile).toHaveBeenCalledWith("Export Combined Markdown", [{ name: "Markdown", extensions: ["md"] }], "transcripts.md");
+    merge.click();
+    await vi.waitFor(() => expect(toastStore.items.at(-1)?.action).toBeDefined());
+    expect(invoke).toHaveBeenCalledWith("export_merged_transcripts", { request: {
+      output_path: "out.md", root_dir: "root", channel_slug: "Beta", file_paths: [files[1].path], strip_timestamps: true,
+    } });
+    toastStore.items.at(-1)?.action?.onClick();
+    expect(openLocalPath).toHaveBeenCalledWith("out.md");
+
+    transcriptsStore.activeTab = "history";
+    transcriptsStore.jobs = [{
+      id: "job", channel_name: "History", url: "https://example.org", output_dir: "other", output_format: "md",
+      processed_count: 1, skipped_count: 0, status: "done", report_path: null, index_path: null,
+      videos_json_path: null, videos_csv_path: null, created_at: "", finished_at: null,
+    }];
+    flushSync();
+    button("Merge .md").click();
+    await vi.waitFor(() => expect(invoke).toHaveBeenLastCalledWith("export_merged_transcripts", { request: {
+      output_path: "out.md", root_dir: "other", channel_slug: null, file_paths: null, strip_timestamps: true,
+    } }));
+    await unmount(comp);
   });
 
   it("TranscriptPage enforces start_index/max_videos exclusivity and aligns .md frontmatter search highlights on body", async () => {
@@ -292,7 +360,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
 
   it("DownloadPage integrates presets, stream overrides, archive skips and playlist visibility", async () => {
     downloadsStore.videoInfo = {
-      id: "test", title: "Demo", webpage_url: "https://example.org", is_playlist: false, entries: [],
+      id: "test", title: "Demo", webpage_url: "https://example.org", is_playlist: false, entries: [], available_subtitles: [],
       formats: [{ format_id: "18", ext: "mp4", vcodec: "avc1", acodec: "mp4a" }],
     };
     const comp = mount(DownloadPage, { target: document.body });
@@ -301,6 +369,13 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     button("Archive MKV")!.click();
     flushSync();
     expect(downloadsStore.options.use_download_archive).toBe(true);
+    downloadsStore.videoInfo.available_subtitles = [{ lang: "fr", name: "French", is_auto: false, formats: ["vtt"] }];
+    downloadsStore.options.subtitle_only = true;
+    flushSync();
+    expect(button("Stream & Codec Selection")).toBeUndefined();
+    expect(button("French")).toBeDefined();
+    downloadsStore.options.subtitle_only = false;
+    flushSync();
     button("Stream & Codec Selection")!.click();
     flushSync();
     button("18 · MP4")!.click();
@@ -364,6 +439,27 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     flushSync();
     expect(document.body.textContent).toContain("23s");
     expect(select.disabled).toBe(true);
+    await unmount(comp);
+  });
+
+  it("QueuePage shows only relevant subtitle badges for each card", async () => {
+    queueStore.items = [
+      { subtitle_only: true, subtitles: false }, { subtitle_only: false, subtitles: true },
+      { subtitle_only: false, subtitles: false },
+    ].map((flags, i) => ({
+      id: String(i), title: "Media " + i, url: "https://example.org/" + i, status: "queued", progress_pct: 0,
+      options: { ...createDefaultDownloadOptions(), ...flags, subtitle_embed: true, subtitle_format: "srt" },
+      sort_order: i, created_at: "", updated_at: "",
+    }));
+    const comp = mount(QueuePage, { target: document.body });
+    flushSync();
+    const cards = document.querySelectorAll("article");
+    expect(cards[0].textContent).toContain("Subtitles Only");
+    expect(cards[0].textContent).toContain("SRT");
+    expect(cards[0].textContent).not.toContain("Embed Subs");
+    expect(cards[1].textContent).toContain("Embed Subs");
+    expect(cards[1].textContent).toContain("SRT");
+    expect(cards[2].textContent).not.toMatch(/SRT|Embed Subs|Subtitles Only/);
     await unmount(comp);
   });
 

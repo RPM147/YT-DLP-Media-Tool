@@ -13,11 +13,12 @@ use crate::error::{AppError, AppResult};
 use crate::tools::{MANAGED_APP_DIR_NAME, ToolKind};
 use crate::ytdlp::args::{
     normalize_sponsorblock_categories, validate_output_template, validate_proxy_url,
-    validate_rate_limit,
+    validate_rate_limit, validate_subtitle_format,
 };
 use crate::ytdlp::cookies::normalize_browser_name;
 use crate::ytdlp::models::{
     CookieSource, DEFAULT_OUTPUT_TEMPLATE, SponsorBlockMode, default_sponsorblock_categories,
+    default_subtitle_include_auto,
 };
 
 pub const DOWNLOAD_ARCHIVE_FILENAME: &str = "download-archive.txt";
@@ -56,6 +57,14 @@ pub struct DownloadPreset {
     pub format: String,
     pub audio_quality: String,
     pub subtitles: bool,
+    #[serde(default = "default_subtitle_include_auto")]
+    pub subtitle_include_auto: bool,
+    #[serde(default)]
+    pub subtitle_embed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_format: Option<String>,
+    #[serde(default)]
+    pub subtitle_only: bool,
     pub subtitle_langs: Vec<String>,
     pub embed_thumbnail: bool,
     pub embed_metadata: bool,
@@ -81,6 +90,10 @@ impl Default for DownloadPreset {
             quality: opts.quality,
             format: opts.format,
             audio_quality: opts.audio_quality,
+            subtitle_include_auto: opts.subtitle_include_auto,
+            subtitle_embed: opts.subtitle_embed,
+            subtitle_format: opts.subtitle_format,
+            subtitle_only: opts.subtitle_only,
             subtitles: opts.subtitles,
             subtitle_langs: opts.subtitle_langs,
             embed_thumbnail: opts.embed_thumbnail,
@@ -144,6 +157,8 @@ impl DownloadPreset {
         }
         self.output_template = validate_output_template(&self.output_template)
             .unwrap_or_else(|_| DEFAULT_OUTPUT_TEMPLATE.to_owned());
+        self.subtitle_format =
+            validate_subtitle_format(self.subtitle_format.as_deref()).unwrap_or_default();
         self.rate_limit = validate_rate_limit(self.rate_limit.as_deref()).unwrap_or_default();
         self.sponsorblock_categories =
             normalize_sponsorblock_categories(&self.sponsorblock_categories, false)
@@ -252,6 +267,14 @@ pub struct AppSettings {
     pub default_quality: String,
     pub default_format: String,
     pub default_audio_quality: String,
+    #[serde(default = "default_subtitle_include_auto")]
+    pub subtitle_include_auto: bool,
+    #[serde(default)]
+    pub subtitle_embed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_format: Option<String>,
+    #[serde(default)]
+    pub clipboard_watcher_enabled: bool,
     pub embed_subtitles: bool,
     pub embed_thumbnail: bool,
     pub embed_metadata: bool,
@@ -308,6 +331,10 @@ impl Default for AppSettings {
             default_quality: "Best Quality".to_string(),
             default_format: "mp4".to_string(),
             default_audio_quality: "192".to_string(),
+            subtitle_include_auto: default_subtitle_include_auto(),
+            subtitle_embed: false,
+            subtitle_format: None,
+            clipboard_watcher_enabled: false,
             embed_subtitles: false,
             embed_thumbnail: false,
             embed_metadata: true,
@@ -384,6 +411,8 @@ impl AppSettings {
 
         self.output_template =
             validate_output_template(&self.output_template).unwrap_or(defaults.output_template);
+        self.subtitle_format =
+            validate_subtitle_format(self.subtitle_format.as_deref()).unwrap_or_default();
         self.rate_limit = validate_rate_limit(self.rate_limit.as_deref()).unwrap_or_default();
         self.proxy_url = validate_proxy_url(self.proxy_url.as_deref()).unwrap_or_default();
         self.sponsorblock_categories =
@@ -692,6 +721,49 @@ pub fn load_or_init_settings(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn legacy_subtitle_defaults_and_sanitized_preset_round_trip() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        let preset: DownloadPreset = serde_json::from_str("{}").unwrap();
+        let options: crate::ytdlp::models::DownloadOptions = serde_json::from_str("{}").unwrap();
+        assert!(
+            settings.subtitle_include_auto
+                && preset.subtitle_include_auto
+                && options.subtitle_include_auto
+        );
+        assert!(
+            !settings.clipboard_watcher_enabled && !preset.subtitle_only && !options.subtitle_embed
+        );
+        settings.clipboard_watcher_enabled = true;
+        settings.subtitle_include_auto = false;
+        settings.subtitle_format = Some(" VTT ".into());
+        settings.download_presets.push(DownloadPreset {
+            id: "id".into(),
+            name: "Subs".into(),
+            subtitle_format: Some("ASS".into()),
+            subtitle_only: true,
+            ..preset
+        });
+        settings.sanitize();
+        assert_eq!(settings.subtitle_format.as_deref(), Some("vtt"));
+        assert_eq!(
+            settings.download_presets[0].subtitle_format.as_deref(),
+            Some("ass")
+        );
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(serde_json::to_value(&settings).unwrap())
+                .unwrap(),
+            settings
+        );
+        settings.subtitle_format = Some("srt\t".into());
+        settings.download_presets[0].subtitle_format = Some("bad".into());
+        settings.sanitize();
+        assert!(
+            settings.subtitle_format.is_none()
+                && settings.download_presets[0].subtitle_format.is_none()
+        );
+    }
 
     #[test]
     fn presets_are_bounded_safe_and_backward_compatible() {

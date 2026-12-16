@@ -2,7 +2,10 @@
   import {
     TRANSCRIPT_OUTPUT_FORMATS,
     copyToClipboard,
+    parseAppError,
     pickDirectory,
+    saveFile,
+    type TranscriptPreviewResult,
     type TranscriptQueueStatus,
     type TranscriptSearchMatch,
   } from "../lib/api";
@@ -15,6 +18,7 @@
     type TranscriptSubTab,
   } from "../lib/stores";
   import { formatBytes, formatIsoTimestamp } from "../lib/utils/format";
+  import { estimateTokenCount, formatTranscriptForLlm } from "../lib/utils/transcriptLlm";
 
   let queueBatchText = $state<string>("");
   let confirmClearJobs = $state<boolean>(false);
@@ -216,6 +220,34 @@
     if (!transcriptsStore.previewResult) return;
     if (await copyToClipboard(transcriptsStore.previewResult.content)) {
       toastStore.info(t("common.copied"));
+    }
+  }
+
+  async function copyForLlm(preview: TranscriptPreviewResult) {
+    const { text, words, tokens } = formatTranscriptForLlm(preview);
+    if (await copyToClipboard(text)) {
+      toastStore.success(t("transcripts.copiedForLlm", { words, tokens }), {
+        detail: preview.truncated ? t("transcripts.previewTruncated") : undefined,
+      });
+    } else {
+      toastStore.error(t("transcripts.copyFailed"));
+    }
+  }
+
+  async function mergeMarkdown(jobDir?: string) {
+    const { previewRootDir, previewChannelFilter, previewFileFilter, mergeStripTimestamps } = transcriptsStore;
+    const selection = jobDir ? { rootDir: jobDir } : {
+      rootDir: previewRootDir,
+      channelSlug: previewChannelFilter === "all" ? null : previewChannelFilter,
+      filePaths: previewFileFilter.trim() ? transcriptsStore.filteredPreviewFiles.map((f) => f.path) : null,
+    };
+    try {
+      const path = await saveFile(t("transcripts.mergeExportTitle"), [
+        { name: t("transcripts.markdown"), extensions: ["md"] },
+      ], t("transcripts.mergeFilename"));
+      if (path) await transcriptsStore.exportMerged(path, { ...selection, stripTimestamps: mergeStripTimestamps });
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
     }
   }
 </script>
@@ -1091,6 +1123,12 @@
                   {t("transcripts.openIndex")}
                 </button>
               {/if}
+              {#if job.processed_count > 0 && job.output_dir}
+                <button type="button" class="btn-secondary px-2.5 py-1 text-xs"
+                  disabled={transcriptsStore.exportingMerge} onclick={() => void mergeMarkdown(job.output_dir)}>
+                  {t("transcripts.mergeJob")}
+                </button>
+              {/if}
               {#if job.videos_json_path}
                 <button
                   type="button"
@@ -1125,6 +1163,7 @@
           class="input-field min-w-60 flex-1 px-3 py-2 text-xs"
           placeholder={t("transcripts.previewRootDir")}
           bind:value={transcriptsStore.previewRootDir}
+          oninput={() => (transcriptsStore.previewFiles = [])}
         />
         <button
           type="button"
@@ -1257,13 +1296,31 @@
     <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <!-- Left File Browser -->
       <section class="panel-card flex max-h-[62vh] flex-col overflow-hidden lg:col-span-4">
-        <div class="border-b p-2.5" style="border-color: var(--surface-0);">
+        <div class="space-y-2 border-b p-2.5 text-xs" style="border-color: var(--surface-0);">
+          {#if transcriptsStore.previewChannels.length > 1}
+            <select class="input-field w-full px-2.5 py-1.5" aria-label={t("transcripts.channelFilter")}
+              bind:value={transcriptsStore.previewChannelFilter}>
+              <option value="all">{t("transcripts.allChannels")}</option>
+              {#each transcriptsStore.previewChannels as channel (channel)}
+                <option value={channel}>{channel}</option>
+              {/each}
+            </select>
+          {/if}
           <input
             type="search"
             class="input-field w-full px-2.5 py-1.5 text-xs"
             placeholder={t("transcripts.previewFileFilter")}
             bind:value={transcriptsStore.previewFileFilter}
           />
+          <label class="flex cursor-pointer items-center gap-2">
+            <input type="checkbox" class="h-4 w-4 accent-[var(--accent)]" bind:checked={transcriptsStore.mergeStripTimestamps} />
+            {t("transcripts.stripTimestamps")}
+          </label>
+          <button type="button" class="btn-primary w-full px-2.5 py-2"
+            disabled={!transcriptsStore.filteredPreviewFiles.length || transcriptsStore.exportingMerge || transcriptsStore.loadingFiles}
+            onclick={() => void mergeMarkdown()}>
+            {t("transcripts.mergeExportTitle")}
+          </button>
         </div>
 
         <div class="flex-1 space-y-1 overflow-y-auto p-2">
@@ -1312,6 +1369,9 @@
                 </h3>
                 <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]" style="color: var(--text-muted);">
                   <span>{t("transcripts.previewLinesWords", { lines: preview.line_count, words: preview.word_count })}</span>
+                  <span class="badge-accent rounded px-1.5 py-0.5">
+                    {t("transcripts.previewTokens", { tokens: estimateTokenCount(preview.word_count, preview.body.length) })}
+                  </span>
                   {#if preview.truncated}
                     <span class="badge-yellow rounded px-1.5 py-0.5 text-[10px]">
                       {t("transcripts.previewTruncated")}
@@ -1325,7 +1385,7 @@
                 </div>
               </div>
 
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   onclick={() => void copyPreviewText()}
@@ -1333,6 +1393,11 @@
                 >
                   <Icon name="copy" size={12} />
                   <span>{t("common.copy")}</span>
+                </button>
+                <button type="button" class="btn-primary flex items-center gap-1 px-2.5 py-1 text-xs"
+                  onclick={() => void copyForLlm(preview)}>
+                  <Icon name="clipboard" size={12} />
+                  {t("transcripts.copyForLlm")}
                 </button>
                 <button
                   type="button"

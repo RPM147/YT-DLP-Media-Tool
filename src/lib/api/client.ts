@@ -2,6 +2,11 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AppInfo,
   AppSettings,
+  AppUpdateDownloadEvent,
+  AppUpdateDownloadResult,
+  ClipboardEvent,
+  TranscriptMergeExportRequest,
+  TranscriptMergeExportResult,
   AppUpdateCheckResult,
   BatchImportResponse,
   BrowserProfileStatus,
@@ -94,6 +99,26 @@ export function getAppInfo(): Promise<AppInfo> {
 
 export function openLocalOutput(path: string): Promise<void> {
   return call<void>("open_local_output", { path });
+}
+
+export function subscribeClipboardEvents(onEvent: (event: ClipboardEvent) => void): Promise<boolean> {
+  return call<boolean>("subscribe_clipboard_events", { onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function exportMergedTranscripts(request: TranscriptMergeExportRequest): Promise<TranscriptMergeExportResult> {
+  return call<TranscriptMergeExportResult>("export_merged_transcripts", { request });
+}
+
+export function downloadAppUpdate(onEvent: (event: AppUpdateDownloadEvent) => void): Promise<AppUpdateDownloadResult> {
+  return call<AppUpdateDownloadResult>("download_app_update", { onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function cancelAppUpdateDownload(): Promise<boolean> {
+  return call<boolean>("cancel_app_update_download");
+}
+
+export function launchVerifiedAppUpdate(): Promise<void> {
+  return call<void>("launch_verified_app_update");
 }
 
 export function checkAppUpdate(): Promise<AppUpdateCheckResult> {

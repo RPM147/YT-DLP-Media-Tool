@@ -282,12 +282,13 @@
     </section>
   {/if}
 
-  {#if downloadsStore.videoInfo && !downloadsStore.videoInfo.is_playlist && downloadsStore.videoInfo.formats.length}
+  {#if !downloadsStore.options.subtitle_only && downloadsStore.videoInfo && !downloadsStore.videoInfo.is_playlist && downloadsStore.videoInfo.formats.length}
     <StreamPicker />
   {/if}
 
   <PresetBar />
-  <OptionsCard bind:options={downloadsStore.options} disabled={downloadsStore.isActive} />
+  <OptionsCard bind:options={downloadsStore.options} disabled={downloadsStore.isActive}
+    availableSubtitles={downloadsStore.videoInfo?.available_subtitles ?? []} />
 
   <!-- Live Progress + High-FPS SpeedGraph -->
   <section class="panel-card space-y-3.5 p-4">

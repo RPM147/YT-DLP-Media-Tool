@@ -1,3 +1,4 @@
+pub mod clipboard;
 pub mod commands;
 pub mod error;
 pub mod player;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use serde::Serialize;
 use tauri::Manager;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{AppError, AppResult};
 use crate::player::{
@@ -31,8 +33,9 @@ use crate::storage::{
     default_app_data_dir, default_home_dir, load_or_init_settings, save_settings_to_path,
 };
 use crate::tools::updater::{
-    AppUpdateCheckResult, ToolInstallResult, build_http_client, check_official_app_update,
-    install_or_update_official_tool,
+    AppUpdateCheckResult, AppUpdateDownloadEvent, AppUpdateDownloadResult, ToolInstallResult,
+    build_http_client, check_official_app_update, download_and_verify_official_app_update,
+    install_or_update_official_tool, verify_staged_app_installer,
 };
 use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools, require_tool};
 use crate::transcripts::TranscriptQueueManager;
@@ -118,6 +121,10 @@ pub struct AppState {
     settings: Arc<RwLock<AppSettings>>,
     pub db: Database,
     pub http_client: reqwest::Client,
+    pub clipboard_watcher: Arc<clipboard::ClipboardWatcher>,
+    app_update_lock: tokio::sync::Mutex<()>,
+    app_update_cancel: Mutex<Option<CancellationToken>>,
+    verified_app_update: Mutex<Option<AppUpdateDownloadResult>>,
     tool_install_lock: tokio::sync::Mutex<()>,
     stream_headers: Mutex<StreamHeaderCache>,
     pub active_downloads: ActiveDownloads,
@@ -170,9 +177,16 @@ impl AppState {
         Ok(Self {
             data_dir,
             managed_bin_dir,
+            clipboard_watcher: clipboard::ClipboardWatcher::new(
+                settings_shared.clone(),
+                os_sink.clone(),
+            ),
             settings: settings_shared,
             db,
             http_client,
+            app_update_lock: tokio::sync::Mutex::new(()),
+            app_update_cancel: Mutex::new(None),
+            verified_app_update: Mutex::new(None),
             tool_install_lock: tokio::sync::Mutex::new(()),
             stream_headers: Mutex::default(),
             active_downloads,
@@ -188,6 +202,10 @@ impl AppState {
     pub fn attach_os_sink(&self, sink: Arc<dyn OsIntegrationSink>) {
         if let Ok(mut guard) = self.os_sink.write() {
             *guard = sink;
+        }
+        if let Ok(settings) = self.settings.read() {
+            self.clipboard_watcher
+                .set_enabled(settings.clipboard_watcher_enabled);
         }
     }
 
@@ -207,6 +225,8 @@ impl AppState {
     }
 
     pub fn cancel_all_background_work(&self) {
+        let _ = self.cancel_app_update_download();
+        self.clipboard_watcher.stop();
         self.queue.cancel_all_nonblocking();
         self.transcript_queue.cancel_all_nonblocking();
         let _ = self.active_downloads.cancel_all();
@@ -249,6 +269,8 @@ impl AppState {
             self.sleep_inhibitor
                 .set_enabled(saved.prevent_sleep_while_active);
             *guard = saved.clone();
+            self.clipboard_watcher
+                .set_enabled(saved.clipboard_watcher_enabled);
             saved
         };
         self.current_os_sink()
@@ -271,6 +293,101 @@ impl AppState {
 
     pub async fn check_app_update(&self) -> AppResult<AppUpdateCheckResult> {
         check_official_app_update(&self.http_client, env!("CARGO_PKG_VERSION")).await
+    }
+
+    pub async fn download_app_update(
+        &self,
+        mut on_event: impl FnMut(AppUpdateDownloadEvent) + Send,
+    ) -> AppResult<AppUpdateDownloadResult> {
+        let _guard = self.app_update_lock.try_lock().map_err(|_| {
+            AppError::Validation("An application update is already in progress".into())
+        })?;
+        let token = CancellationToken::new();
+        self.verified_app_update
+            .lock()
+            .map_err(|_| AppError::Internal("Update state unavailable".into()))?
+            .take();
+        {
+            let mut cancel = self
+                .app_update_cancel
+                .lock()
+                .map_err(|_| AppError::Internal("Update cancellation unavailable".into()))?;
+            if self.is_quitting() {
+                return Err(AppError::Cancelled);
+            }
+            *cancel = Some(token.clone());
+        }
+        let result = download_and_verify_official_app_update(
+            &self.http_client,
+            env!("CARGO_PKG_VERSION"),
+            &self.data_dir.join("updates"),
+            token,
+            |event| {
+                // Publish success only after launch state is ready.
+                if !matches!(event, AppUpdateDownloadEvent::Verified { .. }) {
+                    on_event(event);
+                }
+            },
+        )
+        .await;
+        self.app_update_cancel
+            .lock()
+            .map_err(|_| AppError::Internal("Update cancellation unavailable".into()))?
+            .take();
+        let result = result?;
+        *self
+            .verified_app_update
+            .lock()
+            .map_err(|_| AppError::Internal("Update state unavailable".into()))? =
+            Some(result.clone());
+        on_event(AppUpdateDownloadEvent::Verified {
+            result: result.clone(),
+        });
+        Ok(result)
+    }
+
+    pub fn cancel_app_update_download(&self) -> AppResult<bool> {
+        let cancel = self
+            .app_update_cancel
+            .lock()
+            .map_err(|_| AppError::Internal("Update cancellation unavailable".into()))?;
+        if let Some(token) = cancel.as_ref().filter(|t| !t.is_cancelled()) {
+            token.cancel();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn staged_app_update(&self) -> AppResult<AppUpdateDownloadResult> {
+        self.verified_app_update
+            .lock()
+            .map_err(|_| AppError::Internal("Update state unavailable".into()))?
+            .clone()
+            .ok_or_else(|| AppError::Validation("No verified application update is ready".into()))
+    }
+
+    /// Hold this handle across the final hash check and CreateProcess. Windows
+    /// rejects conflicting writers, replacements and deletions while it is open.
+    #[cfg(windows)]
+    fn lock_staged_app_installer(&self) -> AppResult<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        Ok(std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(self.staged_app_update()?.path)?)
+    }
+
+    pub fn prepare_verified_app_update_launch(&self) -> AppResult<PathBuf> {
+        let staged = self.staged_app_update()?;
+        let directory = dunce::canonicalize(self.data_dir.join("updates"))?;
+        let path = Path::new(&staged.path);
+        let canonical = dunce::canonicalize(path)?;
+        if canonical.parent() != Some(directory.as_path()) || canonical != path {
+            return Err(AppError::Validation("Unexpected installer location".into()));
+        }
+        verify_staged_app_installer(&canonical, &staged.sha256, &staged.installer_name)?;
+        Ok(canonical)
     }
 
     pub async fn install_or_update_tool(&self, tool: ToolKind) -> AppResult<ToolInstallResult> {
@@ -532,6 +649,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::open_local_output,
+            commands::download_app_update,
+            commands::cancel_app_update_download,
+            commands::launch_verified_app_update,
+            commands::subscribe_clipboard_events,
             commands::get_tools_status,
             commands::check_app_update,
             commands::install_or_update_tool,
@@ -571,6 +692,7 @@ pub fn run() {
             commands::queue::get_queue_schedule,
             commands::player::resolve_player_preview,
             commands::player::launch_ffplay,
+            commands::transcripts::export_merged_transcripts,
             commands::transcripts::run_transcript,
             commands::transcripts::cancel_transcript_run,
             commands::transcripts::list_transcript_queue,
@@ -612,6 +734,45 @@ mod tests {
     use crate::storage::{AppLanguage, LEGACY_SETTINGS_FILENAME, ThemeMode};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn app_update_launch_requires_verified_local_bytes_and_shutdown_cancels() {
+        let dir = tempdir().unwrap();
+        let state = AppState::initialize(dir.path().into(), None).unwrap();
+        assert!(state.prepare_verified_app_update_launch().is_err());
+        let updates = dir.path().join("updates");
+        fs::create_dir(&updates).unwrap();
+        let path = updates.join("test-setup.exe");
+        fs::write(&path, b"fixture").unwrap();
+        let path = dunce::canonicalize(path).unwrap();
+        *state.verified_app_update.lock().unwrap() = Some(AppUpdateDownloadResult {
+            version: "3.3.0".into(),
+            latest_tag: "v3.3.0".into(),
+            installer_name: "test-setup.exe".into(),
+            path: path.display().to_string(),
+            sha256: tools::updater::compute_file_sha256(&path).unwrap(),
+            size_bytes: 7,
+        });
+        #[cfg(windows)]
+        let read_guard = state.lock_staged_app_installer().unwrap();
+        assert_eq!(state.prepare_verified_app_update_launch().unwrap(), path);
+        #[cfg(windows)]
+        {
+            assert!(fs::write(&path, b"changed").is_err());
+            assert!(fs::remove_file(&path).is_err());
+            drop(read_guard);
+        }
+        fs::write(&path, b"changed").unwrap();
+        assert!(matches!(
+            state.prepare_verified_app_update_launch(),
+            Err(AppError::ChecksumMismatch { .. })
+        ));
+        let token = CancellationToken::new();
+        *state.app_update_cancel.lock().unwrap() = Some(token.clone());
+        state.cancel_all_background_work();
+        assert!(token.is_cancelled());
+        assert!(!state.cancel_app_update_download().unwrap());
+    }
 
     pub fn set_tool_stubs(settings: &mut crate::storage::AppSettings) {
         for tool in crate::tools::ToolKind::ALL {

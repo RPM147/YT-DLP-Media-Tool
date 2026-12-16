@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use crate::error::{AppError, AppResult};
 use crate::transcripts::io::{parse_md_frontmatter, relative_path_string, split_md_frontmatter};
 use crate::transcripts::models::{
-    TranscriptDirectorySearchHit, TranscriptDirectorySearchResult, TranscriptPreviewFile,
-    TranscriptPreviewResult, TranscriptSearchMatch,
+    TranscriptDirectorySearchHit, TranscriptDirectorySearchResult, TranscriptMergeExportRequest,
+    TranscriptMergeExportResult, TranscriptPreviewFile, TranscriptPreviewResult,
+    TranscriptSearchMatch,
 };
 
 pub const DEFAULT_PREVIEW_MAX_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
@@ -146,6 +147,17 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> AppResult<(String, bool, 
     Ok((content, truncated, size_bytes))
 }
 
+// The frontmatter parser normally reads a short prefix, but an unterminated
+// header can trigger a full read before the merge loop checks the file size.
+fn bounded_transcript_metadata(path: &Path, size: u64) -> BTreeMap<String, String> {
+    if size > MAX_MERGED_EXPORT_BYTES as u64 {
+        return peek_file_head(path, 16 * 1024)
+            .map(|head| split_md_frontmatter(&head).0)
+            .unwrap_or_default();
+    }
+    parse_md_frontmatter(path)
+}
+
 fn build_file_entry(
     file_path: &Path,
     root_dir: &Path,
@@ -173,7 +185,7 @@ fn build_file_entry(
     let meta: &BTreeMap<String, String> = if let Some(fm) = preloaded_frontmatter {
         fm
     } else if format == "md" {
-        owned_meta = parse_md_frontmatter(file_path);
+        owned_meta = bounded_transcript_metadata(file_path, size_bytes);
         &owned_meta
     } else {
         // For `.txt`, check sibling `../md/<basename>.md` to enrich title/video_id when available
@@ -187,11 +199,16 @@ fn build_file_entry(
                     && !fs::symlink_metadata(p)
                         .map(|m| m.file_type().is_symlink())
                         .unwrap_or(true)
-                    && (!enforce_sibling_in_root || p.starts_with(root_dir))
+                    && (!enforce_sibling_in_root
+                        || (p.starts_with(root_dir)
+                            && dunce::canonicalize(p).is_ok_and(|real| {
+                                dunce::canonicalize(root_dir)
+                                    .is_ok_and(|root| real.starts_with(root))
+                            })))
             });
         owned_meta = sibling_md
             .as_deref()
-            .map(parse_md_frontmatter)
+            .and_then(|p| Some(bounded_transcript_metadata(p, p.metadata().ok()?.len())))
             .unwrap_or_default();
         &owned_meta
     };
@@ -245,6 +262,11 @@ fn walk_transcript_files(
         let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&sym_meta) & 0x400 != 0 {
+            // Directory junctions are reparse points too, but not necessarily symlinks.
+            continue;
+        }
         if sym_meta.file_type().is_symlink() {
             continue;
         }
@@ -625,11 +647,404 @@ pub fn search_transcripts_in_dir(
     })
 }
 
+pub const MAX_MERGED_EXPORT_BYTES: usize = 100 * 1024 * 1024;
+
+pub fn strip_leading_timestamps(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let prefix = line
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'));
+        if let Some((stamp, body)) = prefix {
+            let mut parts = stamp.rsplit(':');
+            let two_digits =
+                |part: &str| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+            if parts.next().is_some_and(two_digits)
+                && parts.next().is_some_and(two_digits)
+                && parts.next().is_none_or(|h| {
+                    (2..=3).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_digit())
+                })
+                && parts.next().is_none()
+            {
+                result.push_str(body.trim_start_matches([' ', '\t']));
+                continue;
+            }
+        }
+        result.push_str(line);
+    }
+    result
+}
+
+pub fn estimate_token_count(words: usize, chars: usize) -> usize {
+    (words as f64 * 1.3).ceil().max((chars as f64 / 4.0).ceil()) as usize
+}
+
+fn unsafe_export_path(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+        || path.to_string_lossy().chars().any(char::is_control)
+        || path.components().any(|part| match part {
+            std::path::Component::Prefix(_) => !path.is_absolute(),
+            std::path::Component::ParentDir => true,
+            std::path::Component::Normal(name) => name.to_string_lossy().contains(':'),
+            _ => false,
+        })
+        || path.to_string_lossy().split(['/', '\\']).any(|s| s == "..")
+}
+
+fn checked_transcript(path: &Path, root: &Path) -> AppResult<(PathBuf, &'static str, u64)> {
+    let invalid = || {
+        AppError::Validation(
+            "Expected a regular .md or .txt transcript inside the selected folder".into(),
+        )
+    };
+    if unsafe_export_path(path) || transcript_extension(path).is_none() {
+        return Err(invalid());
+    }
+    let path = root.join(path);
+    let meta = fs::symlink_metadata(&path).map_err(|_| invalid())?;
+    if !meta.is_file() || meta.is_symlink() {
+        return Err(invalid());
+    }
+    let real = dunce::canonicalize(path).map_err(|_| invalid())?;
+    if !real.starts_with(root) {
+        return Err(invalid());
+    }
+    let format = transcript_extension(&real).ok_or_else(invalid)?;
+    Ok((real, format, meta.len()))
+}
+
+fn unique_transcripts(files: Vec<TranscriptPreviewFile>) -> Vec<TranscriptPreviewFile> {
+    let channel =
+        |f: &TranscriptPreviewFile| f.channel_slug.as_deref().unwrap_or_default().to_lowercase();
+    // Side-by-side TXT files may lack the video ID available in the matching Markdown.
+    let ids: BTreeMap<_, _> = files
+        .iter()
+        .filter_map(|file| {
+            Some((
+                (channel(file), file.basename.to_lowercase()),
+                file.video_id.as_ref()?.to_lowercase(),
+            ))
+        })
+        .collect();
+    let mut seen = BTreeMap::new();
+    let mut unique: Vec<TranscriptPreviewFile> = Vec::new();
+    for file in files {
+        let base = (channel(&file), file.basename.to_lowercase());
+        let id = file
+            .video_id
+            .as_ref()
+            .map(|s| s.to_lowercase())
+            .or_else(|| ids.get(&base).cloned())
+            .unwrap_or(base.1);
+        match seen.entry((base.0, id)) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(unique.len());
+                unique.push(file);
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                let previous: &mut TranscriptPreviewFile = &mut unique[*slot.get()];
+                if previous.format == "txt" && file.format == "md" {
+                    *previous = file;
+                }
+            }
+        }
+    }
+    unique.sort_by_cached_key(|file| {
+        (
+            file.channel_slug.clone(),
+            file.index.unwrap_or(usize::MAX),
+            file.title.to_lowercase(),
+        )
+    });
+    unique
+}
+
+pub fn export_merged_transcripts(
+    request: &TranscriptMergeExportRequest,
+) -> AppResult<TranscriptMergeExportResult> {
+    use super::io::md_heading_text;
+    let output = Path::new(&request.output_path);
+    if unsafe_export_path(output)
+        || transcript_extension(output) != Some("md")
+        || fs::symlink_metadata(output).is_ok_and(|m| !m.is_file() || m.is_symlink())
+    {
+        return Err(AppError::Validation(
+            "Choose a valid Markdown output file".into(),
+        ));
+    }
+    let root = dunce::canonicalize(&request.root_dir)
+        .ok()
+        .filter(|p| p.is_dir() && !request.root_dir.trim().is_empty())
+        .ok_or_else(|| AppError::Validation("Select a transcript folder".into()))?;
+    let target = dunce::canonicalize(output).ok();
+    let files = if let Some(paths) = &request.file_paths {
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let (real, format, size) = checked_transcript(Path::new(path), &root)?;
+            if target.as_ref() == Some(&real) {
+                return Err(AppError::Validation(
+                    "Cannot overwrite a selected transcript".into(),
+                ));
+            }
+            files.push(build_file_entry(
+                &real, &root, format, size, None, None, true,
+            ));
+        }
+        files
+    } else {
+        let filter = request
+            .channel_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut files = list_transcript_files(&root)?;
+        files.retain(|f| {
+            filter.is_none_or(|slug| {
+                f.channel_slug
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(slug))
+            }) && target
+                .as_ref()
+                .is_none_or(|out| dunce::canonicalize(&f.path).as_ref().ok() != Some(out))
+        });
+        files
+    };
+    let count = files.len();
+    let files = unique_transcripts(files);
+    let Some(first) = files.first() else {
+        return Err(AppError::Validation("No matching transcripts".into()));
+    };
+    let name = first
+        .channel_slug
+        .as_deref()
+        .filter(|_| files.iter().all(|f| f.channel_slug == first.channel_slug))
+        .or_else(|| root.file_name()?.to_str())
+        .unwrap_or("Transcripts");
+    let too_large = || AppError::Validation("Merged export exceeds 100 MiB".into());
+    let mut contents = String::from("## Contents\n\n");
+    let mut sections = String::new();
+    let (mut total_words, mut chars) = (0, 0);
+    for (i, file) in files.iter().enumerate() {
+        let (path, format, size) = checked_transcript(Path::new(&file.path), &root)?;
+        if size > MAX_MERGED_EXPORT_BYTES as u64 {
+            return Err(too_large());
+        }
+        let mut raw = String::new();
+        File::open(path)?
+            .take(MAX_MERGED_EXPORT_BYTES as u64 + 1)
+            .read_to_string(&mut raw)?;
+        if raw.len() > MAX_MERGED_EXPORT_BYTES {
+            return Err(too_large());
+        }
+        let (meta, body) = if format == "md" {
+            split_md_frontmatter(&raw)
+        } else {
+            (BTreeMap::new(), raw)
+        };
+        let title = md_heading_text(&file.title);
+        let mut body = body.trim_start_matches('\u{feff}').trim();
+        if format == "md"
+            && body.lines().next().and_then(|line| line.strip_prefix("# ")) == Some(&title)
+        {
+            body = body.split_once('\n').map_or("", |(_, rest)| rest.trim());
+        }
+        let stripped;
+        if request.strip_timestamps {
+            stripped = strip_leading_timestamps(body);
+            body = stripped.trim();
+        }
+        total_words += body.split_whitespace().count();
+        chars += body.chars().count();
+        let number = i + 1;
+        contents.push_str(&format!("{number}. {title}\n"));
+        sections.push_str(&format!("\n## {number}. {title}\n\n"));
+        for (label, value) in [
+            (
+                "Channel",
+                meta.get("channel").or(file.channel_slug.as_ref()),
+            ),
+            ("URL", file.url.as_ref()),
+            ("Date", file.upload_date.as_ref()),
+        ] {
+            if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                sections.push_str(&format!("- {label}: {}\n", md_heading_text(value)));
+            }
+        }
+        if contents.len() + sections.len() + body.len() + 7 > MAX_MERGED_EXPORT_BYTES {
+            return Err(too_large());
+        }
+        sections.push('\n');
+        sections.push_str(body);
+        sections.push_str("\n\n---\n");
+    }
+    let estimated_tokens = estimate_token_count(total_words, chars);
+    let video_count = files.len();
+    let mut markdown = format!(
+        "# {}\n\n- Videos: {video_count}\n- Words: {total_words}\n- Estimated tokens: {estimated_tokens}\n- Exported: {}\n\n",
+        md_heading_text(name),
+        chrono::Utc::now().to_rfc3339()
+    );
+    if markdown.len() + contents.len() + sections.len() > MAX_MERGED_EXPORT_BYTES {
+        return Err(too_large());
+    }
+    markdown.push_str(&contents);
+    markdown.push_str(&sections);
+    crate::storage::atomic_write_bytes(output, markdown.as_bytes())?;
+    Ok(TranscriptMergeExportResult {
+        path: display_path_string(output),
+        video_count,
+        total_words,
+        estimated_tokens,
+        skipped_duplicates: count - video_count,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transcripts::io::{build_md_content, build_txt_content};
     use tempfile::tempdir;
+
+    fn merge_request(root: &Path) -> TranscriptMergeExportRequest {
+        TranscriptMergeExportRequest {
+            root_dir: root.display().to_string(),
+            output_path: root.join("combined.md").display().to_string(),
+            channel_slug: None,
+            file_paths: None,
+            strip_timestamps: true,
+        }
+    }
+
+    #[test]
+    fn merge_prefers_markdown_filters_sorts_and_counts_only_bodies() {
+        let dir = tempdir().unwrap();
+        seed_archive(dir.path());
+        fs::write(dir.path().join("other.txt"), "Other channel").unwrap();
+        let mut request = merge_request(dir.path());
+        request.channel_slug = Some("DEMO-CHANNEL".into());
+        let result = export_merged_transcripts(&request).unwrap();
+        assert_eq!(
+            (
+                result.video_count,
+                result.skipped_duplicates,
+                result.total_words
+            ),
+            (2, 1, 13)
+        );
+        let md = fs::read_to_string(&result.path).unwrap();
+        assert!(md.starts_with("# demo-channel\n\n- Videos: 2\n- Words: 13"));
+        assert!(md.contains("## Contents\n\n1. İstanbul Rust Giriş\n2. Second Episode"));
+        assert!(md.contains("## 1. İstanbul Rust Giriş\n\n- Channel: Demo Channel\n- URL: https://www.youtube.com/watch?v=vid1\n- Date: 2026-06-01"));
+        assert!(!md.contains("video_id:") && !md.contains("[00:") && !md.contains("Other channel"));
+        assert_eq!(result.estimated_tokens,estimate_token_count(13,"İstanbul'da Rust programlama öğreniyoruz.\nRust bellek güvenliği harika.Hello world from episode two.".chars().count()));
+        request.channel_slug = Some("unknown".into());
+        assert!(matches!(
+            export_merged_transcripts(&request),
+            Err(AppError::Validation(_))
+        ));
+        request.file_paths = Some(vec![
+            "demo-channel/txt/001_intro.txt".into(),
+            "demo-channel/md/001_intro.md".into(),
+        ]);
+        request.strip_timestamps = false;
+        let selected = export_merged_transcripts(&request).unwrap();
+        assert_eq!((selected.video_count, selected.skipped_duplicates), (1, 1));
+        assert!(
+            fs::read_to_string(selected.path)
+                .unwrap()
+                .contains("[00:00:01]")
+        );
+        request.file_paths = None;
+        request.channel_slug = None;
+        assert_eq!(export_merged_transcripts(&request).unwrap().video_count, 3);
+    }
+
+    #[test]
+    fn timestamp_prefixes_and_token_estimates() {
+        assert_eq!(
+            strip_leading_timestamps(
+                "[01:23] Hi\r\n [123:00:42] there\n[01:02:03]ok\n[1:2] keep [11:22]"
+            ),
+            "Hi\r\nthere\nok\n[1:2] keep [11:22]"
+        );
+        assert_eq!(estimate_token_count(0, 0), 0);
+        assert_eq!(estimate_token_count(3, 8), 4);
+        assert_eq!(estimate_token_count(2, 17), 5);
+    }
+
+    #[test]
+    fn merge_rejects_unsafe_paths_links_and_oversize_without_overwriting() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("outside.md");
+        fs::write(&outside, "private").unwrap();
+        let original = root.join("source.md");
+        fs::write(&original, "keep").unwrap();
+        let mut request = merge_request(&root);
+        for bad in [
+            "",
+            "a.json",
+            "file:stream.md",
+            "a:stream.md",
+            "../report.md",
+            r"..\report.md",
+            "a\n.md",
+        ] {
+            request.output_path = bad.into();
+            assert!(matches!(
+                export_merged_transcripts(&request),
+                Err(AppError::Validation(_))
+            ));
+        }
+        request.output_path = original.display().to_string();
+        for bad in [
+            "source.md",
+            "../outside.md",
+            outside.to_str().unwrap(),
+            "source.md:stream.txt",
+            "bad.exe",
+        ] {
+            request.file_paths = Some(vec![bad.into()]);
+            assert!(matches!(
+                export_merged_transcripts(&request),
+                Err(AppError::Validation(_))
+            ));
+        }
+        let link = root.join("alias.md");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link);
+        if let Err(err) = linked {
+            #[cfg(windows)]
+            assert!(
+                err.raw_os_error() == Some(1314)
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+            );
+            #[cfg(unix)]
+            panic!("Could not create test symlink: {err}");
+            #[cfg(windows)]
+            eprintln!("Symlink creation unavailable: {err}");
+        } else {
+            request.file_paths = Some(vec![link.display().to_string()]);
+            assert!(matches!(
+                export_merged_transcripts(&request),
+                Err(AppError::Validation(_))
+            ));
+        }
+        File::create(root.join("huge.txt"))
+            .unwrap()
+            .set_len(MAX_MERGED_EXPORT_BYTES as u64 + 1)
+            .unwrap();
+        request.file_paths = Some(vec!["huge.txt".into()]);
+        assert!(matches!(
+            export_merged_transcripts(&request),
+            Err(AppError::Validation(_))
+        ));
+        assert_eq!(fs::read_to_string(original).unwrap(), "keep");
+    }
 
     fn seed_archive(root: &Path) {
         let ch = root.join("demo-channel");

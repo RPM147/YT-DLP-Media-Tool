@@ -9,6 +9,7 @@ import {
   createDefaultTranscriptRequest,
   deleteTranscriptJob,
   ensureTranscriptEventSubscription,
+  exportMergedTranscripts,
   getTranscriptQueueSnapshot,
   isCancelledError,
   isCookieDbLockedError,
@@ -29,6 +30,7 @@ import {
   type TranscriptDirectorySearchResult,
   type TranscriptEvent,
   type TranscriptJobRecord,
+  type TranscriptMergeExportResult,
   type TranscriptPreviewFile,
   type TranscriptPreviewResult,
   type TranscriptProgress,
@@ -141,6 +143,9 @@ class TranscriptsStore {
   previewRootDir = $state<string>("");
   previewFiles = $state<TranscriptPreviewFile[]>([]);
   previewFileFilter = $state<string>("");
+  previewChannelFilter = $state<string>("all");
+  mergeStripTimestamps = $state(false);
+  exportingMerge = $state(false);
   selectedFilePath = $state<string | null>(null);
   previewResult = $state<TranscriptPreviewResult | null>(null);
   previewQuery = $state<string>("");
@@ -155,6 +160,7 @@ class TranscriptsStore {
 
   private unsubscribeListener: (() => void) | null = null;
   private jobsReqSeq = 0;
+  private filesReqSeq = 0;
   private previewReqSeq = 0;
   private dirSearchReqSeq = 0;
 
@@ -162,15 +168,22 @@ class TranscriptsStore {
     return this.summary.queued + this.summary.running_count;
   }
 
+  get previewChannels(): string[] {
+    const channels = this.previewFiles.map((f) => f.channel_slug)
+      .filter((slug): slug is string => Boolean(slug?.trim()));
+    return [...new Set(channels)].sort();
+  }
+
   get filteredPreviewFiles(): TranscriptPreviewFile[] {
     const q = this.previewFileFilter.trim().toLowerCase();
-    if (!q) return this.previewFiles;
+    const channel = this.previewChannelFilter;
+    if (!q && channel === "all") return this.previewFiles;
     return this.previewFiles.filter(
-      (f) =>
+      (f) => (channel === "all" || f.channel_slug === channel) && (!q ||
         f.title.toLowerCase().includes(q) ||
         f.file_name.toLowerCase().includes(q) ||
         (f.channel_slug?.toLowerCase().includes(q) ?? false) ||
-        (f.video_id?.toLowerCase().includes(q) ?? false)
+        (f.video_id?.toLowerCase().includes(q) ?? false))
     );
   }
 
@@ -761,21 +774,58 @@ class TranscriptsStore {
       settingsStore.data.transcript_output_path
     ).trim();
     if (!dir) return [];
+    const reqSeq = ++this.filesReqSeq;
     this.previewRootDir = dir;
     this.loadingFiles = true;
     this.previewError = null;
 
     try {
       const files = await listTranscriptFiles(dir);
+      if (reqSeq !== this.filesReqSeq || dir !== this.previewRootDir.trim()) return [];
       this.previewFiles = files;
+      if (this.previewChannelFilter !== "all" && !this.previewChannels.includes(this.previewChannelFilter)) {
+        this.previewChannelFilter = "all";
+      }
       return files;
     } catch (err) {
+      if (reqSeq !== this.filesReqSeq || dir !== this.previewRootDir.trim()) return [];
       const parsed = parseAppError(err);
       this.previewError = parsed.message;
       this.previewFiles = [];
+      this.previewChannelFilter = "all";
       return [];
     } finally {
-      this.loadingFiles = false;
+      if (reqSeq === this.filesReqSeq) this.loadingFiles = false;
+    }
+  }
+
+  async exportMerged(outputPath: string, opts?: {
+    rootDir?: string;
+    channelSlug?: string | null;
+    filePaths?: string[] | null;
+    stripTimestamps?: boolean;
+  }): Promise<TranscriptMergeExportResult | null> {
+    if (this.exportingMerge) return null;
+    this.exportingMerge = true;
+    try {
+      const res = await exportMergedTranscripts({
+        output_path: outputPath,
+        root_dir: (opts?.rootDir ?? this.previewRootDir).trim(),
+        channel_slug: opts?.channelSlug ?? null,
+        file_paths: opts?.filePaths ?? null,
+        strip_timestamps: opts?.stripTimestamps ?? this.mergeStripTimestamps,
+      });
+      toastStore.success(t("transcripts.mergeSuccess", {
+        videos: res.video_count, words: res.total_words, tokens: res.estimated_tokens,
+      }), {
+        action: { label: t("common.openFile"), onClick: () => void uiStore.openPath(res.path) },
+      });
+      return res;
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+      return null;
+    } finally {
+      this.exportingMerge = false;
     }
   }
 
@@ -873,6 +923,7 @@ class TranscriptsStore {
     this.cancellingSingle = false;
     this.activeSingleJobId = null;
     this.jobsReqSeq = 0;
+    this.filesReqSeq++;
     this.previewReqSeq = 0;
     this.dirSearchReqSeq = 0;
     this.singleProgress = null;
@@ -889,6 +940,9 @@ class TranscriptsStore {
     this.previewRootDir = "";
     this.previewFiles = [];
     this.previewFileFilter = "";
+    this.previewChannelFilter = "all";
+    this.mergeStripTimestamps = false;
+    this.exportingMerge = false;
     this.selectedFilePath = null;
     this.previewResult = null;
     this.previewQuery = "";

@@ -1,3 +1,4 @@
+export { clipboardStore } from "./clipboard.svelte";
 export { toastStore, type ToastItem, type ToastVariant } from "./toast.svelte";
 export { logsStore, type LogEntry, type LogLevel, type LogSource } from "./logs.svelte";
 export {

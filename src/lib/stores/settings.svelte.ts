@@ -93,6 +93,7 @@ class SettingsStore {
           ...saved,
           // Rust omits optional values cleared by validation.
           rate_limit: saved.rate_limit ?? null,
+          subtitle_format: saved.subtitle_format ?? null,
           proxy_url: saved.proxy_url ?? null,
           download_archive_path: saved.download_archive_path ?? null,
           download_presets: saved.download_presets ?? next.download_presets,
