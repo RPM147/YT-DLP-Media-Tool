@@ -1,14 +1,14 @@
-# RPM's Media Tool v3.2
+# RPM's Media Tool v3.3
 
 **English** | [Türkçe](README.tr.md)
 
-Download video and audio, schedule a batch, preview streams and build searchable transcript archives on Windows x64. Version 3.2.0 uses Rust, Tauri v2 and Svelte 5. English is the default language. Turkish is available in Settings.
+Download video and audio, schedule a batch, preview streams and build searchable transcript archives on Windows x64. Version 3.3.0 uses Rust, Tauri v2 and Svelte 5. English is the default language. To switch to Turkish, open **Settings → General → Language**.
 
 See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 
 ## Install on Windows
 
-1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.2.0/RPMs-Media-Tool_3.2.0_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.2.0/RPMs-Media-Tool_3.2.0_x64-setup.exe.sha256) from [v3.2.0](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.2.0). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
+1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.3.0/RPMs-Media-Tool_3.3.0_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.3.0/RPMs-Media-Tool_3.3.0_x64-setup.exe.sha256) from [v3.3.0](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.3.0). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
 2. Launch **RPM's Media Tool**. If the top banner lists missing tools, choose **Install All Missing**. Internet access is required for these downloads. The FFmpeg archive supplies `ffmpeg`, `ffprobe` and `ffplay` together.
 3. Open **Settings → Tools & Updates** to review tool paths and versions. Choose **Check for Updates** to compare the app version with the latest GitHub release. **Reinstall / Update** next to `yt-dlp` refreshes its managed copy.
 4. Paste a URL into **Download**, select the format and output folder, then choose **Download Now** or **Add to Queue**.
@@ -16,7 +16,7 @@ See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 The installer is unsigned. In PowerShell, run the following in the download folder and compare the hash with the first field in the checksum file. The five external tools are separate and can require several hundred MiB of additional space.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.2.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.3.0_x64-setup.exe
 ```
 
 ### How tools are selected
@@ -53,6 +53,30 @@ Under **When queue finishes**, choose a one-time action. **Open Output Folder** 
 **Desktop integration** includes tray controls, optional close-to-tray, Windows taskbar progress and completion notifications. By default, the app keeps Windows awake during downloads, transcript jobs and scheduled queue waits. The display can still turn off.
 
 Choose Catppuccin Mocha or Latte and a custom accent. For authorized private media, select a browser profile or a Netscape `cookies.txt` file. The app saves your cookie source in `settings.json` and restores it on startup. A locked browser database prompts you to retry or switch sources.
+
+### What's new in v3.3
+
+#### Clipboard watcher
+
+Clipboard watching is off by default. Turn it on in **Settings → General**. When you copy a supported media link, a banner immediately offers **Load in Download** and **Add to Queue**. The watcher never writes clipboard contents to disk or logs. Click **Clipboard Watch · ON** in the sidebar to turn it off.
+
+#### Subtitle selection and subtitles-only downloads
+
+In **Subtitle Options**, click the language chips for detected manual or automatic tracks, or enter language codes. Automatic tracks carry an **auto** label. Enable **Include auto-generated captions** (`--write-auto-subs`) to download them.
+
+Keep the original format or convert subtitles to SRT, VTT, ASS or LRC (`--convert-subs`). You can embed subtitles in MP4, MKV or WebM video (`--embed-subs`). To save just the subtitle files, choose **Subtitles Only** (`--skip-download`).
+
+#### Copy for LLM and combined Markdown export
+
+In **Transcripts → Preview & Search**, a badge shows the approximate token count. **Copy for LLM** copies the preview as clean Markdown with timestamps removed.
+
+Filter by channel or filename and choose **Export Combined Markdown**, or use **Merge .md** for a job in **Job History**. You can strip timestamps from the export. If the same transcript appears as both `.md` and `.txt`, the combined file includes only the Markdown copy.
+
+#### Verified app updates
+
+In **Settings → Tools & Updates**, check for updates and choose **Download & Verify (SHA256)**. The app streams the installer from the official GitHub release. You can follow progress or cancel the download. The app checks the installer against the release’s `.sha256` file or GitHub’s SHA256 digest. If both are available, they must agree.
+
+Choose **Launch Installer & Quit** after verification. If downloads, queue jobs or transcript jobs are active, the app asks for confirmation before cancelling them. It rechecks the installer, launches it and shuts down cleanly.
 
 ## Data and migration
 
@@ -127,6 +151,7 @@ All phases are complete. The [Python v2.3 source](https://github.com/RPM147/YT-D
 | 8 | Dependency audit, desktop hardening, search memory limits, UI race fixes and v3.0.0 release | Complete |
 | v3.1 | Advanced download options, queue export and per-item controls, playback headers, saved cookie source, update checks, Windows CI and automated NSIS releases | Complete |
 | v3.2 | Download presets, stream picker, optional download archive, duplicate link detection, Windows sleep prevention and one-time actions when the queue finishes | Complete |
+| v3.3 | Optional clipboard watcher, subtitle selection and subtitles-only downloads, Copy for LLM and combined Markdown export, in-app installer download and launch with SHA256 verification | Complete |
 
 ## Credits and license
 

@@ -746,8 +746,8 @@ mod tests {
         fs::write(&path, b"fixture").unwrap();
         let path = dunce::canonicalize(path).unwrap();
         *state.verified_app_update.lock().unwrap() = Some(AppUpdateDownloadResult {
-            version: "3.3.0".into(),
-            latest_tag: "v3.3.0".into(),
+            version: "3.4.0".into(),
+            latest_tag: "v3.4.0".into(),
             installer_name: "test-setup.exe".into(),
             path: path.display().to_string(),
             sha256: tools::updater::compute_file_sha256(&path).unwrap(),
@@ -949,7 +949,7 @@ mod tests {
     fn app_info_has_expected_metadata() {
         let info = build_app_info();
         assert_eq!(info.name, "RPM's Media Tool");
-        assert_eq!(info.version, "3.2.0");
+        assert_eq!(info.version, "3.3.0");
         assert_eq!(info.app_id, "rpms.mediatool.downloader.3.0");
         assert!(!info.platform.is_empty());
     }
