@@ -14,12 +14,17 @@ fn checked_path(raw: &str) -> AppResult<&Path> {
         [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &s[2..],
         _ => s,
     };
+    let device_prefix: String = s
+        .chars()
+        .take(4)
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
     if s.is_empty()
         || raw.contains(char::is_control)
         || rest.contains(':')
         || s.split(['/', '\\']).any(|part| part.trim_end() == "..")
-        || s.starts_with(r"\\.\")
-        || s.starts_with(r"\\?\")
+        || device_prefix == r"\\.\"
+        || device_prefix == r"\\?\"
     {
         return Err(AppError::Validation("Invalid local media path".into()));
     }
@@ -48,6 +53,11 @@ pub fn validate_output_dir(raw: Option<&str>, fallback_parent: &Path) -> AppResu
     let dir = match raw {
         Some(s) if !s.trim().is_empty() => {
             let path = checked_path(s)?;
+            if !path.is_absolute() {
+                return Err(AppError::Validation(
+                    "Output directory must be an absolute path".into(),
+                ));
+            }
             fs::create_dir_all(path)?;
             path
         }

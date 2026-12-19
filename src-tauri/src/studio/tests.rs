@@ -66,6 +66,23 @@ fn probe_streams_chapters_and_wire_shapes() {
     .unwrap();
     assert!(audio.has_audio && !audio.has_video);
     assert_eq!(audio.duration_seconds, 5.);
+    let mkv_tags = parse_ffprobe_json(
+        r#"{
+        "format":{"duration":"N/A"},
+        "streams":[
+            {"codec_type":"video","codec_name":"vp9","tags":{"DURATION":"00:01:30.250000000"}},
+            {"codec_type":"audio","codec_name":"opus","tags":{"duration":"00:01:30.500000000"}}
+        ],
+        "chapters":[
+            {"start_time":"0","end_time":"30","tags":{"TITLE":"Upper Chapter"}}
+        ]
+    }"#,
+        Path::new("stream.mkv"),
+        128,
+    )
+    .unwrap();
+    assert_eq!(mkv_tags.duration_seconds, 90.5);
+    assert_eq!(mkv_tags.chapters[0].title, "Upper Chapter");
     assert!(parse_ffprobe_json("bad", Path::new("a"), 1).is_err());
     let req: CompressTargetRequest =
         serde_json::from_str(r#"{"input_path":"clip","target_mb":10}"#).unwrap();
@@ -150,6 +167,28 @@ fn paths_and_publication_reject_traversal_ads_and_collisions() {
             Err(AppError::Validation(_))
         ));
     }
+    for raw in [
+        r"\\.\COM1",
+        r"\\?\C:\Windows\win.ini",
+        "//./COM1",
+        "//./pipe/studio",
+        "//?/C:/Windows/win.ini",
+        r"\/.\COM1",
+        r"\\?/C:/tmp",
+    ] {
+        assert!(matches!(
+            validate_media_input_path(raw),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_output_dir(Some(raw), &root),
+            Err(AppError::Validation(_))
+        ));
+    }
+    assert!(matches!(
+        validate_output_dir(Some("relative-subdir"), &root),
+        Err(AppError::Validation(_))
+    ));
     let part = PartFileGuard::new(&root, "a", "MP4").unwrap();
     let path = part.path.clone();
     assert!(path.to_string_lossy().ends_with(".part.MP4"));
@@ -297,7 +336,11 @@ fn args_preserve_paths_metadata_mapping_and_rate_constraints() {
             && pair(&pass1, "-passlogfile", "log prefix")
             && pair(&pass1, "-an", "-f")
     );
-    assert!(pair(&pass1, "-vf", "scale=-2:'min(ih,720)'"));
+    assert!(pair(
+        &pass1,
+        "-vf",
+        "scale=-2:'max(2,trunc(min(ih,720)/2)*2)'"
+    ));
     assert_eq!(
         pass1.last().unwrap(),
         if cfg!(windows) { "NUL" } else { "/dev/null" }
@@ -316,9 +359,13 @@ fn args_preserve_paths_metadata_mapping_and_rate_constraints() {
                 && pair(&hw, "-c:v", "h264_amf")
         );
         assert!(!hw.iter().any(|a| a.starts_with("-pass")));
+        let expected_vf = match height {
+            Some(h) => format!("scale=-2:'max(2,trunc(min(ih,{h})/2)*2)'"),
+            None => "scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)'".into(),
+        };
         for args in [second, hw] {
             assert!(
-                pair(&args, "-map", "0:v:0")
+                pair(&args, "-map", "0:V:0")
                     && pair(&args, "-pix_fmt", "yuv420p")
                     && pair(&args, "-b:v", "1000k")
             );
@@ -326,10 +373,7 @@ fn args_preserve_paths_metadata_mapping_and_rate_constraints() {
             assert_eq!(pair(&args, "-c:a", "aac"), audio);
             assert_eq!(pair(&args, "-b:a", "128k"), audio);
             assert_eq!(args.iter().any(|a| a == "-an"), !audio);
-            assert_eq!(
-                pair(&args, "-vf", "scale=-2:'min(ih,480)'"),
-                height.is_some()
-            );
+            assert!(pair(&args, "-vf", &expected_vf));
             assert!(pair(&args, "-movflags", "+faststart"));
             assert_eq!(args.last().unwrap(), "out.part.mp4");
         }

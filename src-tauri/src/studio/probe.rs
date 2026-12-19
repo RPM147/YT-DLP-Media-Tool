@@ -19,6 +19,25 @@ fn integer(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
+fn tag_str<'a>(tags: &'a Value, key: &str) -> Option<&'a str> {
+    tags.as_object()?
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .and_then(|(_, v)| v.as_str())
+}
+
+fn hms_duration(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split(':');
+    let h = parts.next()?.parse::<u64>().ok()?;
+    let m = parts.next()?.parse::<u64>().ok()?;
+    let s = parts.next()?.parse::<f64>().ok()?;
+    if parts.next().is_some() || m >= 60 || !(0.0..60.0).contains(&s) || !s.is_finite() {
+        return None;
+    }
+    let total = (h as f64) * 3600.0 + (m as f64) * 60.0 + s;
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
 pub fn parse_ffprobe_json(raw: &str, path: &Path, size_bytes: u64) -> AppResult<MediaProbeInfo> {
     let data: Value = serde_json::from_str(raw)?;
     if !data.is_object() {
@@ -39,7 +58,11 @@ pub fn parse_ffprobe_json(raw: &str, path: &Path, size_bytes: u64) -> AppResult<
         .unwrap_or_else(|| {
             streams
                 .iter()
-                .filter_map(|s| number(&s["duration"]))
+                .filter_map(|s| {
+                    number(&s["duration"])
+                        .filter(|n| *n > 0.)
+                        .or_else(|| tag_str(&s["tags"], "duration").and_then(hms_duration))
+                })
                 .fold(0.0, f64::max)
         });
     let mut chapters: Vec<_> = data["chapters"]
@@ -50,7 +73,7 @@ pub fn parse_ffprobe_json(raw: &str, path: &Path, size_bytes: u64) -> AppResult<
         .filter_map(|(idx, c)| {
             ChapterInfo::validated(
                 idx,
-                c["tags"]["title"].as_str(),
+                tag_str(&c["tags"], "title"),
                 number(&c["start_time"])?,
                 number(&c["end_time"])?,
             )

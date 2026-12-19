@@ -106,6 +106,26 @@ describe("Svelte 5 component rendering and user interactions", () => {
     await unmount(comp);
   });
 
+  it("marks a clicked chapter chip as selected even with sub-millisecond boundaries", async () => {
+    const chapters = [
+      { title: "Start", start_time: 0, end_time: 10.1236 },
+      { title: "Precise", start_time: 10.1236, end_time: 25.5674 },
+      { title: "End", start_time: 25.5674, end_time: 60 },
+    ];
+    const comp = mount(TimelineTrimmer, { target: document.body, props: {
+      duration: 60, chapters, startTime: null, endTime: null,
+    } });
+    flushSync();
+    const chip = (title: string) =>
+      Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes(title))!;
+    chip("Precise").click();
+    flushSync();
+    expect(chip("Precise").getAttribute("aria-pressed")).toBe("true");
+    expect(chip("Start").getAttribute("aria-pressed")).toBe("false");
+    expect(chip("End").getAttribute("aria-pressed")).toBe("false");
+    await unmount(comp);
+  });
+
   it("expands a bare timeline and clamps slider keys, track clicks and pointer drags", async () => {
     const comp = mount(TimelineTrimmer, { target: document.body, props: {
       duration: 100, chapters: [], startTime: null, endTime: null,

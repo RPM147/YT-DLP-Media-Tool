@@ -114,13 +114,17 @@ fn video_args(
     has_audio: bool,
 ) -> Vec<String> {
     let mut args = base_args();
-    args.extend(["-i", &input.to_string_lossy(), "-map", "0:v:0"].map(String::from));
+    // Uppercase V maps the first non-attached-picture video stream (skips cover art).
+    args.extend(["-i", &input.to_string_lossy(), "-map", "0:V:0"].map(String::from));
     if has_audio {
         args.extend(["-map", "0:a:0?"].map(String::from));
     }
-    if let Some(h) = max_height {
-        args.extend(["-vf".into(), format!("scale=-2:'min(ih,{h})'")]);
-    }
+    // Always guarantee even dimensions for yuv420p (odd widths/heights fail libx264 and HW encoders).
+    let scale = match max_height {
+        Some(h) => format!("scale=-2:'max(2,trunc(min(ih,{h})/2)*2)'"),
+        None => "scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)'".into(),
+    };
+    args.extend(["-vf".into(), scale]);
     let vk = plan.video_kbps;
     args.extend(["-c:v", codec, "-b:v", &format!("{vk}k")].map(String::from));
     if codec != "libx264" {

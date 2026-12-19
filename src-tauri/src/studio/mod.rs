@@ -424,12 +424,13 @@ impl Job<'_> {
         let input = Path::new(&probe.path);
         let dir = validate_output_dir(request.output_dir.as_deref(), parent(input)?)?;
         let count = indices.len();
+        let width = probe.chapters.len().to_string().len().max(2);
         let mut result = self.start(StudioJobKind::ChapterSplit, count, &probe, &dir);
         for (index, &i) in indices.iter().enumerate() {
             self.check_cancelled()?;
             let chapter = &probe.chapters[i];
             let stem = sanitize_windows_filename(
-                &format!("{:02} - {}", i + 1, chapter.title),
+                &format!("{:0width$} - {}", i + 1, chapter.title),
                 "Chapter",
                 110,
             );

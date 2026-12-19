@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Ensure FFmpeg Studio compression always outputs even dimensions for `yuv420p` (fixing crashes on odd-width or odd-height videos across both `libx264` and hardware encoders) and selects the first non-cover-art video stream (`0:V:0`).
+- Reject forward-slash/mixed-slash Windows device paths and relative output folders in FFmpeg Studio path validation.
+- Support case-insensitive chapter title tags and Matroska/WebM stream `DURATION` tag fallbacks when probing media files in Studio.
+- Preserve active selection state on Visual Trimmer chapter chips when chapter timestamps have sub-millisecond fractional digits.
+
 ## [3.4.0] - 2026-12-19
 
 ### Added

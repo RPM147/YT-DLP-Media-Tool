@@ -151,7 +151,7 @@
       <p class="text-(--text-muted)">{t("trim.hint")}</p>
       <div class="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto">
         {#each chapters as chapter, i (i)}
-          {@const selected = active && start <= chapter.start_time && end >= chapter.end_time}
+          {@const selected = active && start <= chapter.start_time + 0.0006 && end >= chapter.end_time - 0.0006}
           <button type="button" {disabled} aria-pressed={selected}
             class={selected ? "btn-primary px-2 py-1" : "btn-secondary px-2 py-1"}
             onclick={(e) => {
