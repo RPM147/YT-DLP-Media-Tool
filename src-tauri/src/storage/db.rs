@@ -364,7 +364,7 @@ impl Database {
 
         let rows = if let Some(q) = trimmed_query {
             let folded = unicode_fold(q);
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, title, url, ext, size_mb, output_dir, file_path, created_at
                  FROM download_history
                  WHERE unicode_contains(title, ?1)
@@ -376,7 +376,7 @@ impl Database {
             let mapped = stmt.query_map(params![folded, effective_limit], map_history_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, title, url, ext, size_mb, output_dir, file_path, created_at
                  FROM download_history
                  ORDER BY created_at DESC, rowid DESC
@@ -485,7 +485,7 @@ impl Database {
 
     pub fn list_queue_items(&self) -> AppResult<Vec<QueueItemRecord>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at
              FROM queue_items
              ORDER BY sort_order ASC, created_at ASC, rowid ASC",
@@ -498,11 +498,9 @@ impl Database {
 
     pub fn has_queued_items(&self) -> AppResult<bool> {
         let conn = self.lock_conn()?;
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued')",
-            [],
-            |row| row.get(0),
-        )?;
+        let exists: i64 = conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued')")?
+            .query_row([], |row| row.get(0))?;
         Ok(exists != 0)
     }
 
@@ -565,12 +563,13 @@ impl Database {
         let conn = self.lock_conn()?;
         let now = now_utc_iso();
         let progress_pct = sanitize_progress_pct(progress_pct);
-        let changed = conn.execute(
-            "UPDATE queue_items
+        let changed = conn
+            .prepare_cached(
+                "UPDATE queue_items
              SET progress_pct = ?2, updated_at = ?3
              WHERE id = ?1 AND status = 'downloading'",
-            params![id, progress_pct, now],
-        )?;
+            )?
+            .execute(params![id, progress_pct, now])?;
         Ok(changed > 0)
     }
 
@@ -860,7 +859,7 @@ impl Database {
 
     pub fn list_transcript_queue_items(&self) -> AppResult<Vec<TranscriptQueueRecord>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, url, request_json, status, error_msg, sort_order, created_at, updated_at
              FROM transcript_queue
              ORDER BY sort_order ASC, created_at ASC, rowid ASC",
@@ -873,11 +872,11 @@ impl Database {
 
     pub fn has_queued_transcript_items(&self) -> AppResult<bool> {
         let conn = self.lock_conn()?;
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM transcript_queue WHERE status = 'queued')",
-            [],
-            |row| row.get(0),
-        )?;
+        let exists: i64 = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM transcript_queue WHERE status = 'queued')",
+            )?
+            .query_row([], |row| row.get(0))?;
         Ok(exists != 0)
     }
 
@@ -1169,7 +1168,7 @@ impl Database {
 
         let jobs = if let Some(q) = trimmed_query {
             let folded = unicode_fold(q);
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, channel_name, url, output_dir, output_format, processed_count, skipped_count,
                         status, report_path, index_path, videos_json_path, videos_csv_path, created_at, finished_at
                  FROM transcript_jobs
@@ -1184,7 +1183,7 @@ impl Database {
                 stmt.query_map(params![folded, effective_limit], map_transcript_job_row)?;
             mapped.collect::<Result<Vec<_>, _>>()?
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, channel_name, url, output_dir, output_format, processed_count, skipped_count,
                         status, report_path, index_path, videos_json_path, videos_csv_path, created_at, finished_at
                  FROM transcript_jobs
@@ -1256,6 +1255,9 @@ fn sanitize_progress_pct(value: f64) -> f64 {
 }
 
 fn unicode_fold(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
     input
         .to_lowercase()
         .chars()
@@ -1289,6 +1291,14 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
         )?;
     }
 
+    // Keep the pending subset ordered for both EXISTS and FIFO claims,
+    // including databases that have already applied v1.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_queue_pending
+             ON queue_items(sort_order, created_at) WHERE status = 'queued';
+         CREATE INDEX IF NOT EXISTS idx_transcript_pending
+             ON transcript_queue(sort_order, created_at) WHERE status = 'queued';",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -1454,6 +1464,49 @@ pub fn parse_legacy_history_entries(raw: &str) -> Vec<NewHistoryEntry> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn folding_matches_original_for_ascii_and_mixed_unicode() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        for input in [
+            "",
+            &ascii,
+            "İIıi I\u{0307} ÇĞÖŞÜ café e\u{301} ΣΟΣ",
+            &format!("{ascii}İ"),
+        ] {
+            let original: String = input
+                .to_lowercase()
+                .chars()
+                .filter(|&ch| ch != '\u{0307}')
+                .map(|ch| if ch == 'ı' { 'i' } else { ch })
+                .collect();
+            assert_eq!(unicode_fold(input), original);
+        }
+    }
+
+    #[test]
+    fn pending_indexes_are_installed_on_existing_v1_databases() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("existing.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(MIGRATION_V1_SQL).unwrap();
+        old.execute_batch(
+            "INSERT INTO schema_migrations VALUES(1, '');
+            INSERT INTO queue_items VALUES('a','','','','queued',0,NULL,0,'','');
+            INSERT INTO transcript_queue VALUES('b','','','queued',NULL,0,'','');",
+        )
+        .unwrap();
+        drop(old);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.applied_migrations().unwrap(), [1]);
+        assert!(db.has_queued_items().unwrap() && db.has_queued_transcript_items().unwrap());
+        assert_eq!(db.claim_next_queued_item().unwrap().unwrap().id, "a");
+        assert_eq!(
+            db.claim_next_queued_transcript_item().unwrap().unwrap().id,
+            "b"
+        );
+        assert!(!db.has_queued_items().unwrap() && !db.has_queued_transcript_items().unwrap());
+    }
 
     #[test]
     fn file_database_enables_wal_and_creates_all_phase1_tables() {

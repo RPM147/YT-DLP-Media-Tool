@@ -179,38 +179,41 @@
 
   function buildLineSegments(
     line: string,
-    lineMatches: TranscriptSearchMatch[] | undefined
+    lineMatches: TranscriptSearchMatch[]
   ): LineSegment[] {
-    if (!lineMatches || lineMatches.length === 0) {
-      return [{ text: line, highlighted: false }];
-    }
-
-    const chars = Array.from(line);
+    // Rust reports code points. Walk UTF-16 only up to the last highlight.
     const segments: LineSegment[] = [];
-    let cursor = 0;
-
+    let column = 0;
+    let offset = 0;
+    function appendUntil(target: number, highlighted: boolean) {
+      const start = offset;
+      while (column < target && offset < line.length) {
+        offset += line.codePointAt(offset)! > 0xffff ? 2 : 1;
+        column++;
+      }
+      if (offset > start) segments.push({ text: line.slice(start, offset), highlighted });
+    }
     for (const m of lineMatches) {
-      const start = Math.max(cursor, Math.min(chars.length, m.column_start));
-      const end = Math.max(start, Math.min(chars.length, m.column_end));
-      if (start > cursor) {
-        segments.push({ text: chars.slice(cursor, start).join(""), highlighted: false });
-      }
-      if (end > start) {
-        segments.push({ text: chars.slice(start, end).join(""), highlighted: true });
-      }
-      cursor = end;
+      appendUntil(m.column_start, false);
+      appendUntil(m.column_end, true);
     }
-    if (cursor < chars.length) {
-      segments.push({ text: chars.slice(cursor).join(""), highlighted: false });
-    }
+    if (offset < line.length) segments.push({ text: line.slice(offset), highlighted: false });
     return segments;
   }
 
-  let previewLines = $derived(
-    transcriptsStore.previewResult
-      ? transcriptsStore.previewResult.body.split(/\r?\n/)
-      : []
-  );
+  const pageSize = 400;
+  // A new preview resets the override. Search results always expose every highlight.
+  let lineLimit = $derived.by(() => {
+    const preview = transcriptsStore.previewResult;
+    return preview?.query || preview?.matches.length ? Infinity : pageSize;
+  });
+  const previewLines = $derived.by(() => {
+    const body = transcriptsStore.previewResult?.body ?? "";
+    const lines = body.split(/\r?\n/, Number.isFinite(lineLimit) ? lineLimit + 1 : undefined);
+    const more = lines.length > lineLimit;
+    if (more) lines.pop();
+    return { lines, more };
+  });
 
   let previewFrontmatterEntries = $derived(
     transcriptsStore.previewResult
@@ -1533,29 +1536,41 @@
           </div>
 
           <div class="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed" style="background-color: var(--bg-crust);">
-            {#each previewLines as line, idx (idx)}
+            {#each previewLines.lines as line, idx (idx)}
               {@const lineNo = idx + 1}
-              {@const segs = buildLineSegments(line, previewMatchesByLine.get(lineNo))}
+              {@const hits = previewMatchesByLine.get(lineNo)}
               <div class="flex gap-3 hover:bg-white/5">
                 <span class="tabular-nums w-10 shrink-0 select-none text-right" style="color: var(--overlay-0);">
                   {lineNo}
                 </span>
                 <span class="min-w-0 flex-1 whitespace-pre-wrap break-words" style="color: var(--text-primary);">
-                  {#each segs as seg, sIdx (sIdx)}
-                    {#if seg.highlighted}
-                      <mark
-                        class="rounded px-0.5"
-                        style="background-color: rgba(var(--yellow-rgb), 0.35); color: var(--text-primary);"
-                      >
+                  {#if hits}
+                    {#each buildLineSegments(line, hits) as seg, sIdx (sIdx)}
+                      {#if seg.highlighted}
+                        <mark
+                          class="rounded px-0.5"
+                          style="background-color: rgba(var(--yellow-rgb), 0.35); color: var(--text-primary);"
+                        >{seg.text}</mark>
+                      {:else}
                         {seg.text}
-                      </mark>
-                    {:else}
-                      {seg.text}
-                    {/if}
-                  {/each}
+                      {/if}
+                    {/each}
+                  {:else}
+                    {line}
+                  {/if}
                 </span>
               </div>
             {/each}
+            {#if previewLines.more}
+              <div class="mt-3 flex justify-center gap-2">
+                <button type="button" class="btn-secondary px-3 py-1.5 text-xs" onclick={() => (lineLimit += pageSize)}>
+                  {t("transcripts.previewMore")}
+                </button>
+                <button type="button" class="btn-secondary px-3 py-1.5 text-xs" onclick={() => (lineLimit = Infinity)}>
+                  {t("transcripts.previewAll")}
+                </button>
+              </div>
+            {/if}
           </div>
         {:else}
           <div class="flex flex-1 items-center justify-center p-8 text-center text-xs" style="color: var(--text-muted);">

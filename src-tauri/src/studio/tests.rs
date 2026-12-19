@@ -446,6 +446,46 @@ fn assert_clean(manager: &StudioManager) {
 }
 
 #[tokio::test]
+async fn encoder_cache_reuses_success_and_reprobes_on_binary_change() {
+    let tmp = tempdir().unwrap();
+    let manager = manager(tmp.path());
+    let exe = media_stub(tmp.path(), "studio_ffmpeg", &[]);
+    let inputs = exe.with_extension("inputs");
+    let first = manager.list_encoders(&exe).await.unwrap();
+    // Without the fixture input, a real probe will fail.
+    fs::remove_file(&inputs).unwrap();
+    assert_eq!(manager.list_encoders(&exe).await.unwrap(), first);
+
+    let modified = exe.metadata().unwrap().modified().unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&exe)
+        .unwrap()
+        .set_modified(modified + std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(manager.list_encoders(&exe).await.is_err());
+    fs::write(&inputs, "").unwrap();
+    assert_eq!(manager.list_encoders(&exe).await.unwrap(), first);
+
+    let file = fs::OpenOptions::new().write(true).open(&exe).unwrap();
+    let meta = file.metadata().unwrap();
+    file.set_len(meta.len() + 1).unwrap();
+    file.set_modified(meta.modified().unwrap()).unwrap();
+    drop(file);
+    fs::remove_file(&inputs).unwrap();
+    assert!(manager.list_encoders(&exe).await.is_err());
+}
+
+#[test]
+fn speed_replacement_keeps_only_the_latest_value() {
+    let mut tracker = FfmpegProgressTracker::default();
+    for speed in ["1.234x", "2x", "1.5x"] {
+        tracker.update(&format!("speed={speed}"), 10.);
+        assert_eq!(tracker.speed_text.as_deref(), Some(speed));
+    }
+}
+
+#[tokio::test]
 async fn native_probe_encoders_and_sorted_unique_split() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();

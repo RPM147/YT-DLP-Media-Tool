@@ -347,13 +347,18 @@ fn frontmatter_value_to_str(value: &Value) -> String {
 /// Splits YAML frontmatter and body from Markdown text, normalizing all frontmatter values to strings.
 /// Matches standalone `---` delimiter lines so `---` inside title/channel values never splits frontmatter.
 pub fn split_md_frontmatter(content: &str) -> (BTreeMap<String, String>, String) {
+    let (fields, body) = frontmatter_and_body(content);
+    (fields, body.to_owned())
+}
+
+pub(super) fn markdown_parts(content: &str) -> (&str, &str) {
     let clean = content.trim_start_matches('\u{feff}');
     let rest = if let Some(after) = clean.strip_prefix("---\r\n") {
         after
     } else if let Some(after) = clean.strip_prefix("---\n") {
         after
     } else {
-        return (BTreeMap::new(), clean.to_string());
+        return ("", clean);
     };
 
     let mut offset = 0usize;
@@ -368,12 +373,17 @@ pub fn split_md_frontmatter(content: &str) -> (BTreeMap<String, String>, String)
     }
 
     let Some((header_end, body_start)) = closing_range else {
-        return (BTreeMap::new(), clean.to_string());
+        return ("", clean);
     };
 
     let header = &rest[..header_end];
     let body = &rest[body_start..];
 
+    (header, body.trim_start_matches(['\r', '\n']))
+}
+
+pub(super) fn frontmatter_and_body(content: &str) -> (BTreeMap<String, String>, &str) {
+    let (header, body) = markdown_parts(content);
     let mut fields = BTreeMap::new();
     for line in header.lines() {
         let Some((raw_key, raw_value)) = line.split_once(':') else {
@@ -391,40 +401,33 @@ pub fn split_md_frontmatter(content: &str) -> (BTreeMap<String, String>, String)
         fields.insert(key.to_string(), parsed);
     }
 
-    let trimmed_body = body.trim_start_matches(['\r', '\n']).to_string();
-    (fields, trimmed_body)
+    (fields, body)
 }
 
-const FRONTMATTER_FAST_READ_BYTES: u64 = 16 * 1024;
+pub(super) const FRONTMATTER_FAST_READ_BYTES: usize = 16 * 1024;
+
+pub(super) fn read_file_head<'a>(path: &Path, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut file = File::open(path).ok()?.take(buf.len() as u64);
+    let len = std::io::copy(&mut file, &mut &mut buf[..]).ok()? as usize;
+    Some(&buf[..len])
+}
 
 /// Parses YAML frontmatter from a Markdown file on disk into string key/value pairs.
 /// Reads only the first 16 KiB in the common case, falling back to a full read only if
 /// an opening frontmatter block extends past 16 KiB.
 pub fn parse_md_frontmatter(md_path: &Path) -> BTreeMap<String, String> {
-    let Ok(file) = File::open(md_path) else {
+    let mut buf = [0; FRONTMATTER_FAST_READ_BYTES + 1];
+    let Some(head) = read_file_head(md_path, &mut buf) else {
         return BTreeMap::new();
     };
-    let mut head = Vec::new();
-    if file
-        .take(FRONTMATTER_FAST_READ_BYTES + 1)
-        .read_to_end(&mut head)
-        .is_err()
-    {
-        return BTreeMap::new();
-    }
-
-    let truncated = head.len() as u64 > FRONTMATTER_FAST_READ_BYTES;
-    if truncated {
-        head.truncate(FRONTMATTER_FAST_READ_BYTES as usize);
-    }
-
-    let content = String::from_utf8_lossy(&head);
+    let truncated = head.len() > FRONTMATTER_FAST_READ_BYTES;
+    let content = String::from_utf8_lossy(&head[..head.len().min(FRONTMATTER_FAST_READ_BYTES)]);
     let clean = content.trim_start_matches('\u{feff}');
     if !clean.starts_with("---\n") && !clean.starts_with("---\r\n") {
         return BTreeMap::new();
     }
 
-    let (fields, _) = split_md_frontmatter(&content);
+    let (fields, _) = frontmatter_and_body(&content);
     if !fields.is_empty() || !truncated {
         return fields;
     }
@@ -433,7 +436,7 @@ pub fn parse_md_frontmatter(md_path: &Path) -> BTreeMap<String, String> {
         return BTreeMap::new();
     };
     let full_content = String::from_utf8_lossy(&full_bytes);
-    split_md_frontmatter(&full_content).0
+    frontmatter_and_body(&full_content).0
 }
 
 pub fn build_metadata_videos_list(selected_videos: &[TranscriptVideo]) -> Vec<MetadataVideoRow> {

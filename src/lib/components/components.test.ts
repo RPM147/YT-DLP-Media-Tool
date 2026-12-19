@@ -941,6 +941,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
     }
     expect(widthAssignments).toBe(0);
     expect(mockCtx.stroke).toHaveBeenCalled();
+    // Each pair of adjacent samples contributes one identical curve to both paths.
+    const curves = mockCtx.quadraticCurveTo.mock.calls;
+    expect(curves).toHaveLength(2 * 39);
+    expect(curves.slice(0, 39)).toEqual(curves.slice(39));
 
     // Active pulse dot must stay strictly inside canvas bounds [4, width - 4]
     const lastArc = arcCalls.at(-1);

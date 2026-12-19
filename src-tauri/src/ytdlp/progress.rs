@@ -238,25 +238,16 @@ pub fn parse_eta_seconds(raw: &str) -> Option<u64> {
     if is_na_token(t) {
         return None;
     }
-    let parts: Vec<&str> = t.split(':').collect();
-    match parts.as_slice() {
-        [mm, ss] => {
-            let m = mm.parse::<u64>().ok()?;
-            let s = ss.parse::<u64>().ok()?;
-            Some(m.saturating_mul(60).saturating_add(s))
-        }
-        [hh, mm, ss] => {
-            let h = hh.parse::<u64>().ok()?;
-            let m = mm.parse::<u64>().ok()?;
-            let s = ss.parse::<u64>().ok()?;
-            Some(
-                h.saturating_mul(3600)
-                    .saturating_add(m.saturating_mul(60))
-                    .saturating_add(s),
-            )
-        }
-        _ => None,
-    }
+    let mut parts = t.rsplit(':');
+    let seconds = parts.next()?.parse::<u64>().ok()?;
+    let minutes = parts.next()?.parse::<u64>().ok()?;
+    let hours = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    parts.next().is_none().then(|| {
+        hours
+            .saturating_mul(3600)
+            .saturating_add(minutes.saturating_mul(60))
+            .saturating_add(seconds)
+    })
 }
 
 pub fn format_speed(bytes_per_sec: f64) -> String {
@@ -290,27 +281,21 @@ pub fn format_eta(seconds: u64) -> String {
 
 fn parse_structured_download_progress(rest: &str) -> Option<ProgressSnapshot> {
     // 12 fields after `RPM_DL|`; filename is last so '|' inside titles/filenames stays intact.
-    let parts: Vec<&str> = rest.splitn(12, '|').collect();
-    if parts.len() < 12 {
-        return None;
-    }
-
-    let status = parts[0].trim().to_ascii_lowercase();
-    let downloaded_bytes = parse_opt_u64(parts[1]).unwrap_or(0);
-    let total_bytes = parse_opt_u64(parts[2]).or_else(|| parse_opt_u64(parts[3]));
-    let raw_percent = parts[4].trim();
-    let raw_speed = parts[5];
-    let raw_speed_str = parts[6].trim();
-    let raw_eta = parts[7];
-    let raw_eta_str = parts[8].trim();
-    let fragment_index = parse_opt_u64(parts[9]);
-    let fragment_count = parse_opt_u64(parts[10]);
-    let filename = parts
-        .get(11)
-        .copied()
-        .map(str::trim)
-        .filter(|s| !is_na_token(s))
-        .map(ToString::to_string);
+    let mut fields = rest.splitn(12, '|');
+    let status = fields.next()?.trim().to_ascii_lowercase();
+    let downloaded_bytes = parse_opt_u64(fields.next()?).unwrap_or(0);
+    let total = fields.next()?;
+    let estimate = fields.next()?;
+    let total_bytes = parse_opt_u64(total).or_else(|| parse_opt_u64(estimate));
+    let raw_percent = fields.next()?.trim();
+    let raw_speed = fields.next()?;
+    let raw_speed_str = fields.next()?.trim();
+    let raw_eta = fields.next()?;
+    let raw_eta_str = fields.next()?.trim();
+    let fragment_index = parse_opt_u64(fields.next()?);
+    let fragment_count = parse_opt_u64(fields.next()?);
+    let path = fields.next()?.trim();
+    let filename = (!is_na_token(path)).then(|| path.to_owned());
 
     let is_finished = status == "finished";
 
@@ -393,16 +378,11 @@ fn classify_postprocessor_stage(status: &str, postprocessor: &str) -> PostProces
 
 fn parse_structured_postprocess(rest: &str) -> Option<PostProcessSnapshot> {
     // 3 fields after `RPM_PP|`; filepath is last so '|' inside paths stays intact.
-    let parts: Vec<&str> = rest.splitn(3, '|').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-
-    let status = parts[0].trim();
-    let pp_raw = parts[1].trim();
-    let filepath = parts
-        .get(2)
-        .copied()
+    let mut fields = rest.splitn(3, '|');
+    let status = fields.next()?.trim();
+    let pp_raw = fields.next()?.trim();
+    let filepath = fields
+        .next()
         .map(str::trim)
         .filter(|s| !is_na_token(s))
         .map(ToString::to_string);
@@ -575,7 +555,8 @@ fn parse_destination_line(trimmed: &str) -> Option<String> {
 /// `[download]  45.2% of ~ 12.34MiB at  2.50MiB/s ETA 00:04 (frag 3/10)`
 fn parse_fallback_download_progress(trimmed: &str) -> Option<ProgressSnapshot> {
     let rest = trimmed.strip_prefix("[download]")?.trim();
-    let pct_token = rest.split_whitespace().next()?;
+    let mut tokens = rest.split_whitespace();
+    let pct_token = tokens.next()?;
     if !pct_token.ends_with('%') {
         return None;
     }
@@ -589,49 +570,43 @@ fn parse_fallback_download_progress(trimmed: &str) -> Option<ProgressSnapshot> {
     let mut fragment_index: Option<u64> = None;
     let mut fragment_count: Option<u64> = None;
 
-    let tokens: Vec<&str> = rest.split_whitespace().collect();
-    let mut i = 1usize;
-    while i < tokens.len() {
-        match tokens[i] {
-            "of" if i + 1 < tokens.len() => {
-                // `yt-dlp` prints both `of ~12.50MiB` and `of ~ 12.50MiB` (space after `~`).
-                if tokens[i + 1] == "~" && i + 2 < tokens.len() {
-                    if let Some(bytes) = parse_size_bytes(tokens[i + 2]) {
-                        total_bytes = Some(bytes.round() as u64);
-                    }
-                    i += 3;
-                } else {
-                    if let Some(bytes) = parse_size_bytes(tokens[i + 1]) {
-                        total_bytes = Some(bytes.round() as u64);
-                    }
-                    i += 2;
+    while let Some(token) = tokens.next() {
+        match token {
+            "of" => {
+                // Accept both "~12.50MiB" and "~ 12.50MiB".
+                let mut size = tokens.next();
+                if size == Some("~") {
+                    size = tokens.next();
+                }
+                if let Some(bytes) = size.and_then(parse_size_bytes) {
+                    total_bytes = Some(bytes.round() as u64);
                 }
             }
-            "at" if i + 1 < tokens.len() => {
-                let tok = tokens[i + 1];
-                if let Some(bps) = parse_speed_bytes_per_sec(tok) {
+            "at" => {
+                if let Some(tok) = tokens.next()
+                    && let Some(bps) = parse_speed_bytes_per_sec(tok)
+                {
                     speed_bytes_per_sec = Some(bps);
                     speed_text = tok.to_string();
                 }
-                i += 2;
             }
-            "ETA" if i + 1 < tokens.len() => {
-                let tok = tokens[i + 1];
-                if let Some(secs) = parse_eta_seconds(tok) {
+            "ETA" => {
+                if let Some(tok) = tokens.next()
+                    && let Some(secs) = parse_eta_seconds(tok)
+                {
                     eta_seconds = Some(secs);
                     eta_text = tok.to_string();
                 }
-                i += 2;
             }
-            "(frag" if i + 1 < tokens.len() => {
-                let frag_tok = tokens[i + 1].trim_end_matches(')');
-                if let Some((a, b)) = frag_tok.split_once('/') {
+            "(frag" => {
+                if let Some(tok) = tokens.next()
+                    && let Some((a, b)) = tok.trim_end_matches(')').split_once('/')
+                {
                     fragment_index = a.parse::<u64>().ok();
                     fragment_count = b.parse::<u64>().ok();
                 }
-                i += 2;
             }
-            _ => i += 1,
+            _ => {}
         }
     }
 
@@ -665,6 +640,42 @@ fn parse_fallback_download_progress(trimmed: &str) -> Option<ProgressSnapshot> {
         fragment_count,
         filename: None,
     })
+}
+
+#[test]
+fn split_fields_preserve_paths_missing_values_and_eta_limits() {
+    let line = "downloading|5|NA|20|25%|NA|NA|NA|01:02:03|1|4";
+    assert!(parse_structured_download_progress(line).is_none());
+    let dl = parse_structured_download_progress(&format!("{line}|a|b")).unwrap();
+    assert_eq!(
+        (dl.filename.as_deref(), dl.total_bytes, dl.eta_seconds),
+        (Some("a|b"), Some(20), Some(3723))
+    );
+    assert_eq!(
+        parse_structured_postprocess("started|x|a|b")
+            .unwrap()
+            .filepath
+            .as_deref(),
+        Some("a|b")
+    );
+    assert_eq!(
+        parse_structured_postprocess("started|x").unwrap().filepath,
+        None
+    );
+    assert_eq!(parse_eta_seconds("00:00:00:00"), None);
+    assert_eq!(parse_eta_seconds("18446744073709551615:02"), Some(u64::MAX));
+    let fallback = parse_fallback_download_progress(
+        "[download] 25% of ~ 4MiB at 1MiB/s ETA 00:03 (frag 1/2) at",
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            fallback.total_bytes,
+            fallback.eta_seconds,
+            fallback.fragment_count
+        ),
+        (Some(4194304), Some(3), Some(2))
+    );
 }
 
 #[cfg(test)]

@@ -128,6 +128,13 @@ class QueueStore {
   private cancellingAction = false;
   summary = $state<QueueSummary>({ ...EMPTY_SUMMARY });
   items = $state<QueueItem[]>([]);
+  // Track identity and status separately from high-frequency progress fields.
+  private readonly byId = $derived.by(() => {
+    const index = new Map<string, QueueItem>();
+    for (const item of this.items) index.set(item.id, item);
+    return index;
+  });
+  private readonly downloading = $derived(this.items.filter((item) => item.status === "downloading"));
   schedule = $state<ScheduleStatus>({ ...EMPTY_SCHEDULE });
   telemetry = $state<Record<string, QueueItemTelemetry>>({});
   loading = $state<boolean>(false);
@@ -140,18 +147,14 @@ class QueueStore {
     return this.summary.queued + this.summary.downloading;
   }
 
-  get aggregateSpeedBytesPerSec(): number {
+  readonly aggregateSpeedBytesPerSec = $derived.by(() => {
     let total = 0;
-    for (const item of this.items) {
-      if (item.status === "downloading") {
-        const speed = this.telemetry[item.id]?.speedBytesPerSec;
-        if (speed && Number.isFinite(speed) && speed > 0) {
-          total += speed;
-        }
-      }
+    for (const item of this.downloading) {
+      const speed = this.telemetry[item.id]?.speedBytesPerSec;
+      if (speed && Number.isFinite(speed) && speed > 0) total += speed;
     }
     return total;
-  }
+  });
 
   async init(): Promise<void> {
     if (!this.unsubscribeListener) {
@@ -283,7 +286,7 @@ class QueueStore {
       }
 
       case "queue_reordered": {
-        const byId = new Map(this.items.map((item) => [item.id, item]));
+        const byId = this.byId;
         const reordered: QueueItem[] = [];
         const seen = new Set<string>();
         for (const id of event.ordered_ids) {
@@ -366,7 +369,7 @@ class QueueStore {
       }
 
       case "item_progress": {
-        const target = this.items.find((item) => item.id === event.item_id);
+        const target = this.byId.get(event.item_id);
         if (target) {
           target.status = "downloading";
           target.progress_pct = event.percent;

@@ -171,7 +171,19 @@ fn parent(path: &Path) -> AppResult<&Path> {
         .ok_or_else(|| AppError::Validation("Missing parent directory".into()))
 }
 
+struct EncoderCache {
+    path: PathBuf,
+    stamp: (u64, std::time::SystemTime),
+    encoders: Vec<HardwareEncoderInfo>,
+}
+
+fn encoder_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = path.metadata().ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
 pub struct StudioManager {
+    encoder_cache: tokio::sync::Mutex<Option<EncoderCache>>,
     data_dir: PathBuf,
     sleep_inhibitor: Arc<SleepInhibitor>,
     active_jobs: ActiveStudioJobs,
@@ -188,8 +200,34 @@ impl StudioManager {
             data_dir,
             sleep_inhibitor,
             active_jobs: ActiveStudioJobs::default(),
+            encoder_cache: tokio::sync::Mutex::new(None),
         }
     }
+
+    pub async fn list_encoders(&self, path: &Path) -> AppResult<Vec<HardwareEncoderInfo>> {
+        // Serialize only encoder discovery. Concurrent page opens share one probe.
+        let mut cache = self.encoder_cache.lock().await;
+        let before = encoder_stamp(path);
+        if let Some(entry) = cache.as_ref()
+            && entry.path == path
+            && Some(entry.stamp) == before
+        {
+            return Ok(entry.encoders.clone());
+        }
+        *cache = None;
+        let encoders = list_studio_encoders(path).await?;
+        if let Some(stamp) = before
+            && encoder_stamp(path) == Some(stamp)
+        {
+            *cache = Some(EncoderCache {
+                path: path.into(),
+                stamp,
+                encoders: encoders.clone(),
+            });
+        }
+        Ok(encoders)
+    }
+
     pub fn has_active_work(&self) -> bool {
         self.active_jobs.active_count() != 0
     }

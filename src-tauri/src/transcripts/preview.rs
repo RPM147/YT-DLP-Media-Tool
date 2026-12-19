@@ -4,7 +4,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
-use crate::transcripts::io::{parse_md_frontmatter, relative_path_string, split_md_frontmatter};
+use crate::transcripts::io::{
+    FRONTMATTER_FAST_READ_BYTES, frontmatter_and_body, markdown_parts, parse_md_frontmatter,
+    read_file_head, relative_path_string, split_md_frontmatter,
+};
 use crate::transcripts::models::{
     TranscriptDirectorySearchHit, TranscriptDirectorySearchResult, TranscriptMergeExportRequest,
     TranscriptMergeExportResult, TranscriptPreviewFile, TranscriptPreviewResult,
@@ -83,22 +86,16 @@ fn looks_timestamped(text: &str) -> bool {
         let Some((ts, _after)) = rest.split_once(']') else {
             return false;
         };
-        let parts: Vec<&str> = ts.split(':').collect();
-        parts.len() == 3
-            && (2..=3).contains(&parts[0].len())
-            && parts[1].len() == 2
-            && parts[2].len() == 2
-            && parts
-                .iter()
-                .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+        let mut parts = ts.split(':');
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let pair = |s: &str| s.len() == 2 && digits(s);
+        parts
+            .next()
+            .is_some_and(|h| (2..=3).contains(&h.len()) && digits(h))
+            && parts.next().is_some_and(pair)
+            && parts.next().is_some_and(pair)
+            && parts.next().is_none()
     })
-}
-
-fn peek_file_head(path: &Path, max_bytes: u64) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn trim_incomplete_trailing_utf8(buf: &mut Vec<u8>) {
@@ -130,20 +127,24 @@ fn trim_incomplete_trailing_utf8(buf: &mut Vec<u8>) {
     }
 }
 
-fn read_bounded_utf8(path: &Path, max_bytes: usize) -> AppResult<(String, bool, u64)> {
-    let meta = fs::metadata(path)?;
-    let size_bytes = meta.len();
-    let file = File::open(path)?;
-    let mut buf = Vec::with_capacity((size_bytes as usize).min(max_bytes + 1));
-    file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
-
+fn read_bounded(file: File, max_bytes: usize, buf: &mut Vec<u8>) -> std::io::Result<bool> {
+    buf.clear();
+    file.take(max_bytes as u64 + 1).read_to_end(buf)?;
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
-        trim_incomplete_trailing_utf8(&mut buf);
+        trim_incomplete_trailing_utf8(buf);
     }
+    Ok(truncated)
+}
 
-    let content = String::from_utf8_lossy(&buf).into_owned();
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> AppResult<(String, bool, u64)> {
+    let file = File::open(path)?;
+    let size_bytes = file.metadata()?.len();
+    let mut buf = Vec::with_capacity((size_bytes as usize).min(max_bytes + 1));
+    let truncated = read_bounded(file, max_bytes, &mut buf)?;
+    let content = String::from_utf8(buf)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
     Ok((content, truncated, size_bytes))
 }
 
@@ -151,8 +152,8 @@ fn read_bounded_utf8(path: &Path, max_bytes: usize) -> AppResult<(String, bool, 
 // header can trigger a full read before the merge loop checks the file size.
 fn bounded_transcript_metadata(path: &Path, size: u64) -> BTreeMap<String, String> {
     if size > MAX_MERGED_EXPORT_BYTES as u64 {
-        return peek_file_head(path, 16 * 1024)
-            .map(|head| split_md_frontmatter(&head).0)
+        return read_file_head(path, &mut [0; FRONTMATTER_FAST_READ_BYTES])
+            .map(|head| frontmatter_and_body(&String::from_utf8_lossy(head)).0)
             .unwrap_or_default();
     }
     parse_md_frontmatter(path)
@@ -225,7 +226,8 @@ fn build_file_entry(
         || preloaded_body.is_some_and(looks_timestamped)
         || (preloaded_body.is_none()
             && format == "txt"
-            && peek_file_head(file_path, 512).is_some_and(|head| looks_timestamped(&head)));
+            && read_file_head(file_path, &mut [0; 512])
+                .is_some_and(|head| looks_timestamped(&String::from_utf8_lossy(head))));
 
     TranscriptPreviewFile {
         path: display_path_string(file_path),
@@ -246,9 +248,8 @@ fn build_file_entry(
 
 fn walk_transcript_files(
     current: &Path,
-    root: &Path,
     depth: usize,
-    out: &mut Vec<TranscriptPreviewFile>,
+    visit: &mut impl FnMut(&Path, &'static str, u64),
 ) -> AppResult<()> {
     if depth > MAX_WALK_DEPTH {
         return Ok(());
@@ -271,7 +272,7 @@ fn walk_transcript_files(
             continue;
         }
         if sym_meta.is_dir() {
-            walk_transcript_files(&path, root, depth + 1, out)?;
+            walk_transcript_files(&path, depth + 1, visit)?;
         } else if sym_meta.is_file() {
             let Some(format) = transcript_extension(&path) else {
                 continue;
@@ -280,23 +281,13 @@ fn walk_transcript_files(
             if file_name.eq_ignore_ascii_case("index.md") {
                 continue;
             }
-            out.push(build_file_entry(
-                &path,
-                root,
-                format,
-                sym_meta.len(),
-                None,
-                None,
-                true,
-            ));
+            visit(&path, format, sym_meta.len());
         }
     }
     Ok(())
 }
 
-/// Lists all `.txt` and `.md` transcript files under `root_dir` (recursively up to 4 levels),
-/// sorted by channel, numeric video index, basename, and format.
-pub fn list_transcript_files(root_dir: &Path) -> AppResult<Vec<TranscriptPreviewFile>> {
+fn validate_transcript_root(root_dir: &Path) -> AppResult<()> {
     if root_dir.as_os_str().is_empty() {
         return Err(AppError::Validation(
             "Transcript output directory path is required.".to_string(),
@@ -309,8 +300,19 @@ pub fn list_transcript_files(root_dir: &Path) -> AppResult<Vec<TranscriptPreview
         )));
     }
 
+    Ok(())
+}
+
+/// Lists all `.txt` and `.md` transcript files under `root_dir` (recursively up to 4 levels),
+/// sorted by channel, numeric video index, basename, and format.
+pub fn list_transcript_files(root_dir: &Path) -> AppResult<Vec<TranscriptPreviewFile>> {
+    validate_transcript_root(root_dir)?;
     let mut files = Vec::new();
-    walk_transcript_files(root_dir, root_dir, 0, &mut files)?;
+    walk_transcript_files(root_dir, 0, &mut |path, format, size| {
+        files.push(build_file_entry(
+            path, root_dir, format, size, None, None, true,
+        ));
+    })?;
 
     files.sort_by(|a, b| {
         a.channel_slug
@@ -334,22 +336,50 @@ fn fold_char_1to1(ch: char) -> char {
     }
 }
 
-fn make_snippet(chars: &[char], col_start: usize, col_end: usize) -> String {
-    let start = col_start.saturating_sub(SNIPPET_RADIUS_CHARS);
-    let end = (col_end + SNIPPET_RADIUS_CHARS)
-        .min(chars.len())
+// Reuse original characters only for Unicode lines with a displayed hit.
+fn search_hit(
+    line: &str,
+    line_number: usize,
+    column_start: usize,
+    mut column_end: usize,
+    chars: &[char],
+) -> TranscriptSearchMatch {
+    // Even exact searches include dots attached to the last matched character.
+    while chars.get(column_end) == Some(&'\u{0307}') {
+        column_end += 1;
+    }
+    let len = if chars.is_empty() {
+        line.len()
+    } else {
+        chars.len()
+    };
+    let start = column_start.saturating_sub(SNIPPET_RADIUS_CHARS);
+    let end = (column_end + SNIPPET_RADIUS_CHARS)
+        .min(len)
         .min(start + MAX_MATCH_CONTEXT_CHARS);
-    let mut snippet = String::new();
+    let mut snippet = String::with_capacity(end - start + 6);
     if start > 0 {
         snippet.push_str("...");
     }
-    for &ch in &chars[start..end] {
-        snippet.push(ch);
+    if chars.is_empty() {
+        snippet.push_str(&line[start..end]);
+    } else {
+        snippet.extend(&chars[start..end]);
     }
-    if end < chars.len() {
+    if end < len {
         snippet.push_str("...");
     }
-    snippet
+    TranscriptSearchMatch {
+        line_number,
+        column_start,
+        column_end,
+        line_text: if len > MAX_MATCH_CONTEXT_CHARS {
+            snippet.clone()
+        } else {
+            line.to_owned()
+        },
+        snippet,
+    }
 }
 
 /// Searches `text` line-by-line for `query` and returns `(matches_capped, total_match_count)`.
@@ -359,90 +389,90 @@ pub fn find_text_matches(
     case_sensitive: bool,
     max_matches: usize,
 ) -> (Vec<TranscriptSearchMatch>, usize) {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return (Vec::new(), 0);
     }
 
-    let needle_chars: Vec<char> = if case_sensitive {
-        trimmed.chars().collect()
-    } else {
-        trimmed
-            .chars()
-            .filter(|&c| c != '\u{0307}')
-            .map(fold_char_1to1)
-            .collect()
-    };
-    if needle_chars.is_empty() {
-        return (Vec::new(), 0);
-    }
-
+    let ascii_query = query.is_ascii();
+    let mut folded_query = String::new();
+    let mut folded = String::new();
+    let mut indices = Vec::new();
+    let mut chars = Vec::new();
     let mut matches = Vec::new();
-    let mut total_matches = 0usize;
-
-    for (line_idx, line_text) in text.lines().enumerate() {
-        let orig_chars: Vec<char> = line_text.chars().collect();
-        if orig_chars.len() < needle_chars.len() {
+    let mut total = 0;
+    for (idx, line) in text.lines().enumerate() {
+        if !case_sensitive && ascii_query && line.is_ascii() {
+            let bytes = line.as_bytes();
+            let mut pos = 0;
+            while pos + query.len() <= bytes.len() {
+                let end = pos + query.len();
+                if bytes[pos..end].eq_ignore_ascii_case(query.as_bytes()) {
+                    total += 1;
+                    if matches.len() < max_matches {
+                        matches.push(search_hit(line, idx + 1, pos, end, &[]));
+                    }
+                    pos = end;
+                } else {
+                    pos += 1;
+                }
+            }
             continue;
         }
 
-        // Build folded char array plus mapping back to original char index (skipping combining dot above).
-        let (haystack, orig_indices): (Vec<char>, Vec<usize>) = if case_sensitive {
-            let indices = (0..orig_chars.len()).collect();
-            (orig_chars.clone(), indices)
+        indices.clear();
+        let (haystack, needle) = if case_sensitive {
+            (line, query)
         } else {
-            let mut h = Vec::with_capacity(orig_chars.len());
-            let mut idx_map = Vec::with_capacity(orig_chars.len());
-            for (idx, &ch) in orig_chars.iter().enumerate() {
-                if ch == '\u{0307}' {
-                    continue;
+            if folded_query.is_empty() {
+                folded_query.extend(
+                    query
+                        .chars()
+                        .filter(|&c| c != '\u{0307}')
+                        .map(fold_char_1to1),
+                );
+                if folded_query.is_empty() {
+                    return (matches, total);
                 }
-                h.push(fold_char_1to1(ch));
-                idx_map.push(idx);
             }
-            (h, idx_map)
+            // Only removed combining dots can shift the character positions.
+            let map_columns = matches.len() < max_matches && line.contains('\u{0307}');
+            folded.clear();
+            for (column, ch) in line.chars().enumerate() {
+                if ch != '\u{0307}' {
+                    folded.push(fold_char_1to1(ch));
+                    if map_columns {
+                        indices.push(column);
+                    }
+                }
+            }
+            (folded.as_str(), folded_query.as_str())
         };
 
-        if haystack.len() < needle_chars.len() {
-            continue;
-        }
-
-        let mut pos = 0usize;
-        while pos + needle_chars.len() <= haystack.len() {
-            if haystack[pos..pos + needle_chars.len()] == needle_chars[..] {
-                total_matches += 1;
-                if matches.len() < max_matches {
-                    let col_start = orig_indices[pos];
-                    let last_orig = orig_indices[pos + needle_chars.len() - 1];
-                    let mut col_end = last_orig + 1;
-                    // Include trailing combining dot if attached to final matched char.
-                    while col_end < orig_chars.len() && orig_chars[col_end] == '\u{0307}' {
-                        col_end += 1;
-                    }
-                    let snippet = make_snippet(&orig_chars, col_start, col_end);
-                    // Offsets refer to the original body. Do not duplicate a multi-MiB
-                    // caption line for every match in the IPC response.
-                    let line_text = if orig_chars.len() > MAX_MATCH_CONTEXT_CHARS {
-                        snippet.clone()
-                    } else {
-                        line_text.to_owned()
-                    };
-                    matches.push(TranscriptSearchMatch {
-                        line_number: line_idx + 1,
-                        column_start: col_start,
-                        column_end: col_end,
-                        line_text,
-                        snippet,
-                    });
-                }
-                pos += needle_chars.len();
-            } else {
-                pos += 1;
+        // Convert byte offsets incrementally only for retained, non-overlapping hits.
+        let mut byte = 0;
+        let mut column = 0;
+        chars.clear();
+        for (offset, _) in haystack.match_indices(needle) {
+            total += 1;
+            if matches.len() >= max_matches {
+                continue;
             }
+            if byte == 0 && !line.is_ascii() {
+                chars.extend(line.chars());
+            }
+            let start = column + haystack[byte..offset].chars().count();
+            byte = offset + needle.len();
+            column = start + needle.chars().count();
+            let (start, end) = if indices.is_empty() {
+                (start, column)
+            } else {
+                (indices[start], indices[column - 1] + 1)
+            };
+            matches.push(search_hit(line, idx + 1, start, end, &chars));
         }
     }
-
-    (matches, total_matches)
+    (matches, total)
 }
 
 /// Reads a single `.txt` or `.md` transcript file for in-app preview, optionally enforcing
@@ -586,56 +616,72 @@ pub fn search_transcripts_in_dir(
         }
     };
 
-    let files = list_transcript_files(root_dir)?;
-    let filtered: Vec<TranscriptPreviewFile> = files
-        .into_iter()
-        .filter(|f| normalized_filter.is_none_or(|ext| f.format == ext))
-        .collect();
-
-    let files_scanned = filtered.len();
+    validate_transcript_root(root_dir)?;
+    let mut files_scanned = 0;
     let hit_limit = max_hits.unwrap_or(200).clamp(1, 2_000);
     let mut hits: Vec<TranscriptDirectorySearchHit> = Vec::with_capacity(hit_limit);
     let mut total_matches = 0usize;
 
-    for file in filtered {
-        let path = Path::new(&file.path);
-        let Ok((content, _, _)) = read_bounded_utf8(path, DEFAULT_PREVIEW_MAX_BYTES) else {
-            continue;
-        };
-        let body = if file.format == "md" {
-            split_md_frontmatter(&content).1
+    let mut bytes = Vec::new();
+    // Ranking depends only on count and relative path. Defer sibling metadata
+    // and timestamp reads until a file actually qualifies for the result.
+    walk_transcript_files(root_dir, 0, &mut |path, format, size| {
+        if normalized_filter.is_some_and(|ext| format != ext) {
+            return;
+        }
+        files_scanned += 1;
+        if File::open(path)
+            .and_then(|file| read_bounded(file, DEFAULT_PREVIEW_MAX_BYTES, &mut bytes))
+            .is_err()
+        {
+            return;
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let body = if format == "md" {
+            markdown_parts(&content).1
         } else {
-            content
+            &content
         };
-        let (matches, count) = find_text_matches(
-            &body,
-            trimmed_query,
-            case_sensitive,
-            MAX_MATCHES_PER_DIR_HIT,
-        );
+        let (matches, count) =
+            find_text_matches(body, trimmed_query, case_sensitive, MAX_MATCHES_PER_DIR_HIT);
         if count > 0 {
             total_matches += count;
             // Keep only the best results while still counting every file and match.
+            let relative_path = relative_path_string(path, root_dir);
             let rank = hits.partition_point(|hit| {
                 hit.match_count > count
-                    || (hit.match_count == count && hit.file.relative_path < file.relative_path)
+                    || (hit.match_count == count && hit.file.relative_path < relative_path)
             });
             if rank >= hit_limit {
-                continue;
+                return;
             }
             if hits.len() == hit_limit {
                 hits.pop();
             }
+            // Preserve listing semantics: inspect only the first 512 raw bytes for TXT,
+            // and use the normal bounded metadata fallback for long Markdown headers.
+            let head =
+                (format == "txt").then(|| String::from_utf8_lossy(&bytes[..bytes.len().min(512)]));
+            let fields = (format == "md" && bytes.len() <= FRONTMATTER_FAST_READ_BYTES)
+                .then(|| frontmatter_and_body(&content).0);
             hits.insert(
                 rank,
                 TranscriptDirectorySearchHit {
-                    file,
+                    file: build_file_entry(
+                        path,
+                        root_dir,
+                        format,
+                        size,
+                        fields.as_ref(),
+                        head.as_deref(),
+                        true,
+                    ),
                     match_count: count,
                     matches,
                 },
             );
         }
-    }
+    })?;
 
     Ok(TranscriptDirectorySearchResult {
         root_dir: root_dir.to_string_lossy().into_owned(),
@@ -651,6 +697,11 @@ pub const MAX_MERGED_EXPORT_BYTES: usize = 100 * 1024 * 1024;
 
 pub fn strip_leading_timestamps(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
+    append_without_timestamps(&mut result, text);
+    result
+}
+
+fn append_without_timestamps(result: &mut String, text: &str) {
     for line in text.split_inclusive('\n') {
         let prefix = line
             .trim_start_matches([' ', '\t'])
@@ -673,7 +724,6 @@ pub fn strip_leading_timestamps(text: &str) -> String {
         }
         result.push_str(line);
     }
-    result
 }
 
 pub fn estimate_token_count(words: usize, chars: usize) -> usize {
@@ -824,6 +874,7 @@ pub fn export_merged_transcripts(
     let too_large = || AppError::Validation("Merged export exceeds 100 MiB".into());
     let mut contents = String::from("## Contents\n\n");
     let mut sections = String::new();
+    let mut stripped = String::new();
     let (mut total_words, mut chars) = (0, 0);
     for (i, file) in files.iter().enumerate() {
         let (path, format, size) = checked_transcript(Path::new(&file.path), &root)?;
@@ -838,9 +889,9 @@ pub fn export_merged_transcripts(
             return Err(too_large());
         }
         let (meta, body) = if format == "md" {
-            split_md_frontmatter(&raw)
+            frontmatter_and_body(&raw)
         } else {
-            (BTreeMap::new(), raw)
+            (BTreeMap::new(), raw.as_str())
         };
         let title = md_heading_text(&file.title);
         let mut body = body.trim_start_matches('\u{feff}').trim();
@@ -849,9 +900,9 @@ pub fn export_merged_transcripts(
         {
             body = body.split_once('\n').map_or("", |(_, rest)| rest.trim());
         }
-        let stripped;
-        if request.strip_timestamps {
-            stripped = strip_leading_timestamps(body);
+        if request.strip_timestamps && body.contains('[') {
+            stripped.clear();
+            append_without_timestamps(&mut stripped, body);
             body = stripped.trim();
         }
         total_words += body.split_whitespace().count();
@@ -888,6 +939,7 @@ pub fn export_merged_transcripts(
     if markdown.len() + contents.len() + sections.len() > MAX_MERGED_EXPORT_BYTES {
         return Err(too_large());
     }
+    markdown.reserve(contents.len() + sections.len());
     markdown.push_str(&contents);
     markdown.push_str(&sections);
     crate::storage::atomic_write_bytes(output, markdown.as_bytes())?;
@@ -1092,6 +1144,104 @@ mod tests {
             ),
         )
         .expect("write md 2");
+    }
+
+    #[test]
+    fn search_paths_preserve_original_columns_context_and_capped_totals() {
+        let line = "😃İI\u{307}\u{307}ıi";
+        let text = format!("AIIIi\r\n{line}\nI\u{307}iİı");
+        for query in ["ii", " İı ", "I\u{307}i"] {
+            let (hits, total) = find_text_matches(&text, query, false, 10);
+            assert_eq!(total, 6);
+            let expected = [
+                (1, 1, 3),
+                (1, 3, 5),
+                (2, 1, 5),
+                (2, 5, 7),
+                (3, 0, 3),
+                (3, 3, 5),
+            ];
+            for (hit, (number, start, end)) in hits.iter().zip(expected) {
+                assert_eq!(
+                    (hit.line_number, hit.column_start, hit.column_end),
+                    (number, start, end)
+                );
+                assert_eq!(hit.snippet, text.lines().nth(number - 1).unwrap());
+                assert_eq!(hit.line_text, hit.snippet);
+            }
+            for cap in 0..=total {
+                assert_eq!(
+                    find_text_matches(&text, query, false, cap),
+                    (hits[..cap].to_vec(), total)
+                );
+            }
+        }
+        assert_eq!(find_text_matches(&text, "\u{307}", false, 3).1, 0);
+        let (hits, total) = find_text_matches("🌍İ\u{307}xİİ", "İ", true, 2);
+        assert_eq!(total, 3);
+        assert_eq!((hits[0].column_start, hits[0].column_end), (1, 3));
+        assert_eq!((hits[1].column_start, hits[1].column_end), (4, 5));
+        let text = format!("{}AaA{}", "a".repeat(75), "x".repeat(300));
+        let (hits, total) = find_text_matches(&text, "AaA", true, 1);
+        assert_eq!(total, 1);
+        assert_eq!(
+            hits[0].snippet,
+            format!("...{}AaA{}...", "a".repeat(60), "x".repeat(60))
+        );
+        assert_eq!(hits[0].line_text, hits[0].snippet);
+    }
+
+    #[test]
+    fn directory_skips_metadata_only_hits_and_preserves_listing_fields() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("a.md"),
+            "\u{feff}---\r\ntitle: needle\r\n---\r\nbody",
+        )
+        .unwrap();
+        fs::write(root.join("b.txt"), "[123:45:00] needle").unwrap();
+        fs::write(root.join("c.md"), "---\ntitle: Title\n---\nneedle").unwrap();
+        let listed = list_transcript_files(root).unwrap();
+        let all = search_transcripts_in_dir(root, "needle", false, None, None).unwrap();
+        assert_eq!((all.files_scanned, all.total_matches), (3, 2));
+        assert_eq!(all.hits[0].file, listed[1]);
+        assert_eq!(all.hits[1].file, listed[2]);
+        assert!(all.hits[0].file.timestamps);
+        let md = search_transcripts_in_dir(root, "needle", true, Some("md"), None).unwrap();
+        assert_eq!(
+            (
+                md.files_scanned,
+                md.total_matches,
+                md.hits[0].matches[0].line_number
+            ),
+            (2, 1, 1)
+        );
+    }
+
+    #[test]
+    fn directory_reuses_bytes_without_leaking_tail_or_widening_timestamp_probe() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("a.txt"),
+            format!("{}İ\n[00:00:01] needle", "x".repeat(511)),
+        )
+        .unwrap();
+        fs::write(root.join("b.txt"), b"needle\xff").unwrap();
+        fs::write(
+            root.join("c.md"),
+            format!(
+                "---\ntitle: late\nextra: {}\n---\nneedle",
+                "x".repeat(17000)
+            ),
+        )
+        .unwrap();
+        let result = search_transcripts_in_dir(root, "needle", false, None, None).unwrap();
+        assert_eq!(result.total_matches, 3);
+        assert!(!result.hits[0].file.timestamps);
+        assert_eq!(result.hits[1].matches[0].snippet, "needle\u{fffd}");
+        assert_eq!(result.hits[2].file.title, "late");
     }
 
     #[test]

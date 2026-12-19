@@ -56,6 +56,64 @@ describe("Svelte 5 Runes stores", () => {
     resetAllStores();
   });
 
+  it("indexes current queue items and re-sums only active speeds synchronously", () => {
+    const item: QueueItem = {
+      id: "a", status: "queued", url: "https://example.org", title: "A", options: createDefaultDownloadOptions(),
+      progress_pct: 0, sort_order: 0, created_at: "", updated_at: "",
+    };
+    queueStore.items = [item, { ...item, id: "b" }];
+    const progress = (id: string, speed: number) => queueStore.handleEvent({
+      event: "item_progress", item_id: id, percent: 42, overall_progress_pct: 21,
+      downloaded_bytes: 1, speed_bytes_per_sec: speed, speed_text: "", eta_text: "",
+    });
+    progress("b", 7);
+    progress("a", 3);
+    progress("unknown", 11);
+    expect(queueStore.aggregateSpeedBytesPerSec).toBe(10);
+    queueStore.handleEvent({ event: "queue_reordered", ordered_ids: ["b", "a"] });
+    queueStore.items[1].status = "done";
+    progress("b", 6);
+    expect(queueStore.aggregateSpeedBytesPerSec).toBe(6);
+    queueStore.items = [{ ...item, id: "b" }];
+    expect(queueStore.aggregateSpeedBytesPerSec).toBe(0);
+    progress("b", 5);
+    expect(queueStore.items[0].progress_pct).toBe(42);
+    expect(queueStore.aggregateSpeedBytesPerSec).toBe(5);
+    queueStore.reset();
+    expect(queueStore.aggregateSpeedBytesPerSec).toBe(0);
+  });
+
+  it("preserves ordered log snapshots through multiple wraps, filters and reset", () => {
+    logsStore.append("queue", "error", "first");
+    const first = logsStore.entries;
+    logsStore.searchQuery = "LINE 400";
+    for (let i = 1; i <= 4002; i++) logsStore.append("app", "stdout", "line " + i);
+    expect(first.map(e => e.message)).toEqual(["first"]);
+    expect(logsStore.entries[0].message).toBe("line 2003");
+    expect(logsStore.entries.at(-1)?.message).toBe("line 4002");
+    expect(logsStore.filteredEntries.map(e => e.message)).toEqual(["line 4000", "line 4001", "line 4002"]);
+    expect(logsStore.errorCount).toBe(0);
+    logsStore.reset();
+    logsStore.append("app", "info", "fresh");
+    expect(logsStore.filteredEntries.map(e => e.message)).toEqual(["fresh"]);
+  });
+
+  it("retains the latest 90 valid speeds in chronological order without mutating snapshots", () => {
+    const sample = (speed: number) => downloadsStore.handleEvent({
+      event: "progress", download_id: "d", percent: 1, downloaded_bytes: 1,
+      speed_bytes_per_sec: speed, speed_text: "", eta_text: "",
+    });
+    sample(0);
+    const first = downloadsStore.speedSamples;
+    for (let i = 1; i <= 120; i++) sample(i);
+    sample(NaN);
+    sample(-1);
+    expect(first.map(s => s.bytesPerSec)).toEqual([0]);
+    expect(downloadsStore.speedSamples.map(s => s.bytesPerSec)).toEqual(Array.from({ length: 90 }, (_, i) => i + 31));
+    downloadsStore.reset();
+    expect(downloadsStore.speedSamples).toHaveLength(0);
+  });
+
   const media = {
     path: "C:/demo.mkv", file_name: "demo.mkv", extension: "mkv", size_bytes: 1000,
     duration_seconds: 60, has_video: true, has_audio: true,

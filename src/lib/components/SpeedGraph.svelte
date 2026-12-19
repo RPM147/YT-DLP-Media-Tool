@@ -29,14 +29,15 @@
   let currentSpeed = $derived(
     samples.length > 0 ? samples[samples.length - 1].bytesPerSec : 0
   );
-  let peakSpeed = $derived(
-    samples.reduce((max, item) => (item.bytesPerSec > max ? item.bytesPerSec : max), 0)
-  );
-  let avgSpeed = $derived(
-    samples.length > 0
-      ? samples.reduce((sum, item) => sum + item.bytesPerSec, 0) / samples.length
-      : 0
-  );
+  const metrics = $derived.by(() => {
+    let peak = 0;
+    let sum = 0;
+    for (const { bytesPerSec } of samples) {
+      peak = Math.max(peak, bytesPerSec);
+      sum += bytesPerSec;
+    }
+    return { peak, average: samples.length ? sum / samples.length : 0 };
+  });
 
   function readThemeColors(): CachedThemeColors {
     const styles =
@@ -102,38 +103,35 @@
       return;
     }
 
-    const maxVal = Math.max(
-      1024,
-      currentSamples.reduce((m, s) => Math.max(m, s.bytesPerSec), 0) * 1.15
-    );
+    const maxVal = Math.max(1024, metrics.peak * 1.15);
     const count = currentSamples.length;
     const stepX = count > 1 ? chartW / (count - 1) : chartW;
 
-    const points = currentSamples.map((s, idx) => ({
-      x: count > 1 ? padX + idx * stepX : w - padX,
-      y: padTop + chartH - (Math.min(maxVal, Math.max(0, s.bytesPerSec)) / maxVal) * chartH,
-    }));
+    const yAt = (i: number) =>
+      padTop + chartH - (Math.min(maxVal, Math.max(0, currentSamples[i].bytesPerSec)) / maxVal) * chartH;
+
+    // Trace the same smoothed path for the area and the stroke.
+    const trace = () => {
+      let x = padX;
+      let y = yAt(0);
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      for (let i = 1; i < count; i++) {
+        const nextX = padX + i * stepX;
+        const nextY = yAt(i);
+        ctx.quadraticCurveTo(x, y, (x + nextX) / 2, (y + nextY) / 2);
+        x = nextX;
+        y = nextY;
+      }
+      ctx.lineTo(count === 1 ? w - padX : x, y);
+    };
 
     // Area gradient
     const gradient = ctx.createLinearGradient(0, padTop, 0, h);
     gradient.addColorStop(0, `rgba(${colors.accentRgb}, 0.34)`);
     gradient.addColorStop(1, `rgba(${colors.accentRgb}, 0.02)`);
 
-    ctx.beginPath();
-    if (points.length === 1) {
-      ctx.moveTo(padX, points[0].y);
-      ctx.lineTo(w - padX, points[0].y);
-    } else {
-      ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 0; i < points.length - 1; i += 1) {
-        const midX = (points[i].x + points[i + 1].x) / 2;
-        const midY = (points[i].y + points[i + 1].y) / 2;
-        ctx.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
-      }
-      const last = points[points.length - 1];
-      ctx.lineTo(last.x, last.y);
-    }
-
+    trace();
     ctx.lineTo(w - padX, h - padBottom);
     ctx.lineTo(padX, h - padBottom);
     ctx.closePath();
@@ -141,20 +139,7 @@
     ctx.fill();
 
     // Stroke line
-    ctx.beginPath();
-    if (points.length === 1) {
-      ctx.moveTo(padX, points[0].y);
-      ctx.lineTo(w - padX, points[0].y);
-    } else {
-      ctx.moveTo(points[0].x, points[0].y);
-      for (let i = 0; i < points.length - 1; i += 1) {
-        const midX = (points[i].x + points[i + 1].x) / 2;
-        const midY = (points[i].y + points[i + 1].y) / 2;
-        ctx.quadraticCurveTo(points[i].x, points[i].y, midX, midY);
-      }
-      const last = points[points.length - 1];
-      ctx.lineTo(last.x, last.y);
-    }
+    trace();
     ctx.strokeStyle = colors.accent;
     ctx.lineWidth = 2;
     ctx.lineJoin = "round";
@@ -162,11 +147,10 @@
     ctx.stroke();
 
     // Active pulse indicator strictly inside canvas bounds
-    const tip = points[points.length - 1];
-    if (isActive && tip) {
-      const tipX = Math.min(w - padX, Math.max(padX, tip.x));
+    if (isActive) {
+      const tipX = count === 1 ? w - padX : Math.min(w - padX, padX + (count - 1) * stepX);
       ctx.beginPath();
-      ctx.arc(tipX, tip.y, 4, 0, Math.PI * 2);
+      ctx.arc(tipX, yAt(count - 1), 4, 0, Math.PI * 2);
       ctx.fillStyle = colors.accent;
       ctx.fill();
     }
@@ -250,11 +234,11 @@
       </span>
       <span style="color: var(--text-muted);">
         {t("speedGraph.peak")}:
-        <strong class="ml-1" style="color: var(--text-primary);">{formatSpeed(peakSpeed)}</strong>
+        <strong class="ml-1" style="color: var(--text-primary);">{formatSpeed(metrics.peak)}</strong>
       </span>
       <span style="color: var(--text-muted);">
         {t("speedGraph.average")}:
-        <strong class="ml-1" style="color: var(--text-secondary);">{formatSpeed(avgSpeed)}</strong>
+        <strong class="ml-1" style="color: var(--text-secondary);">{formatSpeed(metrics.average)}</strong>
       </span>
     </div>
   </div>

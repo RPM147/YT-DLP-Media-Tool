@@ -64,6 +64,41 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     resetAll();
   });
 
+  it("pages long transcripts, resets per file and immediately highlights distant matches", async () => {
+    const body = Array.from({ length: 805 }, (_, i) => i === 804 ? "🌎İzmir" : "row-" + (i + 1)).join("\r\n");
+    const file = { path: "a.txt", file_name: "a.txt", basename: "a", title: "A",
+      relative_path: "a.txt", format: "txt", timestamps: false, size_bytes: body.length };
+    const preview = { file, content: body, body, frontmatter: {}, line_count: 805, word_count: 805,
+      truncated: false, matches: [], total_matches: 0 };
+    transcriptsStore.activeTab = "preview";
+    transcriptsStore.previewResult = preview;
+    const comp = mount(TranscriptPage, { target: document.body });
+    flushSync();
+    const lines = () => document.querySelectorAll(".whitespace-pre-wrap");
+    expect(lines()).toHaveLength(400);
+    expect(lines()[399].textContent?.trim()).toBe("row-400");
+    action("Show more lines").click();
+    flushSync();
+    expect(lines()).toHaveLength(800);
+    action("Show all lines").click();
+    flushSync();
+    expect(lines()).toHaveLength(805);
+    transcriptsStore.previewResult = { ...preview, file: { ...file, path: "b.txt" } };
+    flushSync();
+    expect(lines()).toHaveLength(400);
+    transcriptsStore.previewResult = { ...preview, query: "izmir", total_matches: 1, matches: [
+      { line_number: 805, column_start: 1, column_end: 6, line_text: "🌎İzmir", snippet: "🌎İzmir" },
+    ] };
+    flushSync();
+    expect(lines()).toHaveLength(805);
+    expect(lines()[804].querySelector("mark")?.textContent).toBe("İzmir");
+    transcriptsStore.previewResult = { ...preview, body: "a\n".repeat(399) + "b", line_count: 400 };
+    flushSync();
+    expect(lines()).toHaveLength(400);
+    expect(document.body.textContent).not.toContain("Show more lines");
+    await unmount(comp);
+  });
+
   const media = {
     path: "C:/demo.mkv", file_name: "demo.mkv", extension: "mkv", size_bytes: 1000,
     duration_seconds: 600, has_video: true, has_audio: true, width: 1920, height: 1080,

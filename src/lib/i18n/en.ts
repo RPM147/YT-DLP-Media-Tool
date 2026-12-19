@@ -513,6 +513,8 @@ export const en = {
   "transcripts.previewDirSearchBtn": "Search Folder",
   "transcripts.previewMatches": "{count} match(es)",
   "transcripts.previewFilesScanned": "{files} file(s) scanned • {matches} total match(es)",
+  "transcripts.previewMore": "Show more lines",
+  "transcripts.previewAll": "Show all lines",
   "transcripts.previewLinesWords": "{lines} lines • {words} words",
   "transcripts.previewTruncated": "Preview truncated for large file",
   "transcripts.previewFormatAll": "All (.txt + .md)",

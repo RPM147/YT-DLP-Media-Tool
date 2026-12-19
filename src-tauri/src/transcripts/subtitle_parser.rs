@@ -384,12 +384,18 @@ pub fn strip_html(text: &str) -> String {
 /// and collapses whitespace to single spaces.
 pub fn clean_transcript_text(text: &str, keep_cues: bool) -> String {
     let mut cleaned = strip_html(text);
-    cleaned = brace_tag_re().replace_all(&cleaned, "").into_owned();
+    if let std::borrow::Cow::Owned(value) = brace_tag_re().replace_all(&cleaned, "") {
+        cleaned = value;
+    }
     if !keep_cues {
-        for pattern in subtitle_cue_patterns() {
-            cleaned = pattern.replace_all(&cleaned, "").into_owned();
+        if cleaned.contains('[') {
+            for pattern in subtitle_cue_patterns() {
+                if let std::borrow::Cow::Owned(value) = pattern.replace_all(&cleaned, "") {
+                    cleaned = value;
+                }
+            }
         }
-        cleaned = cleaned.replace('♪', "");
+        cleaned.retain(|c| c != '♪');
     }
     whitespace_re()
         .replace_all(&cleaned, " ")
@@ -399,23 +405,16 @@ pub fn clean_transcript_text(text: &str, keep_cues: bool) -> String {
 
 /// Normalizes a VTT/SRT cue start timestamp into `HH:MM:SS`.
 pub fn format_timestamp(raw: &str) -> String {
-    let normalized = raw.trim().replace(',', ".");
-    let whole = normalized.split('.').next().unwrap_or("");
-    let numbers: Option<Vec<u64>> = whole
-        .split(':')
-        .map(|part| part.parse::<u64>().ok())
-        .collect();
-
-    let Some(parts) = numbers else {
+    let whole = raw.trim().split(['.', ',']).next().unwrap_or("");
+    let mut parts = whole.rsplit(':');
+    let mut number = |default: &str| parts.next().unwrap_or(default).parse::<u64>();
+    let (Ok(mut seconds), Ok(mut minutes), Ok(mut hours)) = (number(""), number("0"), number("0"))
+    else {
         return "00:00:00".to_string();
     };
-
-    let (mut hours, mut minutes, mut seconds) = match parts.as_slice() {
-        [h, m, s] => (*h, *m, *s),
-        [m, s] => (0, *m, *s),
-        [s] => (0, 0, *s),
-        _ => return "00:00:00".to_string(),
-    };
+    if parts.next().is_some() {
+        return "00:00:00".to_string();
+    }
 
     minutes += seconds / 60;
     seconds %= 60;
@@ -443,95 +442,73 @@ fn is_metadata_line(line: &str) -> bool {
     false
 }
 
-fn normalize_line_endings(content: &str) -> std::borrow::Cow<'_, str> {
-    let trimmed = content.trim_start_matches('\u{feff}');
-    if trimmed.contains('\r') {
-        std::borrow::Cow::Owned(trimmed.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(trimmed)
-    }
+fn subtitle_lines(content: &str) -> impl Iterator<Item = &str> {
+    // Empty lines are ignored, including the extra separator in CRLF.
+    content
+        .trim_start_matches('\u{feff}')
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
 }
 
 fn parse_plain(content: &str, keep_cues: bool) -> String {
-    let content = normalize_line_endings(content);
-    let mut lines: Vec<String> = Vec::new();
-
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || is_metadata_line(line) || cue_timing_re().is_match(line) {
+    let mut output = String::new();
+    let mut previous = String::new();
+    for line in subtitle_lines(content) {
+        if is_metadata_line(line) || cue_timing_re().is_match(line) {
             continue;
         }
         let cleaned = clean_transcript_text(line, keep_cues);
-        if !cleaned.is_empty() {
-            lines.push(cleaned);
-        }
-    }
-
-    let mut merged: Vec<String> = Vec::with_capacity(lines.len());
-    for line in lines {
-        if merged.last() == Some(&line) {
+        if cleaned.is_empty() || previous == cleaned {
             continue;
         }
-        merged.push(line);
+        // Individual lines already have trimmed, normalized whitespace.
+        if !output.is_empty() {
+            output.push(' ');
+        }
+        output.push_str(&cleaned);
+        previous = cleaned;
     }
-
-    whitespace_re()
-        .replace_all(&merged.join(" "), " ")
-        .trim()
-        .to_string()
+    output
 }
 
 fn parse_timestamped(content: &str, keep_cues: bool) -> String {
-    let content = normalize_line_endings(content);
-    let mut entries: Vec<(String, String)> = Vec::new();
-    let mut current_ts: Option<String> = None;
-    let mut pending: Vec<String> = Vec::new();
-
-    let flush = |current_ts: &Option<String>,
-                 pending: &mut Vec<String>,
-                 entries: &mut Vec<(String, String)>| {
-        if let Some(ts) = current_ts
+    let mut output = String::new();
+    let mut previous = String::new();
+    let mut pending = String::new();
+    let mut timestamp = None;
+    let mut flush = |timestamp: Option<&str>, pending: &mut String| {
+        if let Some(ts) = timestamp
             && !pending.is_empty()
         {
-            let joined = pending.join(" ");
-            let text = clean_transcript_text(&joined, keep_cues);
-            if !text.is_empty() {
-                entries.push((ts.clone(), text));
+            let text = clean_transcript_text(pending, keep_cues);
+            if !text.is_empty() && text != previous {
+                if !output.is_empty() {
+                    output.push('\n');
+                }
+                output.push('[');
+                output.push_str(ts);
+                output.push_str("] ");
+                output.push_str(&text);
+                previous = text;
             }
         }
         pending.clear();
     };
 
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
+    for line in subtitle_lines(content) {
+        if let Some(ts) = parse_cue_timestamp(line) {
+            flush(timestamp.as_deref(), &mut pending);
+            timestamp = Some(ts);
+        } else if timestamp.is_some() && !is_metadata_line(line) {
+            if !pending.is_empty() {
+                pending.push(' ');
+            }
+            pending.push_str(line);
         }
-        if let Some(cue_ts) = parse_cue_timestamp(line) {
-            flush(&current_ts, &mut pending, &mut entries);
-            current_ts = Some(cue_ts);
-            continue;
-        }
-        if is_metadata_line(line) {
-            continue;
-        }
-        pending.push(line.to_string());
     }
-    flush(&current_ts, &mut pending, &mut entries);
-
-    let mut merged: Vec<(String, String)> = Vec::with_capacity(entries.len());
-    for (ts, text) in entries {
-        if merged.last().map(|(_, prev)| prev) == Some(&text) {
-            continue;
-        }
-        merged.push((ts, text));
-    }
-
-    merged
-        .into_iter()
-        .map(|(ts, text)| format!("[{ts}] {text}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    flush(timestamp.as_deref(), &mut pending);
+    output
 }
 
 /// Parses raw VTT or SRT subtitle text into plain or `[HH:MM:SS]` timestamped transcript text.
@@ -725,6 +702,24 @@ mod tests {
         // Numeric overflow decodes to Unicode replacement char (matching Python html.unescape)
         assert_eq!(unescape_html("&#999999999999;"), "\u{FFFD}");
         assert_eq!(unescape_html("&#xFFFFFFFFFFFF;"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn dedup_skips_empty_cues_and_preserves_first_timestamp() {
+        let text = "WEBVTT\r\n00:00:01,000 --> 00:00:02.000\r\nA  B\rC\r\n\
+            00:00:02.000 --> 00:00:03.000\n[Music]\n\
+            00:00:03.000 --> 00:00:04.000\nA B C\n\
+            00:00:04.000 --> 00:00:05.000\nD &amp; E\n";
+        assert_eq!(
+            parse_subtitle_content(text, false, true),
+            "[00:00:01] A B C\n[00:00:04] D & E"
+        );
+        assert_eq!(
+            parse_subtitle_content("A\r[Music]\nA\nB\nA", false, false),
+            "A B A"
+        );
+        assert_eq!(format_timestamp("1:2:3:4"), "00:00:00");
+        assert_eq!(format_timestamp("1::3"), "00:00:00");
     }
 
     #[test]

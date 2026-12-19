@@ -180,11 +180,8 @@ where
             break;
         }
 
-        let mut consumed = 0usize;
-        let mut to_emit: Vec<String> = Vec::new();
-
-        for (idx, &byte) in available.iter().enumerate() {
-            consumed = idx + 1;
+        let consumed = available.len();
+        for &byte in available {
             if pending_cr {
                 pending_cr = false;
                 if byte == b'\n' {
@@ -192,25 +189,18 @@ where
                 }
             }
 
-            if byte == b'\r' {
-                to_emit.push(String::from_utf8_lossy(&line_buf).into_owned());
+            if matches!(byte, b'\r' | b'\n') {
+                pending_cr = byte == b'\r';
+                let line = String::from_utf8_lossy(&line_buf).into_owned();
                 line_buf.clear();
-                pending_cr = true;
-            } else if byte == b'\n' {
-                to_emit.push(String::from_utf8_lossy(&line_buf).into_owned());
-                line_buf.clear();
+                if tx.send(ProcessLine { stream, line }).await.is_err() {
+                    return;
+                }
             } else {
                 line_buf.push(byte);
             }
         }
-
         buf_reader.consume(consumed);
-
-        for text in to_emit {
-            if tx.send(ProcessLine { stream, line: text }).await.is_err() {
-                return;
-            }
-        }
     }
 }
 
@@ -823,6 +813,23 @@ mod tests {
         pump.await.expect("pump join");
 
         assert_eq!(lines, vec!["frame=1", "frame=2", "frame=3", "final"]);
+    }
+
+    #[tokio::test]
+    async fn pump_preserves_empty_lines_and_split_utf8_under_backpressure() {
+        let long = "a".repeat(8191);
+        let bytes = format!("{long}İ\r\n\n\r\r\nson").into_bytes();
+        let (tx, mut rx) = mpsc::channel(1);
+        let pump = tokio::spawn(pump_lines(
+            std::io::Cursor::new(bytes),
+            OutputStream::Stdout,
+            tx,
+        ));
+        for expected in [format!("{long}İ").as_str(), "", "", "", "son"] {
+            assert_eq!(rx.recv().await.unwrap().line, expected);
+        }
+        assert!(rx.recv().await.is_none());
+        pump.await.unwrap();
     }
 
     #[tokio::test]

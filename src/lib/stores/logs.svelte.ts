@@ -21,8 +21,15 @@ function nowTimeLabel(): string {
 }
 
 class LogsStore {
-  // Immutable log records stored via `$state.raw` to avoid creating 2,000 deep Svelte proxies.
-  entries = $state.raw<LogEntry[]>([]);
+  // Append in O(1). Materialize an ordered, stable snapshot only on read.
+  private buffer: LogEntry[] = [];
+  private oldest = 0;
+  readonly entries = $derived.by(() => {
+    void this.lastEntryId;
+    return this.oldest === 0
+      ? this.buffer.slice()
+      : this.buffer.slice(this.oldest).concat(this.buffer.slice(0, this.oldest));
+  });
   levelFilter = $state<LogLevel | "all">("all");
   sourceFilter = $state<LogSource | "all">("all");
   searchQuery = $state<string>("");
@@ -67,19 +74,12 @@ class LogsStore {
     };
 
     let evictedErrors = 0;
-    const prev = this.entries;
-    if (prev.length >= MAX_LOG_ENTRIES) {
-      const overflow = prev.length - MAX_LOG_ENTRIES + 1;
-      for (let i = 0; i < overflow; i += 1) {
-        if (prev[i].level === "error") {
-          evictedErrors += 1;
-        }
-      }
-      const next = prev.slice(overflow);
-      next.push(entry);
-      this.entries = next;
+    if (this.buffer.length === MAX_LOG_ENTRIES) {
+      evictedErrors = this.buffer[this.oldest].level === "error" ? 1 : 0;
+      this.buffer[this.oldest] = entry;
+      this.oldest = (this.oldest + 1) % MAX_LOG_ENTRIES;
     } else {
-      this.entries = [...prev, entry];
+      this.buffer.push(entry);
     }
 
     this.lastEntryId = entry.id;
@@ -102,15 +102,14 @@ class LogsStore {
   }
 
   clear(): void {
-    this.entries = [];
+    this.buffer = [];
+    this.oldest = 0;
     this._errorCount = 0;
     this.lastEntryId = 0;
   }
 
   reset(): void {
-    this.entries = [];
-    this._errorCount = 0;
-    this.lastEntryId = 0;
+    this.clear();
     this.levelFilter = "all";
     this.sourceFilter = "all";
     this.searchQuery = "";

@@ -606,30 +606,23 @@ impl QueueManager {
 
     pub fn list_items(&self) -> AppResult<Vec<QueueItem>> {
         let records = self.db.list_queue_items()?;
-        let live_progress: HashMap<String, f64> = self
-            .runtime
-            .lock()
-            .map(|state| {
-                if state.running {
-                    state.run_progress.clone()
-                } else {
-                    HashMap::new()
-                }
-            })
-            .unwrap_or_default();
-
-        Ok(records
-            .into_iter()
-            .map(|rec| {
-                let mut item = hydrate_queue_item(rec);
-                if item.status == QueueItemStatus::Downloading
-                    && let Some(&pct) = live_progress.get(&item.id)
-                {
+        let mut items: Vec<_> = records.into_iter().map(hydrate_queue_item).collect();
+        let downloading = items
+            .iter_mut()
+            .filter(|item| item.status == QueueItemStatus::Downloading);
+        // Hydrate options outside the runtime lock and read only active progress.
+        let active: Vec<_> = downloading.collect();
+        if !active.is_empty()
+            && let Ok(state) = self.runtime.lock()
+            && state.running
+        {
+            for item in active {
+                if let Some(&pct) = state.run_progress.get(&item.id) {
                     item.progress_pct = pct;
                 }
-                item
-            })
-            .collect())
+            }
+        }
+        Ok(items)
     }
 
     pub fn summary(&self) -> AppResult<QueueSummary> {
@@ -1602,15 +1595,10 @@ impl QueueManager {
         options.url = record.url.clone();
         options.download_id = Some(item_id.clone());
 
-        let last_pct = Arc::new(Mutex::new(0.0_f64));
-        let last_db_pct = Arc::new(Mutex::new(0.0_f64));
-        let last_db_write = Arc::new(Mutex::new(Instant::now()));
-
-        let mgr_cb = Arc::clone(&self);
-        let item_id_cb = item_id.clone();
-        let last_pct_cb = Arc::clone(&last_pct);
-        let last_db_pct_cb = Arc::clone(&last_db_pct);
-        let last_db_write_cb = Arc::clone(&last_db_write);
+        // The download callback is FnMut and finishes before the await returns.
+        let mut final_pct = 0.0;
+        let mut last_db_pct = 0.0;
+        let mut last_db_write = Instant::now();
 
         let dl_result = run_download_with_token(
             &options,
@@ -1619,7 +1607,7 @@ impl QueueManager {
             settings.max_history,
             &self.active_downloads,
             item_cancel,
-            move |evt| match evt {
+            |evt| match evt {
                 DownloadProgressEvent::Progress {
                     percent,
                     downloaded_bytes,
@@ -1638,15 +1626,17 @@ impl QueueManager {
                     } else {
                         0.0
                     };
-                    if let Ok(mut lp) = last_pct_cb.lock() {
-                        *lp = clean_pct;
-                    }
+                    final_pct = clean_pct;
 
-                    let (overall, bar_update) = if let Ok(mut state) = mgr_cb.runtime.lock() {
-                        if state.removed_ids.contains(&item_id_cb) {
+                    let (overall, bar_update) = if let Ok(mut state) = self.runtime.lock() {
+                        if state.removed_ids.contains(&item_id) {
                             return;
                         }
-                        state.run_progress.insert(item_id_cb.clone(), clean_pct);
+                        if let Some(pct) = state.run_progress.get_mut(&item_id) {
+                            *pct = clean_pct;
+                        } else {
+                            state.run_progress.insert(item_id.clone(), clean_pct);
+                        }
                         let overall = state.overall_run_progress();
                         let bar = compute_taskbar_progress(
                             state.running,
@@ -1659,28 +1649,17 @@ impl QueueManager {
                         (clean_pct, None)
                     };
 
-                    let should_write_db = {
-                        let prev = last_db_pct_cb.lock().map(|g| *g).unwrap_or(0.0);
-                        let elapsed = last_db_write_cb
-                            .lock()
-                            .map(|g| g.elapsed())
-                            .unwrap_or(DB_PROGRESS_MIN_INTERVAL);
-                        (clean_pct - prev).abs() >= DB_PROGRESS_MIN_DELTA
-                            || elapsed >= DB_PROGRESS_MIN_INTERVAL
-                    };
-                    if should_write_db {
-                        let _ = mgr_cb.db.update_queue_item_progress(&item_id_cb, clean_pct);
-                        if let Ok(mut g) = last_db_pct_cb.lock() {
-                            *g = clean_pct;
-                        }
-                        if let Ok(mut g) = last_db_write_cb.lock() {
-                            *g = Instant::now();
-                        }
+                    if (clean_pct - last_db_pct).abs() >= DB_PROGRESS_MIN_DELTA
+                        || last_db_write.elapsed() >= DB_PROGRESS_MIN_INTERVAL
+                    {
+                        let _ = self.db.update_queue_item_progress(&item_id, clean_pct);
+                        last_db_pct = clean_pct;
+                        last_db_write = Instant::now();
                     }
 
-                    mgr_cb.apply_taskbar_update(bar_update);
-                    mgr_cb.emit(QueueEvent::ItemProgress {
-                        item_id: item_id_cb.clone(),
+                    self.apply_taskbar_update(bar_update);
+                    self.emit(QueueEvent::ItemProgress {
+                        item_id: item_id.clone(),
                         percent: clean_pct,
                         overall_progress_pct: overall,
                         downloaded_bytes,
@@ -1700,30 +1679,30 @@ impl QueueManager {
                     message,
                     ..
                 } => {
-                    if mgr_cb
+                    if self
                         .runtime
                         .lock()
-                        .is_ok_and(|s| s.removed_ids.contains(&item_id_cb))
+                        .is_ok_and(|s| s.removed_ids.contains(&item_id))
                     {
                         return;
                     }
-                    mgr_cb.emit(QueueEvent::ItemPostProcess {
-                        item_id: item_id_cb.clone(),
+                    self.emit(QueueEvent::ItemPostProcess {
+                        item_id: item_id.clone(),
                         stage,
                         postprocessor,
                         message,
                     });
                 }
                 DownloadProgressEvent::Log { stream, line, .. } => {
-                    if mgr_cb
+                    if self
                         .runtime
                         .lock()
-                        .is_ok_and(|s| s.removed_ids.contains(&item_id_cb))
+                        .is_ok_and(|s| s.removed_ids.contains(&item_id))
                     {
                         return;
                     }
-                    mgr_cb.emit(QueueEvent::ItemLog {
-                        item_id: item_id_cb.clone(),
+                    self.emit(QueueEvent::ItemLog {
+                        item_id: item_id.clone(),
                         stream,
                         line,
                     });
@@ -1735,8 +1714,6 @@ impl QueueManager {
             },
         )
         .await;
-
-        let final_pct = last_pct.lock().map(|g| *g).unwrap_or(0.0);
 
         // Clean up item token and check if item was deleted mid-flight.
         let (was_removed, was_explicitly_cancelled) = {
@@ -3117,6 +3094,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn snapshots_overlay_only_running_downloads_and_keep_stored_progress() {
+        let work = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let a = db
+            .insert_queue_item("a", "", "{}", "downloading", 0)
+            .unwrap();
+        let b = db.insert_queue_item("b", "", "{}", "queued", 1).unwrap();
+        let (queue, _, _) = create_test_queue(
+            db.clone(),
+            work.path(),
+            &work.path().join("unused"),
+            1,
+            false,
+            AppLanguage::En,
+        );
+        assert!(db.update_queue_item_progress(&a.id, 12.).unwrap());
+        assert!(!db.update_queue_item_progress(&b.id, 15.).unwrap());
+        {
+            let mut state = queue.runtime.lock().unwrap();
+            state.running = true;
+            state.run_progress.insert(a.id, 42.);
+            state.run_progress.insert(b.id, 88.);
+        }
+        let items = queue.list_items().unwrap();
+        assert_eq!((items[0].progress_pct, items[1].progress_pct), (42., 0.));
+        queue.runtime.lock().unwrap().running = false;
+        assert_eq!(queue.list_items().unwrap()[0].progress_pct, 12.);
     }
 
     #[tokio::test]

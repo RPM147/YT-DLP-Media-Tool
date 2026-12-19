@@ -302,7 +302,7 @@ impl AppState {
 
     pub async fn list_studio_encoders(&self) -> AppResult<Vec<studio::HardwareEncoderInfo>> {
         let ffmpeg = require_tool(ToolKind::Ffmpeg, &self.tool_search_config()?)?;
-        studio::list_studio_encoders(&ffmpeg).await
+        self.studio.list_encoders(&ffmpeg).await
     }
 
     fn studio_tools(&self) -> AppResult<(PathBuf, PathBuf)> {

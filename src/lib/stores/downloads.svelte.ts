@@ -75,7 +75,7 @@ class DownloadsStore {
   lastResult = $state<DownloadResult | null>(null);
   errorMessage = $state<string | null>(null);
 
-  speedSamples = $state<SpeedSample[]>([]);
+  speedSamples = $state.raw<SpeedSample[]>([]);
 
   get isActive(): boolean {
     return (
@@ -424,13 +424,8 @@ class DownloadsStore {
           Number.isFinite(event.speed_bytes_per_sec) &&
           event.speed_bytes_per_sec >= 0
         ) {
-          const next = [
-            ...this.speedSamples,
-            { timestamp: Date.now(), bytesPerSec: event.speed_bytes_per_sec },
-          ];
-          if (next.length > MAX_SPEED_SAMPLES) {
-            next.splice(0, next.length - MAX_SPEED_SAMPLES);
-          }
+          const next = this.speedSamples.slice(1 - MAX_SPEED_SAMPLES);
+          next.push({ timestamp: Date.now(), bytesPerSec: event.speed_bytes_per_sec });
           this.speedSamples = next;
         }
         break;

@@ -4,6 +4,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Long transcript previews now open in 400-line chunks, with controls to show more or all lines. In-file searches still show the full text and highlight matches immediately.
+- Faster transcript searches and queue lookups, lighter progress and log updates, and cached FFmpeg encoder detection when reopening Studio.
+
 ## [3.4.1] - 2026-12-19
 
 ### Fixed

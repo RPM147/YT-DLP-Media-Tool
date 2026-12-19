@@ -263,7 +263,7 @@ impl FfmpegProgressTracker {
                 self.percent = self.percent.max((100. * s / duration).clamp(0., 100.))
             }
             ProgressLine::Seconds(_) => (),
-            ProgressLine::Speed(s) => self.speed_text = Some(s.to_owned()),
+            ProgressLine::Speed(s) => s.clone_into(self.speed_text.get_or_insert_with(String::new)),
             ProgressLine::Continue => return Some(self.percent),
             ProgressLine::End => return Some(100.),
         }

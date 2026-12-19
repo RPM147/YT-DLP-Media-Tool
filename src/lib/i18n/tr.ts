@@ -517,6 +517,8 @@ export const tr: Record<TranslationKey, string> = {
   "transcripts.previewDirSearchBtn": "Klasörde Ara",
   "transcripts.previewMatches": "{count} eşleşme",
   "transcripts.previewFilesScanned": "{files} dosya tarandı • toplam {matches} eşleşme",
+  "transcripts.previewMore": "Daha fazla satır göster",
+  "transcripts.previewAll": "Tüm satırları göster",
   "transcripts.previewLinesWords": "{lines} satır • {words} kelime",
   "transcripts.previewTruncated": "Büyük dosya için önizleme kırpıldı",
   "transcripts.previewFormatAll": "Tümü (.txt + .md)",

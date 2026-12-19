@@ -6,6 +6,8 @@ const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
   plugins: [tailwindcss(), svelte()],
+  // A single synchronous entry has no modulepreload links to polyfill.
+  build: { modulePreload: { polyfill: false } },
   clearScreen: false,
   server: {
     port: 1420,
