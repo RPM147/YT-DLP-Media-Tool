@@ -1710,7 +1710,7 @@ mod tests {
         if manifest.is_some() {
             files.push(serde_json::json!({"name":format!("{INSTALLER}.sha256"),"browser_download_url":format!("{assets}/manifest")}));
         }
-        let body = serde_json::json!({"tag_name":"v3.4.0","assets":files});
+        let body = serde_json::json!({"tag_name":"v3.5.0","assets":files});
         let (api, api_server) = spawn_mock_http_server(HashMap::from([(
             "/latest".into(),
             (
@@ -1725,7 +1725,7 @@ mod tests {
         let result = download_and_verify_app_update_from_api_url(
             &Client::builder().no_proxy().build().unwrap(),
             &format!("{api}/latest"),
-            "3.3.0",
+            "3.4.0",
             dir,
             token.clone(),
             true,
@@ -1767,7 +1767,7 @@ mod tests {
         let (result, events) =
             mock_app_download(dir.path(), bytes.clone(), Some(&hash), Some(&hash), false).await;
         let result = result.unwrap();
-        assert_eq!(result.version, "3.4.0");
+        assert_eq!(result.version, "3.5.0");
         assert_eq!(result.size_bytes, 400_000);
         assert_eq!(result.sha256, hash);
         assert!(matches!(
@@ -1852,14 +1852,14 @@ mod tests {
     #[tokio::test]
     async fn app_update_refuses_untrusted_urls_and_current_version() {
         for (tag, asset, checksum) in [
-            ("v3.3.0", "https://github.com/a", "https://github.com/b"),
+            ("v3.4.0", "https://github.com/a", "https://github.com/b"),
             (
-                "v3.4.0",
+                "v3.5.0",
                 "https://example.invalid/a",
                 "https://github.com/b",
             ),
             (
-                "v3.4.0",
+                "v3.5.0",
                 "https://github.com/a",
                 "https://example.invalid/b",
             ),
@@ -1886,7 +1886,7 @@ mod tests {
             let result = download_and_verify_app_update_from_api_url(
                 &client,
                 &format!("{base}/latest"),
-                "3.3.0",
+                "3.4.0",
                 tempdir().unwrap().path(),
                 CancellationToken::new(),
                 false,
