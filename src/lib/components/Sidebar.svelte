@@ -79,7 +79,7 @@
           {t("app.name")}
         </div>
         <div class="flex items-center gap-1.5 text-[11px]" style="color: var(--text-muted);">
-          <span>v{uiStore.appInfo?.version ?? "3.4.1"}</span>
+          <span>v{uiStore.appInfo?.version ?? "3.4.2"}</span>
           <span>•</span>
           <span>{t("app.subtitle")}</span>
         </div>

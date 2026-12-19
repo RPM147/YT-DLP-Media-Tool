@@ -1725,7 +1725,7 @@ mod tests {
         let result = download_and_verify_app_update_from_api_url(
             &Client::builder().no_proxy().build().unwrap(),
             &format!("{api}/latest"),
-            "3.4.1",
+            "3.4.2",
             dir,
             token.clone(),
             true,
@@ -1852,7 +1852,7 @@ mod tests {
     #[tokio::test]
     async fn app_update_refuses_untrusted_urls_and_current_version() {
         for (tag, asset, checksum) in [
-            ("v3.4.1", "https://github.com/a", "https://github.com/b"),
+            ("v3.4.2", "https://github.com/a", "https://github.com/b"),
             (
                 "v3.5.0",
                 "https://example.invalid/a",
@@ -1886,7 +1886,7 @@ mod tests {
             let result = download_and_verify_app_update_from_api_url(
                 &client,
                 &format!("{base}/latest"),
-                "3.4.1",
+                "3.4.2",
                 tempdir().unwrap().path(),
                 CancellationToken::new(),
                 false,

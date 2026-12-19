@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.4.2] - 2026-12-19
+
 ### Changed
 
 - Long transcript previews now open in 400-line chunks, with controls to show more or all lines. In-file searches still show the full text and highlight matches immediately.
@@ -99,7 +101,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.1...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.2...HEAD
+[3.4.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.1...v3.4.2
 [3.4.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.0...v3.4.1
 [3.4.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.3.0...v3.4.0
 [3.3.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.2.0...v3.3.0

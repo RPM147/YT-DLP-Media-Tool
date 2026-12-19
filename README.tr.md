@@ -2,13 +2,13 @@
 
 [English](README.md) | **Türkçe**
 
-Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, bölümlere göre görsel olarak kırpın, FFmpeg Stüdyosuyla yerel medyayı düzenleyin, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.4.1 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
+Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, bölümlere göre görsel olarak kırpın, FFmpeg Stüdyosuyla yerel medyayı düzenleyin, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.4.2 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
 Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde](CHANGELOG.md) bulabilirsiniz.
 
 ## Windows kurulumu
 
-1. [v3.4.1 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.4.1) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.4.1/RPMs-Media-Tool_3.4.1_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.4.1/RPMs-Media-Tool_3.4.1_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+1. [v3.4.2 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.4.2) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.4.2/RPMs-Media-Tool_3.4.2_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.4.2/RPMs-Media-Tool_3.4.2_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
 2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
 3. **Ayarlar → Araçlar & Güncelleme** bölümünden araç yollarını ve sürümlerini kontrol edin. Uygulamanın sürümünü GitHub'daki son sürümle karşılaştırmak için **Güncellemeleri Denetle** düğmesine tıklayın. Yönetilen `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesini kullanın.
 4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
@@ -16,7 +16,7 @@ Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde
 Kurulum paketi dijital imza taşımaz. İndirme klasöründe aşağıdaki PowerShell komutunu çalıştırın ve sonucu özet dosyasındaki ilk değerle karşılaştırın. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.4.1_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.4.2_x64-setup.exe
 ```
 
 ### Araçların seçim sırası
@@ -41,7 +41,7 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 | Arama | YouTube'da arayın ve sonuçları İndir, Kuyruk veya Oynatıcı sayfasına gönderin. |
 | Transkriptler | Video, oynatma listesi ve kanalları ayrı bir kuyrukta sırayla arşivleyin. Dil önceliği belirleyin, elle hazırlanmış altyazıları veya gerekirse otomatik altyazıları kullanın. Zaman damgalarını ve altyazı satırlarını koruyup TXT, Markdown veya iki biçimi birlikte kaydedin. Önizlemeleri hazır ya da özel LLM istem tarifleriyle kopyalayın ve arşivleri tek bir Markdown dosyasında birleştirin. |
 | Stüdyo | Yerel video ve ses dosyalarını `ffprobe` ile inceleyin. Gömülü bölümleri yeniden kodlamadan (`-c copy`) başlık ve parça üst verisiyle ayırın ya da videoları hedef MB boyutuna (Discord 10 MB, WhatsApp 16 MB, E-posta 25 MB, Telegram 50 MB veya özel boyut) iki geçişli `libx264` veya algılanan NVENC/QSV/AMF kodlayıcılarıyla sıkıştırın. |
-| Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya `ffplay` ile açın. DASH ses ve görüntü akışları ayrıysa `ffmpeg` bunları birleştirip `ffplay`'e iletir. Uygulama her iki harici oynatma yönteminde de komut kabuğu kullanmadan çalışır. `yt-dlp` HTTP başlıklarından yalnızca `Cookie`, `Referer` ve `User-Agent` değerlerini doğrulayıp aktarır. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
+| Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya `ffplay` ile açın. DASH ses ve görüntü akışları ayrıysa `ffmpeg` bunları birleştirip `ffplay`'e iletir. Her iki harici oynatma yönteminde de uygulama, yalnızca `Cookie`, `Referer` ve `User-Agent` HTTP başlıklarını `yt-dlp` çıktısından alır, doğrular ve komut kabuğu kullanmadan aktarır. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
 | Geçmiş | Başlık, bağlantı veya uzantıyla arayın. Dosyayı açın, klasörde gösterin, yerel medyayı Stüdyoya gönderin, yerel olarak oynatın, bağlantıyı kopyalayın veya yeniden kuyruğa ekleyin. |
 | Günlükler | Canlı kayıtları metin, kaynak ve seviyeye göre süzün. Eski kayıtları görüntüleyin, otomatik kaydırmayı açın ve günlükleri kopyalayın. |
 
@@ -59,7 +59,7 @@ Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim
 
 #### Görsel bölüm ve zaman çizelgesi kırpıcısı
 
-**İndir** sayfasında tekil bir videonun bilgileri çekildiğinde akış ve biçim seçeneklerinin üzerinde **Görsel Kırpıcı** açılır. Başlangıç ve bitiş tutamaçlarını sürükleyin, ok tuşlarını kullanın (`Shift` ile 10 saniyelik adımlar) veya bir bölümü seçmek için bölüm etiketine tıklayın (aralık seçmek için ikinci bölüme `Shift` basılı tutarak tıklayın). Tüm video seçiliyken başlangıç ve bitiş alanları boş bırakılır; böylece tam indirmelerde gereksiz `--download-sections` çağrısı yapılmaz.
+**İndir** sayfasında tekil bir videonun bilgileri çekildiğinde akış ve biçim seçeneklerinin üzerinde **Görsel Kırpıcı** açılır. Başlangıç ve bitiş tutamaçlarını sürükleyin, ok tuşlarını kullanın (`Shift` ile 10 saniyelik adımlar) veya bir bölümü seçmek için bölüm etiketine tıklayın (aralık seçmek için ikinci bölüme `Shift` basılı tutarak tıklayın). Tüm video seçiliyken başlangıç (`start_time`) ve bitiş (`end_time`) alanları boş kalır. Böylece videonun tamamı indirilirken `--download-sections` seçeneği kullanılmaz.
 
 #### Kayıpsız bölüm bölücü (FFmpeg Stüdyosu)
 
