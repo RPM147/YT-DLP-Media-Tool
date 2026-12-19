@@ -20,6 +20,7 @@ import {
   historyStore,
   logsStore,
   queueStore,
+  studioStore,
   settingsStore,
   toastStore,
   toolsStore,
@@ -27,6 +28,7 @@ import {
   uiStore,
 } from "../stores";
 import ClipboardBanner from "./ClipboardBanner.svelte";
+import TimelineTrimmer from "./TimelineTrimmer.svelte";
 import Sidebar from "./Sidebar.svelte";
 import CookieLockedModal from "./CookieLockedModal.svelte";
 import CookieModal from "./CookieModal.svelte";
@@ -46,6 +48,7 @@ function resetAll() {
   transcriptsStore.reset();
   historyStore.reset();
   toolsStore.reset();
+  studioStore.reset();
   settingsStore.reset();
   uiStore.reset();
   logsStore.reset();
@@ -69,6 +72,123 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   afterEach(() => {
     resetAll();
+  });
+
+  it("selects chapters in either direction, preserves fractional boundaries and clears the full range", async () => {
+    const chapters = [
+      { title: "Intro", start_time: 0, end_time: 10.25 },
+      { title: "Topic", start_time: 10.25, end_time: 40 },
+      { title: "Outro", start_time: 40, end_time: 60 },
+    ];
+    const comp = mount(TimelineTrimmer, { target: document.body, props: {
+      duration: 50, chapters, startTime: null, endTime: null,
+    } });
+    flushSync();
+    const range = () => Array.from(document.querySelectorAll('[role="slider"]'), (s) => s.getAttribute("aria-valuetext"));
+    const click = (title: string, shiftKey = false) => {
+      Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes(title))!
+        .dispatchEvent(new MouseEvent("click", { bubbles: true, shiftKey }));
+      flushSync();
+    };
+    expect(range()).toEqual(["00:00", "01:00"]);
+    expect(findButton("Clear").disabled).toBe(true);
+    click("Topic");
+    expect(range()).toEqual(["00:10.25", "00:40"]);
+    click("Intro", true);
+    expect(range()).toEqual(["00:00", "00:40"]);
+    click("Outro", true);
+    expect(findButton("Clear").disabled).toBe(true);
+    click("Topic");
+    click("Outro", true);
+    expect(range()).toEqual(["00:10.25", "01:00"]);
+    click("Clear");
+    expect(range()).toEqual(["00:00", "01:00"]);
+    await unmount(comp);
+  });
+
+  it("expands a bare timeline and clamps slider keys, track clicks and pointer drags", async () => {
+    const comp = mount(TimelineTrimmer, { target: document.body, props: {
+      duration: 100, chapters: [], startTime: null, endTime: null,
+    } });
+    flushSync();
+    expect(document.querySelector('[role="slider"]')).toBeNull();
+    document.querySelector<HTMLButtonElement>("[aria-expanded]")!.click();
+    flushSync();
+    const [left, right] = document.querySelectorAll<HTMLElement>('[role="slider"]');
+    const key = (el: HTMLElement, key: string, shiftKey = false) => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key, shiftKey, bubbles: true }));
+      flushSync();
+      return el.getAttribute("aria-valuenow");
+    };
+    expect(key(left, "ArrowRight")).toBe("1");
+    expect(key(right, "ArrowLeft", true)).toBe("90");
+    expect(key(left, "End")).toBe("89");
+    expect(key(left, "Home")).toBe("0");
+    expect(key(right, "Home")).toBe("1");
+    expect(key(right, "End")).toBe("100");
+    expect(findButton("Clear").disabled).toBe(true);
+    expect(left.isConnected).toBe(true);
+    const track = left.parentElement!;
+    track.setPointerCapture = vi.fn();
+    vi.spyOn(track, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 24));
+    const pointer = (el: HTMLElement, type: string, clientX: number) => {
+      el.dispatchEvent(new PointerEvent(type, { pointerId: 7, clientX, bubbles: true }));
+      flushSync();
+    };
+    pointer(track, "pointerdown", 65);
+    expect(track.setPointerCapture).toHaveBeenCalledWith(7);
+    expect(right.getAttribute("aria-valuenow")).toBe("65");
+    pointer(track, "pointerup", 65);
+    pointer(left, "pointerdown", 0);
+    pointer(track, "pointermove", 80);
+    expect(left.getAttribute("aria-valuenow")).toBe("64");
+    pointer(track, "pointercancel", 80);
+    pointer(track, "pointermove", 12);
+    expect(left.getAttribute("aria-valuenow")).toBe("64");
+    await unmount(comp);
+  });
+
+  it("shows Studio progress in the sidebar and requires confirmation before cancelling it for an update", async () => {
+    studioStore.status = "running";
+    studioStore.percent = 43.7;
+    const sidebar = mount(Sidebar, { target: document.body });
+    flushSync();
+    const nav = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("Studio"))!;
+    expect(nav.textContent).toContain("44%");
+    nav.click();
+    expect(uiStore.activePage).toBe("studio");
+    await unmount(sidebar);
+    toolsStore.report = { all_available: true, managed_bin_dir: "", tools: [] };
+    toolsStore.appUpdate = { current_version: "3.3.0", latest_version: "3.4.0", latest_tag: "v3.4.0",
+      release_url: "https://example.org", update_available: true };
+    toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.4.0", sha256: "ab".repeat(32),
+      installer_name: "setup.exe", latest_tag: "v3.4.0", size_bytes: 1024 };
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.openSettings("tools");
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    findButton("Launch Installer & Quit").click();
+    flushSync();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Studio");
+    findButton("Cancel Jobs & Install").click();
+    expect(invoke).toHaveBeenCalledWith("launch_verified_app_update", undefined);
+    await unmount(comp);
+  });
+
+  it("retains custom recipes when resetting and saving Settings", async () => {
+    const recipe = { id: "my", name: "Notes", prompt: "Create notes", strip_timestamps: false };
+    settingsStore.data.llm_prompt_recipes = [recipe];
+    uiStore.openSettings();
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    findButton("Reset Defaults").click();
+    flushSync();
+    findButton("Save").click();
+    await vi.waitFor(() => expect(uiStore.settingsOpen).toBe(false));
+    expect(settingsStore.data.llm_prompt_recipes).toEqual([recipe]);
+    await unmount(comp);
   });
 
   it("ClipboardBanner loads, queues without a stream override, and dismisses detected links", async () => {

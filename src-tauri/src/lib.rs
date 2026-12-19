@@ -6,6 +6,7 @@ pub mod power;
 pub mod process;
 pub mod queue;
 pub mod storage;
+pub mod studio;
 pub mod tools;
 pub mod transcripts;
 pub mod tray;
@@ -133,6 +134,7 @@ pub struct AppState {
     is_quitting: Arc<AtomicBool>,
     pub queue: Arc<QueueManager>,
     pub transcript_queue: Arc<TranscriptQueueManager>,
+    pub studio: Arc<studio::StudioManager>,
 }
 
 impl AppState {
@@ -164,12 +166,17 @@ impl AppState {
             Arc::clone(&os_sink),
         );
         let transcripts = transcript_queue.clone();
+        let studio = Arc::new(studio::StudioManager::new(
+            data_dir.clone(),
+            sleep_inhibitor.clone(),
+        ));
+        let studio_for_queue = studio.clone();
         let queue = QueueManager::new(
             db.clone(),
             Arc::clone(&settings_shared),
             data_dir.clone(),
             sleep_inhibitor.clone(),
-            Arc::new(move || transcripts.has_active_work()),
+            Arc::new(move || transcripts.has_active_work() || studio_for_queue.has_active_work()),
             active_downloads.clone(),
             Arc::clone(&os_sink),
         );
@@ -195,6 +202,7 @@ impl AppState {
             is_quitting: Arc::new(AtomicBool::new(false)),
             queue,
             transcript_queue,
+            studio,
         })
     }
 
@@ -229,6 +237,7 @@ impl AppState {
         self.clipboard_watcher.stop();
         self.queue.cancel_all_nonblocking();
         self.transcript_queue.cancel_all_nonblocking();
+        self.studio.cancel_all();
         let _ = self.active_downloads.cancel_all();
     }
 
@@ -284,6 +293,53 @@ impl AppState {
             self.managed_bin_dir.clone(),
             custom_paths,
         ))
+    }
+
+    pub async fn probe_media_file(&self, path: &str) -> AppResult<studio::MediaProbeInfo> {
+        let ffprobe = require_tool(ToolKind::Ffprobe, &self.tool_search_config()?)?;
+        studio::probe_media_file(&ffprobe, path, None).await
+    }
+
+    pub async fn list_studio_encoders(&self) -> AppResult<Vec<studio::HardwareEncoderInfo>> {
+        let ffmpeg = require_tool(ToolKind::Ffmpeg, &self.tool_search_config()?)?;
+        studio::list_studio_encoders(&ffmpeg).await
+    }
+
+    fn studio_tools(&self) -> AppResult<(PathBuf, PathBuf)> {
+        let config = self.tool_search_config()?;
+        let ffprobe = require_tool(ToolKind::Ffprobe, &config)?;
+        let ffmpeg = require_tool(ToolKind::Ffmpeg, &config)?;
+        if self.is_quitting() {
+            return Err(AppError::Cancelled);
+        }
+        self.queue.cancel_countdown();
+        Ok((ffprobe, ffmpeg))
+    }
+
+    pub async fn run_studio_chapter_split(
+        &self,
+        request: studio::ChapterSplitRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .split_media_chapters(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
+    pub async fn run_studio_compress(
+        &self,
+        request: studio::CompressTargetRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .compress_media_target_size(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
+    pub fn cancel_studio_job(&self, job_id: &str) -> AppResult<bool> {
+        self.studio.cancel_job(job_id)
     }
 
     pub async fn get_tools_status(&self) -> AppResult<ToolsStatusReport> {
@@ -647,6 +703,11 @@ pub fn run() {
             tray::handle_window_event(window, event);
         })
         .invoke_handler(tauri::generate_handler![
+            commands::studio::probe_media_file,
+            commands::studio::list_studio_encoders,
+            commands::studio::run_studio_chapter_split,
+            commands::studio::run_studio_compress,
+            commands::studio::cancel_studio_job,
             commands::get_app_info,
             commands::open_local_output,
             commands::download_app_update,
@@ -734,6 +795,53 @@ mod tests {
     use crate::storage::{AppLanguage, LEGACY_SETTINGS_FILENAME, ThemeMode};
     use std::fs;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_live_studio_job() {
+        use process::fixtures::media_stub;
+        let dir = tempdir().unwrap();
+        let state = AppState::initialize(dir.path().into(), None).unwrap();
+        let marker = dir.path().join("pids");
+        let input = dir.path().join("input.mp4");
+        fs::write(&input, "video").unwrap();
+        let probe = media_stub(dir.path(), "studio_probe", &[]);
+        let ffmpeg = media_stub(dir.path(), "studio_ffmpeg_slow", &[&marker]);
+        let mut settings = state.get_settings().unwrap();
+        for (kind, path) in [(ToolKind::Ffprobe, probe), (ToolKind::Ffmpeg, ffmpeg)] {
+            settings
+                .custom_tool_paths
+                .insert(kind, path.display().to_string());
+        }
+        state.save_settings(settings).unwrap();
+        let request = studio::ChapterSplitRequest {
+            input_path: input.display().to_string(),
+            output_dir: None,
+            chapter_indices: vec![0],
+            job_id: Some("shutdown".into()),
+        };
+        let shutdown = async {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while !marker.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(state.studio.has_active_work());
+            state.cancel_all_background_work();
+        };
+        let (result, ()) = tokio::join!(state.run_studio_chapter_split(request, |_| {}), shutdown);
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert!(!state.studio.has_active_work());
+        assert_eq!(state.sleep_inhibitor.active_count(), 0);
+        assert!(
+            !dir.path()
+                .read_dir()
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".part."))
+        );
+    }
 
     #[test]
     fn app_update_launch_requires_verified_local_bytes_and_shutdown_cancels() {

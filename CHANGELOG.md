@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Trim downloads on a visual timeline. Drag the handles, use the keyboard or Shift-click chapters to select a range.
+- Open local media in FFmpeg Studio from Downloads, History or drag and drop. Inspect tracks and split selected chapters without re-encoding.
+- Compress videos to a target size with sharing presets, a live bitrate estimate, hardware encoding and a two-pass software fallback. Track progress, cancel jobs and compare output sizes.
+- Copy transcripts with five built-in prompt recipes or save up to 30 of your own. Choose whether to keep timestamps and preview the estimated token count.
+
 ## [3.3.0] - 2026-12-16
 
 ### Added

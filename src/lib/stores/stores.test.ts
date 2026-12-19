@@ -24,6 +24,7 @@ import {
   historyStore,
   logsStore,
   queueStore,
+  studioStore,
   settingsStore,
   toastStore,
   toolsStore,
@@ -38,6 +39,7 @@ function resetAllStores() {
   transcriptsStore.reset();
   historyStore.reset();
   toolsStore.reset();
+  studioStore.reset();
   settingsStore.reset();
   uiStore.reset();
   logsStore.reset();
@@ -52,6 +54,143 @@ describe("Svelte 5 Runes stores", () => {
 
   afterEach(() => {
     resetAllStores();
+  });
+
+  const media = {
+    path: "C:/demo.mkv", file_name: "demo.mkv", extension: "mkv", size_bytes: 1000,
+    duration_seconds: 60, has_video: true, has_audio: true,
+    chapters: [{ title: "Intro", start_time: 0, end_time: 20 }, { title: "Talk", start_time: 20, end_time: 60 }],
+  };
+
+  it("ignores late probes, including stale failures and responses after reset", async () => {
+    let finish!: (value: unknown) => void, fail!: (reason: unknown) => void;
+    const invoke = vi.fn().mockReturnValueOnce(new Promise((resolve) => finish = resolve))
+      .mockReturnValueOnce(new Promise((_, reject) => fail = reject)).mockResolvedValueOnce(media);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const first = studioStore.loadFile("old.mp4");
+    const second = studioStore.loadFile("bad.mp4");
+    await studioStore.loadFile(media.path, "compress");
+    finish({ ...media, path: "old.mp4" });
+    fail(new Error("late"));
+    await Promise.all([first, second]);
+    expect(studioStore.probeInfo).toEqual(media);
+    expect(studioStore.activeTab).toBe("compress");
+    expect(studioStore.probeError).toBeNull();
+    expect(studioStore.probing).toBe(false);
+    invoke.mockResolvedValueOnce(media);
+    const pending = studioStore.loadFile(media.path);
+    studioStore.reset();
+    await pending;
+    expect(studioStore.probeInfo).toBeNull();
+  });
+
+  it("splits only selected chapters and processes both terminal signals once", async () => {
+    const invoke = vi.fn().mockResolvedValueOnce(media).mockImplementationOnce(async (_, { request, onEvent }) => {
+      const job_id = request.job_id;
+      onEvent.onmessage({ event: "started", job_id, kind: "chapter_split", total_count: 1 });
+      onEvent.onmessage({ event: "progress", job_id, percent: 55, stage: "chapter_split",
+        current_index: 1, current_label: "Talk", speed_text: "2x" });
+      expect(studioStore).toMatchObject({ percent: 55, currentIndex: 1, currentLabel: "Talk", speedText: "2x", totalCount: 1 });
+      const result = { job_id, kind: "chapter_split", outputs: [] };
+      onEvent.onmessage({ event: "completed", job_id, result });
+      return result;
+    });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await studioStore.loadFile(media.path);
+    expect(studioStore.selectedChapterIndices).toEqual([0, 1]);
+    studioStore.clearChapterSelection();
+    await studioStore.runChapterSplit();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    studioStore.selectAllChapters();
+    studioStore.toggleChapter(0);
+    studioStore.splitOutputDir = "C:/out";
+    await studioStore.runChapterSplit();
+    expect(invoke.mock.calls[1][1].request).toMatchObject({ chapter_indices: [1], output_dir: "C:/out", input_path: media.path });
+    expect(studioStore).toMatchObject({ status: "completed", percent: 100, activeJobId: null, lastResult: { kind: "chapter_split" } });
+    expect(toastStore.items).toHaveLength(1);
+  });
+
+  it("refreshes encoders, validates targets and preserves the hardware error through rejection", async () => {
+    const gpu = { id: "nvenc", codec: "h264_nvenc", label: "NVIDIA NVENC", is_hardware: true, two_pass: false };
+    const invoke = vi.fn().mockResolvedValueOnce([gpu]).mockResolvedValueOnce(media)
+      .mockImplementationOnce(async (_, { request, onEvent }) => {
+        onEvent.onmessage({ event: "error", job_id: request.job_id, code: "PROCESS", message: "GPU unavailable",
+          hardware_fallback_suggested: true });
+        throw new Error("failure");
+      });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await studioStore.refreshEncoders();
+    expect(studioStore.encodersLoaded).toBe(true);
+    expect(studioStore.encoders.map((e) => e.id)).toEqual(["software", "nvenc"]);
+    await studioStore.loadFile(media.path);
+    studioStore.targetMb = 0.5;
+    await studioStore.runCompress();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    studioStore.targetMb = 16;
+    studioStore.encoder = "nvenc";
+    studioStore.audioKbps = 96;
+    studioStore.maxHeight = 720;
+    studioStore.compressOutputName = " small.mp4 ";
+    await studioStore.runCompress();
+    expect(invoke.mock.calls[2][1].request).toMatchObject({
+      encoder: "nvenc", audio_kbps: 96, max_height: 720, output_name: "small.mp4", target_mb: 16,
+    });
+    expect(studioStore.status).toBe("error");
+    expect(studioStore.errorMessage).toContain("GPU unavailable");
+    expect(studioStore.hardwareFallbackSuggested).toBe(true);
+    studioStore.switchToSoftwareEncoder();
+    expect(studioStore.encoder).toBe("software");
+    expect(studioStore.hardwareFallbackSuggested).toBe(false);
+    invoke.mockResolvedValueOnce({ kind: "compress_target", outputs: [] });
+    await studioStore.runCompress();
+    expect(studioStore.lastResult?.kind).toBe("compress_target");
+  });
+
+  it("cancels a running job once and ignores unrelated events or file changes", async () => {
+    let rejectJob!: (reason: unknown) => void;
+    const invoke = vi.fn().mockResolvedValueOnce(media)
+      .mockReturnValueOnce(new Promise((_, reject) => rejectJob = reject)).mockResolvedValueOnce(true);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    await studioStore.loadFile(media.path);
+    const pending = studioStore.runCompress();
+    const job_id = studioStore.activeJobId!;
+    studioStore.handleEvent({ event: "cancelled", job_id: "unrelated" });
+    await studioStore.loadFile("other.mp4");
+    expect(studioStore.sourcePath).toBe(media.path);
+    expect(studioStore.isActive).toBe(true);
+    await studioStore.cancelActiveJob();
+    await studioStore.cancelActiveJob();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith("cancel_studio_job", { jobId: job_id });
+    expect(studioStore.cancelling).toBe(true);
+    studioStore.handleEvent({ event: "cancelled", job_id });
+    rejectJob({ code: "CANCELLED", message: "cancelled" });
+    await pending;
+    expect(studioStore).toMatchObject({ status: "cancelled", cancelling: false, activeJobId: null });
+  });
+
+  it("persists custom recipes, handles missing response fields, caps at 30 and resets selection", async () => {
+    const invoke = vi.fn().mockResolvedValue({ llm_prompt_recipes: undefined });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const input = { name: " Notes ", prompt: " Extract notes ", strip_timestamps: false };
+    expect(await transcriptsStore.saveCustomPromptRecipe({ ...input, name: " " })).toBeNull();
+    expect(await transcriptsStore.saveCustomPromptRecipe({ ...input, prompt: " " })).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+    const saved = await transcriptsStore.saveCustomPromptRecipe(input);
+    expect(saved).toMatchObject({ name: "Notes", prompt: "Extract notes", strip_timestamps: false });
+    expect(transcriptsStore.selectedPromptRecipeId).toBe(saved!.id);
+    await settingsStore.updatePartial({ language: "tr" });
+    expect(settingsStore.data.llm_prompt_recipes).toEqual([saved]);
+    expect(await transcriptsStore.deleteCustomPromptRecipe("builtin-clean")).toBe(false);
+    expect(await transcriptsStore.deleteCustomPromptRecipe(saved!.id)).toBe(true);
+    expect(transcriptsStore.selectedPromptRecipeId).toBe("builtin-clean");
+    expect(settingsStore.data.llm_prompt_recipes).toEqual([]);
+    settingsStore.data.llm_prompt_recipes = Array.from({ length: 29 }, (_, i) => ({ ...input, id: String(i) }));
+    expect(await transcriptsStore.saveCustomPromptRecipe(input)).toBeTruthy();
+    expect(await transcriptsStore.saveCustomPromptRecipe(input)).toBeNull();
+    expect(settingsStore.data.llm_prompt_recipes).toHaveLength(30);
+    transcriptsStore.reset();
+    expect(transcriptsStore.selectedPromptRecipeId).toBe("builtin-clean");
   });
 
   it("initializes clipboard watching once, clears detections and ignores a reset subscription", async () => {

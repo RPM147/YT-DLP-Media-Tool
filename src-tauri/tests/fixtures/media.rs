@@ -27,6 +27,65 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
     let url = args.last().map(String::as_str).unwrap_or_default();
     let has = |flag| args.iter().any(|a| a == flag);
     match mode {
+        "studio_probe" => {
+            assert_eq!(
+                &args[..7],
+                [
+                    "-v",
+                    "error",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    "-show_chapters"
+                ]
+            );
+            assert!(Path::new(url).is_absolute() && Path::new(url).is_file());
+            if let Some(file) = files.first() {
+                return print_file(file);
+            }
+            println!(
+                "{}",
+                r#"{"format":{"duration":"60"},"streams":[{"codec_type":"video","codec_name":"h264"},{"codec_type":"audio","codec_name":"aac"}],"chapters":[{"start_time":"0","end_time":20,"tags":{"title":"One"}},{"start_time":20,"end_time":"60","tags":{"title":"Two"}}]}"#
+            );
+            Ok(())
+        }
+        "studio_ffmpeg" | "studio_ffmpeg_slow" | "studio_ffmpeg_hw_fail" => {
+            if has("-encoders") {
+                assert_eq!(args, ["-hide_banner", "-encoders"]);
+                println!(" V....D h264_nvenc NVIDIA\n V..... h264_qsv Intel\n V..... h264_amf AMD");
+                return Ok(());
+            }
+            let value = |key| args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str());
+            assert_eq!(value("-progress"), Some("pipe:1"));
+            assert!(has("-nostats"));
+            let pass = value("-pass");
+            if let Some(prefix) = value("-passlogfile") {
+                let log = format!("{prefix}-0.log");
+                match pass {
+                    Some("1") => fs::write(log, "pass one")?,
+                    Some("2") => assert_eq!(fs::read_to_string(log)?, "pass one"),
+                    _ => fail("bad pass"),
+                }
+            }
+            if pass != Some("1") {
+                assert!(url.contains(".part.") && Path::new(url).is_file());
+                fs::write(url, pass.unwrap_or("single"))?;
+            }
+            if mode == "studio_ffmpeg_hw_fail" {
+                assert_eq!(value("-c:v"), Some("h264_nvenc"));
+                fail("hardware unavailable")
+            }
+            println!("out_time_us=10000000\nspeed=2.0x\nprogress=continue");
+            io::stdout().flush()?;
+            if mode == "studio_ffmpeg_slow" && pass != Some("1") {
+                let child = super::spawn_sleeper()?;
+                super::write_atomic(files[0], &format!("{} {}", process::id(), child.id()))?;
+                thread::sleep(super::SLEEP);
+            }
+            println!("progress=end");
+            Ok(())
+        }
         "player" => super::write_atomic(files[0], &args.join(" ")),
         "info" | "done" => print_file(files[0]),
         "empty" => Ok(()),

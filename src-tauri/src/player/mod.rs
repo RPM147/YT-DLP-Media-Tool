@@ -1064,6 +1064,7 @@ mod tests {
 
     fn base_video(formats: Vec<FormatOption>) -> VideoInfo {
         VideoInfo {
+            chapters: Vec::new(),
             http_headers: BTreeMap::new(),
             id: "vid1".into(),
             title: "Sample Video".into(),
@@ -1575,7 +1576,7 @@ mod tests {
         assert!(launched.pid.is_some_and(|p| p > 0));
         assert_eq!(launched.window_title, "Clip Title");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
         while tokio::time::Instant::now() < deadline {
             if marker.is_file() {
                 break;

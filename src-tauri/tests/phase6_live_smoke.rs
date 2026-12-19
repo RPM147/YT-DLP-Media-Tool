@@ -820,6 +820,7 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
 
     // Also verify HTML5 progressive resolution contract on progressive H.264 MP4 metadata
     let synthetic_progressive = VideoInfo {
+        chapters: Vec::new(),
         http_headers: Default::default(),
         id: "prog1".to_string(),
         title: "Progressive Test".to_string(),

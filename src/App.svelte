@@ -24,6 +24,7 @@
     logsStore,
     queueStore,
     settingsStore,
+    studioStore,
     toastStore,
     toolsStore,
     transcriptsStore,
@@ -32,6 +33,8 @@
   import DownloadPage from "./pages/DownloadPage.svelte";
   import HistoryPage from "./pages/HistoryPage.svelte";
   import LogsPage from "./pages/LogsPage.svelte";
+  import { isStudioMediaPath } from "./lib/utils/format";
+  import StudioPage from "./pages/StudioPage.svelte";
   import PlayerPage from "./pages/PlayerPage.svelte";
   import QueuePage from "./pages/QueuePage.svelte";
   import SearchPage from "./pages/SearchPage.svelte";
@@ -62,6 +65,10 @@
     const cleanText = text?.trim() || null;
 
     if (cleanPaths.length === 0 && !cleanText) return;
+    if (uiStore.activePage === "studio" && cleanPaths.length === 1 && isStudioMediaPath(cleanPaths[0])) {
+      void studioStore.loadFile(cleanPaths[0]);
+      return;
+    }
 
     // If a single URL was dropped directly onto Download, Player, or Transcripts, fill it smartly.
     const isSingleHttpUrl =
@@ -258,6 +265,8 @@
         <SearchPage />
       {:else if uiStore.activePage === "transcripts"}
         <TranscriptPage />
+      {:else if uiStore.activePage === "studio"}
+        <StudioPage />
       {:else if uiStore.activePage === "player"}
         <PlayerPage />
       {:else if uiStore.activePage === "history"}
@@ -286,10 +295,10 @@
         <Icon name="upload" size={26} />
       </div>
       <div class="text-base font-bold" style="color: var(--text-primary);">
-        {t("drop.overlayTitle")}
+        {t(uiStore.activePage === "studio" ? "studio.title" : "drop.overlayTitle")}
       </div>
       <div class="mt-1 text-xs" style="color: var(--text-secondary);">
-        {t("drop.overlaySubtitle")}
+        {t(uiStore.activePage === "studio" ? "studio.drop" : "drop.overlaySubtitle")}
       </div>
     </div>
   </div>

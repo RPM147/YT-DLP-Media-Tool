@@ -18,6 +18,7 @@ import {
   historyStore,
   logsStore,
   queueStore,
+  studioStore,
   settingsStore,
   toastStore,
   toolsStore,
@@ -27,6 +28,8 @@ import {
 import HistoryPage from "./HistoryPage.svelte";
 import DownloadPage from "./DownloadPage.svelte";
 import LogsPage from "./LogsPage.svelte";
+import StudioPage from "./StudioPage.svelte";
+import { formatTranscriptForLlm, getBuiltinPromptRecipes } from "../lib/utils/transcriptLlm";
 import PlayerPage from "./PlayerPage.svelte";
 import QueuePage from "./QueuePage.svelte";
 import SearchPage from "./SearchPage.svelte";
@@ -39,6 +42,7 @@ function resetAll() {
   transcriptsStore.reset();
   historyStore.reset();
   toolsStore.reset();
+  studioStore.reset();
   settingsStore.reset();
   uiStore.reset();
   logsStore.reset();
@@ -58,6 +62,221 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
 
   afterEach(() => {
     resetAll();
+  });
+
+  const media = {
+    path: "C:/demo.mkv", file_name: "demo.mkv", extension: "mkv", size_bytes: 1000,
+    duration_seconds: 600, has_video: true, has_audio: true, width: 1920, height: 1080,
+    video_codec: "h264", audio_codec: "aac",
+    chapters: [{ title: "Intro", start_time: 0, end_time: 20 }, { title: "Lecture", start_time: 20, end_time: 600 }],
+  };
+  const row = { id: "1", title: "Demo", url: "https://example.org", ext: "mkv", size_mb: 1,
+    output_dir: "C:/", file_path: media.path, created_at: "2026-12-16T00:00:00Z" };
+
+  function action(text: string) {
+    const button = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.trim() === text);
+    if (!button) throw new Error("Missing button " + text);
+    return button;
+  }
+
+  function change(selector: string, value: string) {
+    const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(selector)!;
+    el.value = value;
+    el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    flushSync();
+  }
+
+  it("probes a file from Browse, splits selected chapters and opens the resulting files", async () => {
+    const pickFile = vi.fn().mockResolvedValue(media.path);
+    const openLocalPath = vi.fn(), revealInFolder = vi.fn();
+    setNativeBridge({ pickFile, openLocalPath, revealInFolder, pickDirectory: async () => "C:/out" });
+    let finish!: (result: unknown) => void;
+    const invoke = vi.fn().mockResolvedValueOnce(media)
+      .mockReturnValueOnce(new Promise((resolve) => finish = resolve));
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const comp = mount(StudioPage, { target: document.body });
+    flushSync();
+    action("Browse Media").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("1920×1080"));
+    expect(invoke).toHaveBeenCalledWith("probe_media_file", { path: media.path });
+    expect(pickFile.mock.calls[0][1][0].extensions).toContain("mkv");
+    action("Clear").click();
+    flushSync();
+    expect(action("Split Selected Chapters").disabled).toBe(true);
+    action("Select All").click();
+    flushSync();
+    document.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+    action("Browse").click();
+    await vi.waitFor(() => expect(studioStore.splitOutputDir).toBe("C:/out"));
+    action("Split Selected Chapters").click();
+    const { request, onEvent } = invoke.mock.calls[1][1];
+    expect(request).toMatchObject({ chapter_indices: [1], input_path: media.path, output_dir: "C:/out" });
+    onEvent.onmessage({ event: "progress", job_id: request.job_id, stage: "chapter_split", percent: 33,
+      current_index: 1, total_count: 1, current_label: "Lecture", speed_text: "3x" });
+    flushSync();
+    expect(document.querySelector("progress")?.value).toBe(33);
+    expect(document.body.textContent).toContain("Splitting chapters");
+    expect(document.body.textContent).toContain("3x");
+    finish({ job_id: request.job_id, input_size_bytes: 1000, total_output_bytes: 800, output_dir: "C:/out",
+      outputs: [{ file_name: "Lecture.mkv", size_bytes: 800, path: "C:/out/Lecture.mkv" }] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("-20.0%"));
+    action("Open File").click();
+    action("Show in Folder").click();
+    action("Open Output Folder").click();
+    expect(openLocalPath.mock.calls).toEqual([["C:/out/Lecture.mkv"], ["C:/out"]]);
+    expect(revealInFolder).toHaveBeenCalledWith("C:/out/Lecture.mkv");
+    await unmount(comp);
+  });
+
+  it("consumes a compressor handoff, previews all presets and switches to software after hardware failure", async () => {
+    const invoke = vi.fn().mockImplementation(async (cmd, args) => {
+      if (cmd === "probe_media_file") return media;
+      if (cmd === "list_studio_encoders") return [{ id: "nvenc", label: "NVIDIA NVENC", is_hardware: true }];
+      if (cmd === "run_studio_compress") {
+        args.onEvent.onmessage({ job_id: args.request.job_id, event: "error",
+          code: "PROCESS", message: "GPU failed", hardware_fallback_suggested: true });
+        throw new Error("GPU failed");
+      }
+    });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.sendToStudio(media.path, "compress");
+    const comp = mount(StudioPage, { target: document.body });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("NVIDIA NVENC"));
+    expect(uiStore.pendingStudioRequest).toBeNull();
+    for (const label of ["16 MB · WhatsApp", "25 MB · Email", "50 MB · Telegram", "10 MB · Discord"]) {
+      action(label).click();
+      flushSync();
+      expect(studioStore.targetMb).toBe(parseInt(label));
+    }
+    expect(document.body.textContent).toContain("Video 84 kbps");
+    change('input[type="number"]', "1");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("9.7 MB");
+    expect(action("Compress Video").disabled).toBe(true);
+    action("25 MB · Email").click();
+    flushSync();
+    change("label:has(option[value='nvenc']) select", "nvenc");
+    action("Compress Video").click();
+    await vi.waitFor(() => expect(studioStore.hardwareFallbackSuggested).toBe(true));
+    expect(invoke).toHaveBeenCalledWith("run_studio_compress", expect.objectContaining({
+      request: expect.objectContaining({ target_mb: 25, encoder: "nvenc" }),
+    }));
+    action("Switch to Software (2-Pass)").click();
+    flushSync();
+    expect(studioStore.encoder).toBe("software");
+    expect(document.body.textContent).not.toContain("Switch to Software");
+    await unmount(comp);
+  });
+
+  it("shows empty chapters and disables video compression for audio-only files", async () => {
+    studioStore.probeInfo = { ...media, has_video: false, chapters: [] };
+    studioStore.encodersLoaded = true;
+    const comp = mount(StudioPage, { target: document.body });
+    flushSync();
+    expect(document.body.textContent).toContain("no embedded chapters");
+    action("Target Size Compressor").click();
+    flushSync();
+    expect(action("Compress Video").disabled).toBe(true);
+    expect(document.body.textContent).toContain("requires a video track");
+    await unmount(comp);
+  });
+
+  it("binds chapter-only duration to download options and sends completed media to Studio", async () => {
+    downloadsStore.videoInfo = { id: "a", title: "Demo", webpage_url: row.url, formats: [], entries: [],
+      available_subtitles: [], is_playlist: false, chapters: media.chapters };
+    downloadsStore.lastResult = { items: [row, { ...row, file_path: "sub.srt" }], history_entries: [],
+      skipped_archive_count: 0, download_id: "a" };
+    const comp = mount(DownloadPage, { target: document.body });
+    flushSync();
+    action("00:20 Lecture").click();
+    flushSync();
+    expect(downloadsStore.options).toMatchObject({ start_time: "00:20", end_time: "10:00" });
+    downloadsStore.options.start_time = "00:00";
+    flushSync();
+    expect(downloadsStore.options).toMatchObject({ start_time: null, end_time: null });
+    downloadsStore.options.end_time = "1:05.5";
+    flushSync();
+    expect(document.querySelector('[data-thumb="end"]')?.getAttribute("aria-valuenow")).toBe("65.5");
+    downloadsStore.options.subtitle_only = true;
+    flushSync();
+    expect(document.body.textContent).not.toContain("Visual Trimmer");
+    expect(document.body.textContent?.match(/Open in Studio/g)).toHaveLength(1);
+    action("Open in Studio").click();
+    expect(uiStore.activePage).toBe("studio");
+    expect(uiStore.consumePendingStudioRequest()?.path).toBe(media.path);
+    await unmount(comp);
+  });
+
+  it("opens supported History files in Studio", async () => {
+    historyStore.entries = [row, { ...row, id: "2", file_path: "text.vtt" }];
+    const comp = mount(HistoryPage, { target: document.body });
+    flushSync();
+    expect(document.body.textContent?.match(/Studio/g)).toHaveLength(1);
+    action("Studio").click();
+    expect(uiStore.activePage).toBe("studio");
+    expect(uiStore.pendingStudioRequest?.path).toBe(media.path);
+    await unmount(comp);
+  });
+
+  it("updates the preview token badge, copies a built-in prompt and manages custom recipes", async () => {
+    const copyToClipboard = vi.fn().mockResolvedValue(true);
+    setNativeBridge({ copyToClipboard });
+    transcriptsStore.activeTab = "preview";
+    const preview = transcriptsStore.previewResult = {
+      file: { title: "Lesson", path: "a.md", relative_path: "a.md", file_name: "a.md",
+        basename: "a", format: "md", timestamps: true, size_bytes: 10 },
+      body: "[01:23] Intro", content: "Intro", frontmatter: {}, line_count: 1, word_count: 2,
+      truncated: false, matches: [], total_matches: 0,
+    };
+    const comp = mount(TranscriptPage, { target: document.body });
+    flushSync();
+    const selector = 'select[aria-label="Prompt recipe"]';
+    change(selector, "builtin-summary");
+    const expected = formatTranscriptForLlm(preview, getBuiltinPromptRecipes()[1]);
+    expect(document.body.textContent).toContain("≈ " + expected.tokens + " tokens");
+    action("Copy for LLM").click();
+    expect(copyToClipboard).toHaveBeenCalledWith(expected.text);
+    action("Recipes").click();
+    flushSync();
+    change('input[aria-label="Recipe name"]', "Questions");
+    change("textarea", "Ask me questions");
+    document.querySelector<HTMLTextAreaElement>("textarea")!.parentElement!.querySelector("input[type=checkbox]")!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    action("Save").click();
+    await vi.waitFor(() => expect(settingsStore.data.llm_prompt_recipes).toHaveLength(1));
+    await vi.waitFor(() => expect(document.querySelector<HTMLSelectElement>(selector)?.value)
+      .toBe(settingsStore.data.llm_prompt_recipes[0].id));
+    action("Copy for LLM").click();
+    expect(copyToClipboard).toHaveBeenLastCalledWith("Ask me questions\n\n---\n\n# Lesson\n\n[01:23] Intro");
+    action("Delete").click();
+    await vi.waitFor(() => expect(transcriptsStore.selectedPromptRecipeId).toBe("builtin-clean"));
+    expect(settingsStore.data.llm_prompt_recipes).toHaveLength(0);
+    expect(document.body.textContent).toContain("≈ 4 tokens");
+    await unmount(comp);
+  });
+
+  it("routes native media drops on Studio directly to probing without a queue import", async () => {
+    let drop!: (event: NativeDropEvent) => void;
+    setNativeBridge({ listenNativeFileDrop: async (handler) => { drop = handler; return () => {}; } });
+    const invoke = vi.fn().mockImplementation(async (cmd) => {
+      if (cmd === "get_settings") return createDefaultSettings();
+      if (cmd === "get_tools_status") return { managed_bin_dir: "", all_available: true, tools: [] };
+      if (cmd === "subscribe_queue_events" || cmd === "get_queue_snapshot")
+        return { summary: { ...queueStore.summary }, items: [], schedule: { active: false } };
+      if (cmd === "subscribe_transcript_events" || cmd === "get_transcript_queue_snapshot")
+        return { summary: { ...transcriptsStore.summary }, items: [], recent_jobs: [] };
+      if (cmd === "probe_media_file") return media;
+      return [];
+    });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.navigate("studio");
+    const comp = mount(App, { target: document.body });
+    await vi.waitFor(() => expect(drop).toBeTypeOf("function"));
+    drop({ type: "drop", paths: [media.path] });
+    await vi.waitFor(() => expect(studioStore.probeInfo?.path).toBe(media.path));
+    expect(invoke).toHaveBeenCalledWith("probe_media_file", { path: media.path });
+    expect(invoke.mock.calls.some(([cmd]) => cmd === "import_queue_drop")).toBe(false);
+    expect(uiStore.activePage).toBe("studio");
+    await unmount(comp);
   });
 
   it("TranscriptPage copies cleaned previews, warns about truncation and merges only filtered files", async () => {

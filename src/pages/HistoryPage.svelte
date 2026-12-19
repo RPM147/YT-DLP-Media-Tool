@@ -14,7 +14,7 @@
     toastStore,
     uiStore,
   } from "../lib/stores";
-  import { formatIsoTimestamp, formatSizeMb } from "../lib/utils/format";
+  import { isStudioMediaPath, formatIsoTimestamp, formatSizeMb } from "../lib/utils/format";
 
   let confirmClear = $state<boolean>(false);
   let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
@@ -193,6 +193,12 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5">
+            {#if entry.file_path && isStudioMediaPath(entry.file_path)}
+              <button type="button" class="btn-secondary flex items-center gap-1 px-2 py-1 text-xs"
+                onclick={() => uiStore.sendToStudio(entry.file_path!)}>
+                <Icon name="scissors" size={13} /> {t("nav.studio")}
+              </button>
+            {/if}
             {#if entry.file_path}
               <button
                 type="button"

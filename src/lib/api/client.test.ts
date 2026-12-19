@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  probeMediaFile,
+  listStudioEncoders,
+  runStudioChapterSplit,
+  runStudioCompress,
+  cancelStudioJob,
   subscribeClipboardEvents,
   exportMergedTranscripts,
   downloadAppUpdate,
@@ -47,6 +52,31 @@ import {
 describe("typed IPC client & single app-wide Channel subscription manager", () => {
   afterEach(() => {
     resetApiTransport();
+  });
+
+  it("maps all Studio commands, request keys and independent job channels", async () => {
+    const invoke = vi.fn().mockResolvedValueOnce({ path: "a.mp4" }).mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ job_id: "a" }).mockResolvedValueOnce({ job_id: "b" }).mockResolvedValueOnce(true);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const split = { input_path: "a.mp4", chapter_indices: [1, 2], output_dir: "out", job_id: "a" };
+    const compress = { input_path: "a.mp4", target_mb: 25, encoder: "software", job_id: "b", max_height: 720 };
+    const first = vi.fn(), second = vi.fn();
+    expect(await probeMediaFile("a.mp4")).toEqual({ path: "a.mp4" });
+    expect(await listStudioEncoders()).toEqual([]);
+    expect(await runStudioChapterSplit(split, first)).toEqual({ job_id: "a" });
+    expect(await runStudioCompress(compress, second)).toEqual({ job_id: "b" });
+    expect(await cancelStudioJob("b")).toBe(true);
+    expect(invoke.mock.calls).toEqual([
+      ["probe_media_file", { path: "a.mp4" }],
+      ["list_studio_encoders", undefined],
+      ["run_studio_chapter_split", { request: split, onEvent: { onmessage: first } }],
+      ["run_studio_compress", { request: compress, onEvent: { onmessage: second } }],
+      ["cancel_studio_job", { jobId: "b" }],
+    ]);
+    invoke.mock.calls[2][1].onEvent.onmessage({ event: "cancelled", job_id: "a" });
+    invoke.mock.calls[3][1].onEvent.onmessage({ event: "progress", job_id: "b", percent: 40, stage: "compress_hw" });
+    expect(first).toHaveBeenCalledWith({ event: "cancelled", job_id: "a" });
+    expect(second).toHaveBeenCalledWith(expect.objectContaining({ percent: 40 }));
   });
 
   it("keeps clipboard opt-in and sends no installer path or digest over launch IPC", async () => {

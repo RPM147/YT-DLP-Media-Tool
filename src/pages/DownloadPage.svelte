@@ -3,6 +3,7 @@
   import Icon from "../lib/components/Icon.svelte";
   import OptionsCard from "../lib/components/OptionsCard.svelte";
   import PresetBar from "../lib/components/PresetBar.svelte";
+  import TimelineTrimmer from "../lib/components/TimelineTrimmer.svelte";
   import StreamPicker from "../lib/components/StreamPicker.svelte";
   import SpeedGraph from "../lib/components/SpeedGraph.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
@@ -18,8 +19,13 @@
     formatSizeMb,
     formatUploadDate,
     formatViewCount,
+    isStudioMediaPath,
     looksLikePlaylistUrl,
   } from "../lib/utils/format";
+
+  let chapters = $derived(downloadsStore.videoInfo?.chapters ?? []);
+  let effectiveDuration = $derived(chapters.reduce((max, c) => Math.max(max, c.end_time),
+    downloadsStore.videoInfo?.duration || 0));
 
   let isPlaylistCandidate = $derived(
     Boolean(downloadsStore.videoInfo?.is_playlist) ||
@@ -282,6 +288,12 @@
     </section>
   {/if}
 
+  {#if !downloadsStore.options.subtitle_only && downloadsStore.videoInfo && !downloadsStore.videoInfo.is_playlist && effectiveDuration > 0}
+    <TimelineTrimmer duration={effectiveDuration} {chapters}
+      bind:startTime={downloadsStore.options.start_time} bind:endTime={downloadsStore.options.end_time}
+      disabled={downloadsStore.isActive} />
+  {/if}
+
   {#if !downloadsStore.options.subtitle_only && downloadsStore.videoInfo && !downloadsStore.videoInfo.is_playlist && downloadsStore.videoInfo.formats.length}
     <StreamPicker />
   {/if}
@@ -394,6 +406,12 @@
               </div>
             </div>
             <div class="flex items-center gap-1.5">
+              {#if file.file_path && isStudioMediaPath(file.file_path)}
+                <button type="button" class="btn-secondary flex items-center gap-1 px-2 py-1 text-xs"
+                  onclick={() => uiStore.sendToStudio(file.file_path!)}>
+                  <Icon name="scissors" size={13} /> {t("studio.open")}
+                </button>
+              {/if}
               {#if file.file_path}
                 <button
                   type="button"

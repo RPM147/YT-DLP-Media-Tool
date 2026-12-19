@@ -1,5 +1,11 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type {
+  ChapterSplitRequest,
+  CompressTargetRequest,
+  HardwareEncoderInfo,
+  MediaProbeInfo,
+  StudioEvent,
+  StudioJobResult,
   AppInfo,
   AppSettings,
   AppUpdateDownloadEvent,
@@ -598,4 +604,30 @@ export function resetSubscriptions(): void {
   transcriptSubscribed = false;
   transcriptSubscribePromise = null;
   transcriptListeners.clear();
+}
+
+export function probeMediaFile(path: string): Promise<MediaProbeInfo> {
+  return call("probe_media_file", { path });
+}
+
+export function listStudioEncoders(): Promise<HardwareEncoderInfo[]> {
+  return call("list_studio_encoders");
+}
+
+export function runStudioChapterSplit(
+  request: ChapterSplitRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_chapter_split", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function runStudioCompress(
+  request: CompressTargetRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_compress", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function cancelStudioJob(jobId: string): Promise<boolean> {
+  return call("cancel_studio_job", { jobId });
 }

@@ -23,11 +23,74 @@ use crate::ytdlp::models::{
 
 pub const DOWNLOAD_ARCHIVE_FILENAME: &str = "download-archive.txt";
 pub const MAX_CUSTOM_PRESETS: usize = 50;
+pub const MAX_CUSTOM_PROMPT_RECIPES: usize = 30;
 pub const SETTINGS_FILENAME: &str = "settings.json";
 pub const DATABASE_FILENAME: &str = "app.db";
 pub const LEGACY_SETTINGS_FILENAME: &str = ".mediafetch_settings.json";
 pub const LEGACY_HISTORY_FILENAME: &str = ".mediafetch_history.json";
 pub const DEFAULT_ACCENT_HEX: &str = "#89b4fa";
+
+fn default_strip_timestamps() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LlmPromptRecipe {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    #[serde(default = "default_strip_timestamps")]
+    pub strip_timestamps: bool,
+}
+
+impl Default for LlmPromptRecipe {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            prompt: String::new(),
+            strip_timestamps: default_strip_timestamps(),
+        }
+    }
+}
+
+impl LlmPromptRecipe {
+    fn sanitize(&mut self, ids: &mut HashSet<String>) -> bool {
+        if self.id.contains(char::is_control)
+            || self.name.contains(char::is_control)
+            || self
+                .prompt
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return false;
+        }
+        self.id = self.id.trim().to_owned();
+        if self.id.is_empty() || self.id.starts_with("builtin-") || ids.contains(&self.id) {
+            return false;
+        }
+        self.name = self
+            .name
+            .trim()
+            .chars()
+            .take(60)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        self.prompt = self
+            .prompt
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .trim()
+            .chars()
+            .take(4000)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        !self.name.is_empty() && !self.prompt.is_empty() && ids.insert(self.id.clone())
+    }
+}
 
 /// Application UI theme mode (Catppuccin Mocha dark / Latte light).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -297,6 +360,8 @@ pub struct AppSettings {
 
     // New v3 fields
     pub download_presets: Vec<DownloadPreset>,
+    #[serde(default)]
+    pub llm_prompt_recipes: Vec<LlmPromptRecipe>,
     pub use_download_archive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_archive_path: Option<String>,
@@ -324,6 +389,7 @@ impl Default for AppSettings {
         let transcript_dir = downloads_dir.join("Transcripts");
         Self {
             download_presets: Vec::new(),
+            llm_prompt_recipes: Vec::new(),
             use_download_archive: false,
             download_archive_path: None,
             prevent_sleep_while_active: true,
@@ -380,6 +446,10 @@ impl AppSettings {
         let mut ids = HashSet::new();
         self.download_presets
             .retain_mut(|p| ids.len() < MAX_CUSTOM_PRESETS && p.sanitize(&mut ids));
+        let mut recipe_ids = HashSet::new();
+        self.llm_prompt_recipes.retain_mut(|r| {
+            recipe_ids.len() < MAX_CUSTOM_PROMPT_RECIPES && r.sanitize(&mut recipe_ids)
+        });
         self.download_archive_path =
             validate_download_archive_path(self.download_archive_path.as_deref())
                 .unwrap_or_default();
@@ -721,6 +791,59 @@ pub fn load_or_init_settings(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn prompt_recipes_upgrade_validate_and_persist() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(settings.llm_prompt_recipes.is_empty());
+        settings.llm_prompt_recipes = serde_json::from_value(serde_json::json!([
+            {"id":" builtin-x","name":"Test","prompt":"Text"},
+            {"id":" ","name":"Test","prompt":"Text"},
+            {"id":"x\n","name":"Test","prompt":"Text"},
+            {"id":"x","name":"Test\t","prompt":"Text"},
+            {"id":"x","name":" ","prompt":"Text"},
+            {"id":"x","name":"Test","prompt":" \n"},
+            {"id":"x","name":"Test","prompt":"Text\u{0}"},
+            {"id":" x ","name":" Test ","prompt":" A\r\nB\rC\tD "},
+            {"id":"x","name":"Duplicate","prompt":"Text"},
+            {"id":"y","name":"Ö".repeat(61),"prompt":"ş".repeat(4001),"strip_timestamps":false}
+        ]))
+        .unwrap();
+        settings.sanitize();
+        let recipes = &settings.llm_prompt_recipes;
+        assert_eq!(recipes.len(), 2);
+        assert_eq!(
+            recipes[0],
+            LlmPromptRecipe {
+                id: "x".into(),
+                name: "Test".into(),
+                prompt: "A\nB\nC\tD".into(),
+                strip_timestamps: true
+            }
+        );
+        assert_eq!(recipes[1].name.chars().count(), 60);
+        assert_eq!(recipes[1].prompt.chars().count(), 4000);
+        assert!(!recipes[1].strip_timestamps);
+        let dir = tempdir().unwrap();
+        save_settings_to_path(&dir.path().join(SETTINGS_FILENAME), &settings).unwrap();
+        assert_eq!(
+            load_or_init_settings(dir.path(), None)
+                .unwrap()
+                .llm_prompt_recipes,
+            *recipes
+        );
+        settings
+            .llm_prompt_recipes
+            .extend((0..40).map(|n| LlmPromptRecipe {
+                id: n.to_string(),
+                name: "N".into(),
+                prompt: "P".into(),
+                ..Default::default()
+            }));
+        settings.sanitize();
+        assert_eq!(settings.llm_prompt_recipes.len(), 30);
+        assert_eq!(settings.llm_prompt_recipes[29].id, "27");
+    }
 
     #[test]
     fn legacy_subtitle_defaults_and_sanitized_preset_round_trip() {

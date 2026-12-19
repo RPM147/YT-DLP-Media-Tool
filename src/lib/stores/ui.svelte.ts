@@ -15,8 +15,10 @@ import { t } from "../i18n/index.svelte";
 import { logsStore } from "./logs.svelte";
 import { settingsStore } from "./settings.svelte";
 import { toastStore } from "./toast.svelte";
+import type { StudioSubTab } from "./studio.svelte";
 
 export type PageId =
+  | "studio"
   | "download"
   | "queue"
   | "search"
@@ -66,6 +68,7 @@ class UiStore {
   dragActive = $state<boolean>(false);
 
   // Cross-page handoff URLs (consumed reactively by target pages)
+  pendingStudioRequest = $state<{ path: string; tab?: StudioSubTab } | null>(null);
   pendingPlayerUrl = $state<string | null>(null);
   pendingPlayerAutoResolve = $state<boolean>(false);
 
@@ -185,6 +188,17 @@ class UiStore {
     return false;
   }
 
+  sendToStudio(path: string, tab?: StudioSubTab): void {
+    this.pendingStudioRequest = { path, tab };
+    this.activePage = "studio";
+  }
+
+  consumePendingStudioRequest() {
+    const request = this.pendingStudioRequest;
+    if (request) this.pendingStudioRequest = null;
+    return request;
+  }
+
   sendToPlayer(url: string, autoResolve = true): void {
     this.pendingPlayerUrl = url;
     this.pendingPlayerAutoResolve = autoResolve;
@@ -263,6 +277,7 @@ class UiStore {
   }
 
   reset(): void {
+    this.pendingStudioRequest = null;
     this.pendingCookieSave = null;
     this.activePage = "download";
     this.appInfo = null;

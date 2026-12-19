@@ -1,0 +1,626 @@
+use super::*;
+use crate::process::fixtures::media_stub;
+use crate::process::job_object::is_process_alive;
+use std::{fs, time::Duration};
+use tempfile::tempdir;
+
+#[test]
+fn probe_streams_chapters_and_wire_shapes() {
+    let info = parse_ffprobe_json(
+        r#"{
+        "format":{"duration":"60.25","bit_rate":"4500000"},
+        "streams":[
+            {"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}},
+            {"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"duration":"59"},
+            {"codec_type":"audio","codec_name":"aac","bit_rate":128000}
+        ],
+        "chapters":[
+            {"start_time":"11.5","end_time":60,"tags":{"title":" End\ncredits "}},
+            {"start_time":0,"end_time":"11.5"},
+            {"start_time":-1,"end_time":12},{"start_time":1,"end_time":"NaN"},
+            {"start_time":2,"end_time":1},{"start_time":1,"end_time":"inf"}
+        ]
+    }"#,
+        Path::new("Clip.MKV"),
+        42,
+    )
+    .unwrap();
+    assert_eq!(info.file_name, "Clip.MKV");
+    assert_eq!(info.extension, "mkv");
+    assert_eq!(
+        (info.size_bytes, info.duration_seconds, info.bit_rate),
+        (42, 60.25, Some(4500000))
+    );
+    assert!(info.has_video && info.has_audio);
+    assert_eq!((info.width, info.height), (Some(1920), Some(1080)));
+    assert_eq!(info.video_codec.as_deref(), Some("h264"));
+    assert_eq!(info.audio_codec.as_deref(), Some("aac"));
+    assert_eq!(info.audio_bitrate, Some(128000));
+    assert_eq!(info.chapters.len(), 2);
+    assert_eq!(info.chapters[0].title, "Chapter 2");
+    assert_eq!(info.chapters[1].title, "End credits");
+    assert_eq!(info.chapters[1].start_time, 11.5);
+
+    let audio = parse_ffprobe_json(
+        r#"{"format":{"duration":"N/A"},"streams":[
+        {"codec_type":"video","disposition":{"attached_pic":1},"duration":"1"},
+        {"codec_type":"audio","duration":"65.3"}
+    ]}"#,
+        Path::new("a.mp3"),
+        7,
+    )
+    .unwrap();
+    assert!(audio.has_audio && !audio.has_video && audio.chapters.is_empty());
+    assert_eq!(audio.duration_seconds, 65.3);
+    assert!(
+        serde_json::to_value(audio)
+            .unwrap()
+            .get("video_codec")
+            .is_none()
+    );
+    let audio = parse_ffprobe_json(
+        r#"{"streams":[{"codec_type":"audio","duration":5}]}"#,
+        Path::new("a.ogg"),
+        0,
+    )
+    .unwrap();
+    assert!(audio.has_audio && !audio.has_video);
+    assert_eq!(audio.duration_seconds, 5.);
+    assert!(parse_ffprobe_json("bad", Path::new("a"), 1).is_err());
+    let req: CompressTargetRequest =
+        serde_json::from_str(r#"{"input_path":"clip","target_mb":10}"#).unwrap();
+    assert_eq!(req.encoder, "software");
+    let wire = serde_json::to_value(StudioEvent::Started {
+        job_id: "a".into(),
+        kind: StudioJobKind::ChapterSplit,
+        total_count: 2,
+    })
+    .unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"event":"started","kind":"chapter_split","job_id":"a","total_count":2})
+    );
+}
+
+#[test]
+fn encoders_require_exact_video_tokens() {
+    let encoders = parse_ffmpeg_encoders(
+        "A.... h264_amf\nV.... h264_nvenc_extra\n V... h264_qsv Intel\n V... h264_qsv\n",
+    );
+    assert_eq!(encoders.len(), 2);
+    assert_eq!(encoders[0].codec, "libx264");
+    assert!(encoders[0].two_pass && !encoders[0].is_hardware);
+    assert_eq!(encoders[1].id, "qsv");
+    assert!(!encoders[1].two_pass && encoders[1].is_hardware);
+    assert_eq!(parse_ffmpeg_encoders("")[0].id, "software");
+}
+
+#[test]
+fn windows_names_are_bounded_and_cannot_escape() {
+    for name in ["CON", "nul", "COM1", "LPT9.txt", "pRn", "aux.mp4"] {
+        assert_eq!(sanitize_windows_filename(name, "x", 40), format!("_{name}"));
+    }
+    assert_eq!(
+        sanitize_windows_filename("   Merhaba    dünya. . ", "x", 40),
+        "Merhaba dünya"
+    );
+    assert_eq!(sanitize_windows_filename("İçerik", "x", 3), "İçe");
+    assert_eq!(sanitize_windows_filename("... ", "Dosya", 30), "Dosya");
+    assert_eq!(sanitize_windows_filename("CONCERT", "x", 3), "_CO");
+    assert_eq!(
+        sanitize_windows_filename("a<>:\"/\\|?*\nb", "x", 40),
+        "a__________b"
+    );
+}
+
+#[test]
+fn paths_and_publication_reject_traversal_ads_and_collisions() {
+    let tmp = tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let input = root.join("a.MP4");
+    fs::write(&input, "original").unwrap();
+    assert_eq!(
+        validate_media_input_path(input.to_str().unwrap()).unwrap(),
+        input
+    );
+    let exe = root.join("a.exe");
+    fs::write(&exe, "dummy").unwrap();
+    assert!(validate_media_input_path(exe.to_str().unwrap()).is_err());
+    assert!(validate_media_input_path("").is_err());
+    assert_eq!(validate_output_dir(None, &root).unwrap(), root);
+    assert_eq!(validate_output_dir(Some(" "), &root).unwrap(), root);
+    assert!(validate_output_dir(None, &input).is_err());
+    let child = root.join("out").join("new");
+    assert_eq!(validate_output_dir(child.to_str(), &root).unwrap(), child);
+    for name in [
+        "foo.mp4:bar",
+        "out/../a.MP4",
+        "out\\..\\a.MP4",
+        "bad\npath",
+        "a.MP4\t",
+    ] {
+        let path = root.join(name);
+        let raw = path.to_str().unwrap();
+        assert!(matches!(
+            validate_media_input_path(raw),
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_output_dir(Some(raw), &root),
+            Err(AppError::Validation(_))
+        ));
+    }
+    let part = PartFileGuard::new(&root, "a", "MP4").unwrap();
+    let path = part.path.clone();
+    assert!(path.to_string_lossy().ends_with(".part.MP4"));
+    fs::write(&path, "new").unwrap();
+    fs::write(root.join("a (2).MP4"), "other").unwrap();
+    let file = part.finish(&input, "a", "MP4", None).unwrap();
+    assert_eq!(file.file_name, "a (3).MP4");
+    assert!(!path.exists());
+    assert_eq!(fs::read_to_string(input).unwrap(), "original");
+    let temp = TempDirGuard::new(&root, "abc").unwrap();
+    assert!(TempDirGuard::new(&root, "abc").is_err());
+    assert!(temp.0.is_dir());
+}
+
+#[test]
+fn concurrent_outputs_keep_both_encodes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for data in ["first", "second"] {
+            let barrier = &barrier;
+            let part = PartFileGuard::new(root, "clip", "mp4").unwrap();
+            fs::write(&part.path, data).unwrap();
+            scope.spawn(move || {
+                barrier.wait();
+                let file = part
+                    .finish(&root.join("source.mp4"), "clip", "mp4", None)
+                    .unwrap();
+                assert_eq!(fs::read_to_string(file.path).unwrap(), data);
+            });
+        }
+    });
+    assert!(root.join("clip.mp4").is_file());
+    assert!(root.join("clip (2).mp4").is_file());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn target_budget_tiers_bounds_and_minimum() {
+    let plan = |duration, target, audio, rate| {
+        compute_target_bitrates(duration, target, audio, rate).unwrap()
+    };
+    assert_eq!(
+        plan(60., 10., true, None),
+        TargetBitratePlan {
+            total_kbps: 1328,
+            video_kbps: 1200,
+            audio_kbps: 128
+        }
+    );
+    assert_eq!(
+        plan(300., 16., true, None),
+        TargetBitratePlan {
+            total_kbps: 425,
+            video_kbps: 329,
+            audio_kbps: 96
+        }
+    );
+    assert_eq!(plan(300., 10., true, None).audio_kbps, 64);
+    assert_eq!(plan(500., 10., true, None).audio_kbps, 48);
+    assert_eq!(plan(60., 10., false, Some(320)).video_kbps, 1328);
+    assert_eq!(plan(60., 10., true, Some(192)).video_kbps, 1136);
+    assert_eq!(plan(1., 10240., true, Some(32)).video_kbps, 100000);
+    assert_eq!(plan(1., 0.5, false, None).audio_kbps, 0);
+    for (duration, target, rate) in [
+        (0., 1., None),
+        (-1., 1., None),
+        (f64::NAN, 1., None),
+        (1., f64::INFINITY, None),
+        (1., f64::NAN, None),
+        (1., 0.49, None),
+        (1., 10241., None),
+        (1., 10., Some(31)),
+        (1., 10., Some(321)),
+    ] {
+        assert!(matches!(
+            compute_target_bitrates(duration, target, true, rate),
+            Err(AppError::Validation(_))
+        ));
+    }
+    assert!(
+        matches!(compute_target_bitrates(600.,1.,true,None),Err(AppError::Validation(s)) if s.contains("9.7 MB"))
+    );
+    assert!(
+        matches!(compute_target_bitrates(600.,1.,false,None),Err(AppError::Validation(s)) if s.contains("6.1 MB"))
+    );
+}
+
+#[test]
+fn args_preserve_paths_metadata_mapping_and_rate_constraints() {
+    let input = Path::new("in put.mkv");
+    let output = Path::new("out.part.mp4");
+    let log = Path::new("log prefix");
+    let chapter = ChapterInfo {
+        title: "A\nB".into(),
+        start_time: 2.5,
+        end_time: 7.,
+    };
+    let args = build_chapter_split_args(input, &chapter, 2, 3, output);
+    assert_eq!(
+        args,
+        [
+            "-hide_banner",
+            "-y",
+            "-v",
+            "error",
+            "-progress",
+            "pipe:1",
+            "-nostats",
+            "-ss",
+            "2.5",
+            "-i",
+            "in put.mkv",
+            "-t",
+            "4.5",
+            "-map",
+            "0:v?",
+            "-map",
+            "0:a?",
+            "-map",
+            "0:s?",
+            "-c",
+            "copy",
+            "-map_chapters",
+            "-1",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-metadata",
+            "title=A B",
+            "-metadata",
+            "track=2/3",
+            "out.part.mp4"
+        ]
+    );
+    let plan = TargetBitratePlan {
+        total_kbps: 1128,
+        video_kbps: 1000,
+        audio_kbps: 128,
+    };
+    let pair = |args: &[String], a: &str, b: &str| args.windows(2).any(|p| p == [a, b]);
+    let pass1 = build_compress_pass1_args(input, &plan, Some(720), log);
+    assert!(
+        pair(&pass1, "-pass", "1")
+            && pair(&pass1, "-passlogfile", "log prefix")
+            && pair(&pass1, "-an", "-f")
+    );
+    assert!(pair(&pass1, "-vf", "scale=-2:'min(ih,720)'"));
+    assert_eq!(
+        pass1.last().unwrap(),
+        if cfg!(windows) { "NUL" } else { "/dev/null" }
+    );
+    for (height, audio) in [(Some(480), true), (None, false)] {
+        let second = build_compress_pass2_args(input, &plan, height, audio, log, output);
+        assert!(
+            pair(&second, "-pass", "2")
+                && pair(&second, "-c:v", "libx264")
+                && pair(&second, "-passlogfile", "log prefix")
+        );
+        let hw = build_compress_hw_args(input, "h264_amf", &plan, height, audio, output);
+        assert!(
+            pair(&hw, "-maxrate", "1200k")
+                && pair(&hw, "-bufsize", "2000k")
+                && pair(&hw, "-c:v", "h264_amf")
+        );
+        assert!(!hw.iter().any(|a| a.starts_with("-pass")));
+        for args in [second, hw] {
+            assert!(
+                pair(&args, "-map", "0:v:0")
+                    && pair(&args, "-pix_fmt", "yuv420p")
+                    && pair(&args, "-b:v", "1000k")
+            );
+            assert_eq!(pair(&args, "-map", "0:a:0?"), audio);
+            assert_eq!(pair(&args, "-c:a", "aac"), audio);
+            assert_eq!(pair(&args, "-b:a", "128k"), audio);
+            assert_eq!(args.iter().any(|a| a == "-an"), !audio);
+            assert_eq!(
+                pair(&args, "-vf", "scale=-2:'min(ih,480)'"),
+                height.is_some()
+            );
+            assert!(pair(&args, "-movflags", "+faststart"));
+            assert_eq!(args.last().unwrap(), "out.part.mp4");
+        }
+    }
+}
+
+#[test]
+fn progress_is_bounded_and_uses_microseconds_for_both_keys() {
+    for key in ["out_time_us", "out_time_ms"] {
+        assert_eq!(
+            parse_ffmpeg_progress_line(&format!("{key}=1250000")),
+            Some(ProgressLine::Seconds(1.25))
+        );
+    }
+    assert_eq!(
+        parse_ffmpeg_progress_line("out_time=01:02:03.250000"),
+        Some(ProgressLine::Seconds(3723.25))
+    );
+    for invalid in [
+        "out_time=00:65:01",
+        "out_time_ms=N/A",
+        "out_time_us=NaN",
+        "speed=N/A",
+        "progress=no",
+    ] {
+        assert_eq!(parse_ffmpeg_progress_line(invalid), None);
+    }
+    let mut t = FfmpegProgressTracker::default();
+    t.update("out_time_us=-1", 10.);
+    assert_eq!(t.update("progress=continue", 10.), Some(0.));
+    t.update("out_time=00:00:05.000000", 10.);
+    t.update("speed= 2x", 10.);
+    assert_eq!(t.update("progress=continue", 10.), Some(50.));
+    assert_eq!(t.speed_text.as_deref(), Some("2x"));
+    t.update("out_time_us=20000000", 10.);
+    assert_eq!(t.update("progress=continue", 10.), Some(100.));
+    assert_eq!(t.update("progress=end", 10.), Some(100.));
+}
+
+fn manager(root: &Path) -> StudioManager {
+    StudioManager::new(root.into(), Arc::new(SleepInhibitor::new(true).unwrap()))
+}
+
+fn request(root: &Path) -> CompressTargetRequest {
+    let file = root.join("input.mp4");
+    fs::write(&file, "source").unwrap();
+    CompressTargetRequest {
+        input_path: file.display().to_string(),
+        output_dir: None,
+        output_name: Some("input.mp4".into()),
+        target_mb: 10.,
+        max_height: Some(720),
+        audio_kbps: None,
+        encoder: "software".into(),
+        job_id: Some("job".into()),
+    }
+}
+
+fn assert_clean(manager: &StudioManager) {
+    assert!(!manager.has_active_work());
+    assert_eq!(manager.sleep_inhibitor.active_count(), 0);
+    assert!(!manager.sleep_inhibitor.is_preventing_sleep());
+    assert!(!manager.data_dir.join("studio-tmp/job").exists());
+    assert!(
+        !fs::read_dir(&manager.data_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".part."))
+    );
+}
+
+#[tokio::test]
+async fn native_probe_encoders_and_sorted_unique_split() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg", &[]);
+    let input_path = request(root).input_path;
+    let info = probe_media_file(&probe, &input_path, None).await.unwrap();
+    assert_eq!(info.size_bytes, 6);
+    assert_eq!(info.chapters.len(), 2);
+    let list = list_studio_encoders(&ffmpeg).await.unwrap();
+    assert_eq!(
+        list.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["software", "nvenc", "qsv", "amf"]
+    );
+    let mut split = ChapterSplitRequest {
+        input_path,
+        output_dir: None,
+        chapter_indices: vec![1, 0, 1],
+        job_id: None,
+    };
+    let mut events = vec![];
+    let result = manager
+        .split_media_chapters(&probe, &ffmpeg, split.clone(), |e| events.push(e))
+        .await
+        .unwrap();
+    assert_eq!(result.outputs.len(), 2);
+    assert_eq!(result.total_output_bytes, 12);
+    assert_eq!(result.outputs[0].title.as_deref(), Some("One"));
+    assert!(result.outputs.iter().all(|f| Path::new(&f.path).is_file()));
+    assert!(matches!(
+        events.first(),
+        Some(StudioEvent::Started { total_count: 2, .. })
+    ));
+    assert!(events.iter().any(
+        |e| matches!(e,StudioEvent::Progress{current_index:Some(2),percent,..} if *percent==100.)
+    ));
+    assert!(matches!(events.last(),Some(StudioEvent::Completed{result:r,..}) if r==&result));
+    for indices in [vec![], vec![0, 2]] {
+        split.chapter_indices = indices;
+        assert!(matches!(
+            manager
+                .split_media_chapters(&probe, &ffmpeg, split.clone(), |_| {})
+                .await,
+            Err(AppError::Validation(_))
+        ));
+    }
+    assert_clean(&manager);
+}
+
+#[tokio::test]
+async fn native_two_pass_and_single_pass_publish_unique_mp4() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg", &[]);
+    let mut req = request(root);
+    let mut events = vec![];
+    let result = manager
+        .compress_media_target_size(&probe, &ffmpeg, req.clone(), |e| events.push(e))
+        .await
+        .unwrap();
+    assert_eq!(result.outputs[0].file_name, "input (2).mp4");
+    assert_eq!(fs::read_to_string(&result.outputs[0].path).unwrap(), "2");
+    assert_eq!(fs::read_to_string(&req.input_path).unwrap(), "source");
+    assert_eq!(result.encoder_used.as_deref(), Some("software"));
+    assert_eq!(
+        (result.video_kbps, result.audio_kbps),
+        (Some(1200), Some(128))
+    );
+    let percentages: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            StudioEvent::Progress {
+                stage,
+                percent,
+                speed_text,
+                ..
+            } => {
+                assert_eq!(speed_text.as_deref(), Some("2.0x"));
+                Some((stage.as_str(), *percent))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(percentages[1], ("compress_pass1", 45.));
+    assert_eq!(percentages[3], ("compress_pass2", 100.));
+    assert!(matches!(events.last(), Some(StudioEvent::Completed { .. })));
+    assert_clean(&manager);
+    req.encoder = "amf".into();
+    events.clear();
+    let result = manager
+        .compress_media_target_size(&probe, &ffmpeg, req, |e| events.push(e))
+        .await
+        .unwrap();
+    assert_eq!(result.outputs[0].file_name, "input (3).mp4");
+    assert_eq!(
+        fs::read_to_string(&result.outputs[0].path).unwrap(),
+        "single"
+    );
+    assert!(events.iter().any(|e|matches!(e,StudioEvent::Progress{stage,percent,..} if stage=="compress_hw" && *percent==100.)));
+    assert_clean(&manager);
+}
+
+#[tokio::test]
+async fn invalid_options_and_audio_only_rejected_and_hw_exit_suggests_software() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg_hw_fail", &[]);
+    let mut req = request(root);
+    for bad in [
+        CompressTargetRequest {
+            encoder: "custom".into(),
+            ..req.clone()
+        },
+        CompressTargetRequest {
+            max_height: Some(960),
+            ..req.clone()
+        },
+        CompressTargetRequest {
+            job_id: Some("../outside".into()),
+            ..req.clone()
+        },
+    ] {
+        assert!(matches!(
+            manager
+                .compress_media_target_size(&probe, &ffmpeg, bad, |_| {})
+                .await,
+            Err(AppError::Validation(_))
+        ));
+    }
+    req.encoder = "nvenc".into();
+    let mut events = vec![];
+    let err = manager
+        .compress_media_target_size(&probe, &ffmpeg, req.clone(), |e| events.push(e))
+        .await
+        .unwrap_err();
+    assert!(matches!(err,AppError::Process(ref s) if s.contains("software")));
+    assert!(
+        matches!(events.last(),Some(StudioEvent::Error{hardware_fallback_suggested:true,code,..}) if code=="PROCESS_ERROR")
+    );
+    let json = root.join("audio.json");
+    fs::write(
+        &json,
+        r#"{"streams":[{"codec_type":"audio","duration":5}]}"#,
+    )
+    .unwrap();
+    fs::write(probe.with_extension("inputs"), json.to_str().unwrap()).unwrap();
+    assert!(matches!(
+        manager
+            .compress_media_target_size(&probe, &ffmpeg, req, |e| events.push(e))
+            .await,
+        Err(AppError::Validation(_))
+    ));
+    assert!(matches!(
+        events.last(),
+        Some(StudioEvent::Error {
+            hardware_fallback_suggested: false,
+            ..
+        })
+    ));
+    assert!(!root.join("input (2).mp4").exists());
+    assert_clean(&manager);
+}
+
+#[tokio::test]
+async fn cancel_pass_two_kills_tree_removes_part_logs_and_releases_sleep() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let marker = root.join("pids");
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg_slow", &[&marker]);
+    let req = request(root);
+    let mut events = vec![];
+    let cancel = async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pids: Vec<u32> = fs::read_to_string(marker)
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2);
+        assert!(pids.iter().all(|&id| is_process_alive(id)));
+        assert!(manager.has_active_work() && manager.sleep_inhibitor.is_preventing_sleep());
+        assert!(root.join("studio-tmp/job/pass-0.log").is_file());
+        assert!(
+            fs::read_dir(root)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".part.mp4"))
+        );
+        assert!(matches!(
+            manager
+                .compress_media_target_size(&probe, &ffmpeg, req.clone(), |_| {})
+                .await,
+            Err(AppError::Validation(_))
+        ));
+        assert!(manager.cancel_job("job").unwrap());
+        while pids.iter().any(|&id| is_process_alive(id)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            manager.compress_media_target_size(&probe, &ffmpeg, req.clone(), |e| events.push(e)),
+            cancel
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(AppError::Cancelled)));
+    assert!(matches!(events.last(), Some(StudioEvent::Cancelled { .. })));
+    assert!(!manager.cancel_job("job").unwrap());
+    assert!(!root.join("input (2).mp4").exists());
+    assert_clean(&manager);
+}

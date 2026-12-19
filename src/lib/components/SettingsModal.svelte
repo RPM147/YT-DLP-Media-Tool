@@ -28,6 +28,7 @@
     clipboardStore,
     downloadsStore,
     queueStore,
+    studioStore,
     settingsStore,
     toastStore,
     toolsStore,
@@ -54,7 +55,7 @@
     || downloadsStore.isActive || queueStore.summary.downloading > 0);
 
   let confirmingInstall = $state(false);
-  let activeWork = $derived(downloadsStore.isActive || queueStore.summary.downloading > 0 ||
+  let activeWork = $derived(studioStore.isActive || downloadsStore.isActive || queueStore.summary.downloading > 0 ||
     transcriptsStore.runningSingle || transcriptsStore.summary.running);
   let verified = $derived(toolsStore.verifiedAppUpdate?.version === toolsStore.appUpdate?.latest_version
     ? toolsStore.verifiedAppUpdate : null);
@@ -137,6 +138,7 @@
         const current = untrack(() => settingsStore.data);
         draft = {
           ...current,
+          llm_prompt_recipes: current.llm_prompt_recipes.map((recipe) => ({ ...recipe })),
           download_presets: current.download_presets.map((preset) => ({
             ...preset,
             subtitle_langs: [...preset.subtitle_langs],
@@ -218,6 +220,7 @@
     const defaults = createDefaultSettings();
     draft = {
       ...defaults,
+      llm_prompt_recipes: draft.llm_prompt_recipes.map((recipe) => ({ ...recipe })),
       download_presets: draft.download_presets,
       download_path: draft.download_path || defaults.download_path,
       transcript_output_path: draft.transcript_output_path || defaults.transcript_output_path,

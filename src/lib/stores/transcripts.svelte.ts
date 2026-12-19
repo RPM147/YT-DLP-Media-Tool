@@ -1,4 +1,6 @@
 import {
+  MAX_CUSTOM_PROMPT_RECIPES,
+  type LlmPromptRecipe,
   addTranscriptEventListener,
   addTranscriptQueueItem,
   addTranscriptQueueItems,
@@ -41,6 +43,7 @@ import {
   type TranscriptRequest,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { BUILTIN_CLEAN_RECIPE_ID } from "../utils/transcriptLlm";
 import { parseCsvList } from "../utils/format";
 import { logsStore } from "./logs.svelte";
 import { settingsStore } from "./settings.svelte";
@@ -115,6 +118,30 @@ function recomputeSummary(
 }
 
 class TranscriptsStore {
+  selectedPromptRecipeId = $state<string>(BUILTIN_CLEAN_RECIPE_ID);
+
+  async saveCustomPromptRecipe(input: Omit<LlmPromptRecipe, "id">): Promise<LlmPromptRecipe | null> {
+    const name = input.name.trim();
+    const prompt = input.prompt.trim();
+    const recipes = settingsStore.data.llm_prompt_recipes;
+    if (settingsStore.saving || !name || !prompt || recipes.length >= MAX_CUSTOM_PROMPT_RECIPES) return null;
+    const recipe = { id: generateJobId(), name, prompt, strip_timestamps: input.strip_timestamps };
+    const saved = await settingsStore.updatePartial({ llm_prompt_recipes: [...recipes, recipe] });
+    const persisted = saved?.llm_prompt_recipes.find((item) => item.id === recipe.id);
+    if (!persisted) return null;
+    this.selectedPromptRecipeId = persisted.id;
+    return persisted;
+  }
+
+  async deleteCustomPromptRecipe(id: string): Promise<boolean> {
+    const recipes = settingsStore.data.llm_prompt_recipes;
+    if (settingsStore.saving || !recipes.some((item) => item.id === id)) return false;
+    const saved = await settingsStore.updatePartial({ llm_prompt_recipes: recipes.filter((item) => item.id !== id) });
+    if (!saved || saved.llm_prompt_recipes.some((item) => item.id === id)) return false;
+    if (this.selectedPromptRecipeId === id) this.selectedPromptRecipeId = BUILTIN_CLEAN_RECIPE_ID;
+    return true;
+  }
+
   activeTab = $state<TranscriptSubTab>("archive");
   request = $state<TranscriptRequest>(createDefaultTranscriptRequest());
   languagesCsv = $state<string>("en,en-US,en-GB,en-orig");
@@ -912,6 +939,7 @@ class TranscriptsStore {
   }
 
   reset(): void {
+    this.selectedPromptRecipeId = BUILTIN_CLEAN_RECIPE_ID;
     if (this.unsubscribeListener) {
       this.unsubscribeListener();
       this.unsubscribeListener = null;

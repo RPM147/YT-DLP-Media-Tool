@@ -1,5 +1,6 @@
 pub mod player;
 pub mod queue;
+pub mod studio;
 pub mod transcripts;
 pub mod ytdlp;
 
@@ -11,6 +12,10 @@ pub use queue::{
     import_queue_batch_text, import_queue_drop, list_queue, remove_queue_item, reorder_queue,
     retry_failed_queue_items, retry_queue_item, schedule_queue, set_post_queue_action, start_queue,
     stop_queue, subscribe_queue_events,
+};
+pub use studio::{
+    cancel_studio_job, list_studio_encoders, probe_media_file, run_studio_chapter_split,
+    run_studio_compress,
 };
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,
@@ -53,7 +58,18 @@ fn checked_output_path(path: &Path) -> AppResult<PathBuf> {
                 || AUDIO_FORMATS.contains(&ext.as_str())
                 || matches!(
                     ext.as_str(),
-                    "ogg" | "m4v" | "mov" | "avi" | "ts" | "mka" | "txt" | "md" | "json" | "csv"
+                    "ogg"
+                        | "m4v"
+                        | "mov"
+                        | "avi"
+                        | "ts"
+                        | "m2ts"
+                        | "flv"
+                        | "mka"
+                        | "txt"
+                        | "md"
+                        | "json"
+                        | "csv"
                 )))
     {
         return Ok(target);
@@ -183,6 +199,8 @@ mod tests {
         for file in [
             "İstanbul.MP4",
             "ses.opus",
+            "clip.m2ts",
+            "stream.flv",
             "report.json",
             "index.md",
             "videos.csv",

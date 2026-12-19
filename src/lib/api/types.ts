@@ -211,6 +211,7 @@ export interface DownloadArchiveStatus {
 }
 
 export interface AppSettings extends AdvancedDownloadOptions {
+  llm_prompt_recipes: LlmPromptRecipe[];
   download_presets: DownloadPreset[];
   use_download_archive: boolean;
   download_archive_path?: string | null;
@@ -315,6 +316,7 @@ export interface SubtitleTrackInfo {
 }
 
 export interface VideoInfo {
+  chapters?: ChapterInfo[];
   id: string;
   title: string;
   webpage_url: string;
@@ -957,6 +959,7 @@ export function normalizeAdvancedOptions(
 
 export function createDefaultSettings(): AppSettings {
   return {
+    llm_prompt_recipes: [],
     download_presets: [],
     use_download_archive: false,
     download_archive_path: null,
@@ -1104,3 +1107,101 @@ export function isCancelledError(err: unknown): boolean {
 export function isToolMissingError(err: unknown): boolean {
   return parseAppError(err).code === "TOOL_MISSING";
 }
+
+export const STUDIO_MEDIA_EXTENSIONS = [
+  "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "flv",
+  "mp3", "m4a", "mka", "aac", "flac", "wav", "opus", "ogg",
+] as const;
+export const MAX_CUSTOM_PROMPT_RECIPES = 30;
+
+export interface LlmPromptRecipe {
+  id: string;
+  name: string;
+  prompt: string;
+  strip_timestamps: boolean;
+}
+
+export interface ChapterInfo {
+  title: string;
+  start_time: number;
+  end_time: number;
+}
+
+export interface MediaProbeInfo {
+  path: string;
+  file_name: string;
+  extension: string;
+  size_bytes: number;
+  duration_seconds: number;
+  bit_rate?: number;
+  has_video: boolean;
+  has_audio: boolean;
+  video_codec?: string;
+  audio_codec?: string;
+  width?: number;
+  height?: number;
+  audio_bitrate?: number;
+  chapters: ChapterInfo[];
+}
+
+export interface HardwareEncoderInfo {
+  id: string;
+  codec: string;
+  label: string;
+  is_hardware: boolean;
+  two_pass: boolean;
+}
+
+export interface ChapterSplitRequest {
+  input_path: string;
+  output_dir?: string;
+  chapter_indices: number[];
+  job_id?: string;
+}
+
+export interface CompressTargetRequest {
+  input_path: string;
+  output_dir?: string;
+  output_name?: string;
+  target_mb: number;
+  max_height?: number;
+  audio_kbps?: number;
+  encoder: string;
+  job_id?: string;
+}
+
+export type StudioJobKind = "chapter_split" | "compress_target";
+
+export interface StudioOutputFile {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  title?: string;
+}
+
+export interface StudioJobResult {
+  job_id: string;
+  kind: StudioJobKind;
+  input_path: string;
+  input_size_bytes: number;
+  output_dir: string;
+  outputs: StudioOutputFile[];
+  total_output_bytes: number;
+  encoder_used?: string;
+  video_kbps?: number;
+  audio_kbps?: number;
+}
+
+export interface TargetBitratePlan {
+  total_kbps: number;
+  video_kbps: number;
+  audio_kbps: number;
+}
+
+export type StudioEvent =
+  | { event: "started"; job_id: string; kind: StudioJobKind; total_count: number }
+  | { event: "progress"; job_id: string; percent: number; stage: string; speed_text?: string;
+      current_index?: number; total_count?: number; current_label?: string }
+  | { event: "completed"; job_id: string; result: StudioJobResult }
+  | { event: "cancelled"; job_id: string }
+  | { event: "error"; job_id: string; code: string; message: string; hardware_fallback_suggested: boolean };

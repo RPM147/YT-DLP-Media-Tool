@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TranscriptPreviewResult } from "../api";
-import { estimateTokenCount, formatTranscriptForLlm, stripTranscriptTimestamps } from "./transcriptLlm";
+import { setLanguage } from "../i18n/index.svelte";
+import { getBuiltinPromptRecipes, BUILTIN_CLEAN_RECIPE_ID, estimateTokenCount, formatTranscriptForLlm, stripTranscriptTimestamps } from "./transcriptLlm";
 
 const preview: TranscriptPreviewResult = {
   file: {
@@ -41,5 +42,36 @@ describe("LLM transcript formatting", () => {
     expect(formatTranscriptForLlm(preview).text).toBe("# A lesson\n- Channel: slug\n\nHello!\n\nWorld");
     expect(formatTranscriptForLlm({ ...preview, file: { ...preview.file, channel_slug: null } }).text)
       .toBe("# A lesson\n\nHello!\n\nWorld");
+  });
+});
+
+describe("LLM prompt recipes", () => {
+  it("localizes all five built-ins with stable IDs and identical clean output", () => {
+    const recipes = getBuiltinPromptRecipes();
+    expect(recipes.map((r) => r.id)).toEqual([BUILTIN_CLEAN_RECIPE_ID, "builtin-summary",
+      "builtin-study", "builtin-flashcards", "builtin-critique"]);
+    expect(recipes[0]).toMatchObject({ prompt: "", strip_timestamps: true });
+    expect(formatTranscriptForLlm(preview, recipes[0])).toEqual(formatTranscriptForLlm(preview));
+    try {
+      setLanguage("tr");
+      getBuiltinPromptRecipes().forEach((r, i) => {
+        expect(r.id).toBe(recipes[i].id);
+        expect(r.name).not.toBe(recipes[i].name);
+        if (i) expect(r.prompt).not.toBe(recipes[i].prompt);
+      });
+    } finally {
+      setLanguage("en");
+    }
+  });
+
+  it.each([true, false])("counts the complete output with strip_timestamps=%s", (strip_timestamps) => {
+    const clean = formatTranscriptForLlm(preview);
+    const recipe = { id: "x", name: "Notes", prompt: "  Write short notes.  ", strip_timestamps };
+    const formatted = formatTranscriptForLlm(preview, recipe);
+    const text = "Write short notes.\n\n---\n\n" + (strip_timestamps ? clean.text :
+      "# A lesson\n- Channel: slug\n\n[00:00:01] Hello!\n\n[01:23]\tWorld");
+    const words = text.split(/\s+/).length;
+    expect(formatted).toEqual({ text, words, tokens: estimateTokenCount(words, text.length) });
+    expect(formatted.tokens).toBeGreaterThan(clean.tokens);
   });
 });

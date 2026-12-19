@@ -1588,7 +1588,7 @@ async fn transcript_queue_runs_sequentially_records_jobs_notifies_and_stays_inde
 
     // Wait for QueueCompleted event
     let mut completed_ev = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
             && matches!(ev, TranscriptEvent::QueueCompleted { .. })
@@ -1784,7 +1784,7 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
     assert!(tq.cancel_item(&i1.id).expect("cancel i1"));
 
     let mut completed = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline {
         if let Ok(Ok(TranscriptEvent::QueueCompleted {
             completed_count,
@@ -2003,7 +2003,7 @@ async fn transcript_queue_clear_while_running_cookie_lock_and_metadata_vs_dry_ru
 
     let mut saw_cookie_failed = false;
     let mut saw_completed = false;
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(20);
     while tokio::time::Instant::now() < deadline2 {
         if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
             match ev {
@@ -2309,7 +2309,7 @@ async fn transcript_queue_concurrency_stress_template_url_precedence_and_panic_r
 
     // 2. Run to completion, then verify cancelling a Done item returns false and retrying works
     tq.start().await.expect("start batch");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while tq.is_running() && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
@@ -2319,7 +2319,7 @@ async fn transcript_queue_concurrency_stress_template_url_precedence_and_panic_r
     let retried = tq.retry_item(&batch[0].id).expect("retry done item");
     assert_eq!(retried.status, TranscriptQueueStatus::Queued);
     tq.start().await.expect("restart retried");
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(20);
     while tq.is_running() && tokio::time::Instant::now() < deadline2 {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }

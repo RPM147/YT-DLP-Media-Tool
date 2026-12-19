@@ -6,6 +6,7 @@
     logsStore,
     queueStore,
     settingsStore,
+    studioStore,
     toolsStore,
     transcriptsStore,
     uiStore,
@@ -24,6 +25,7 @@
     { id: "queue", labelKey: "nav.queue", icon: "queue" },
     { id: "search", labelKey: "nav.search", icon: "search" },
     { id: "transcripts", labelKey: "nav.transcripts", icon: "transcripts" },
+    { id: "studio", labelKey: "nav.studio", icon: "scissors" },
     { id: "player", labelKey: "nav.player", icon: "play" },
     { id: "history", labelKey: "nav.history", icon: "history" },
     { id: "logs", labelKey: "nav.logs", icon: "logs" },
@@ -35,6 +37,9 @@
   }
 
   function badgeFor(page: PageId): { text: string; active: boolean; tone?: "accent" | "red" } | null {
+    if (page === "studio" && studioStore.isActive) {
+      return { text: `${Math.round(studioStore.percent)}%`, active: true, tone: "accent" };
+    }
     if (page === "download" && downloadsStore.isActive) {
       return { text: `${Math.round(downloadsStore.percent)}%`, active: true, tone: "accent" };
     }

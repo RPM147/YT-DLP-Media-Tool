@@ -153,9 +153,51 @@ pub struct SubtitleTrackInfo {
     pub formats: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChapterInfo {
+    pub title: String,
+    pub start_time: f64,
+    pub end_time: f64,
+}
+
+impl ChapterInfo {
+    pub(crate) fn validated(
+        idx: usize,
+        title: Option<&str>,
+        start_time: f64,
+        end_time: f64,
+    ) -> Option<Self> {
+        if !start_time.is_finite()
+            || !end_time.is_finite()
+            || start_time < 0.0
+            || end_time <= start_time
+        {
+            return None;
+        }
+        let clean = title.unwrap_or_default().replace(char::is_control, " ");
+        let title = match clean.trim() {
+            "" => format!("Chapter {}", idx + 1),
+            title => title.to_owned(),
+        };
+        Some(Self {
+            title,
+            start_time,
+            end_time,
+        })
+    }
+
+    pub(crate) fn by_time(a: &Self, b: &Self) -> std::cmp::Ordering {
+        a.start_time
+            .total_cmp(&b.start_time)
+            .then_with(|| a.end_time.total_cmp(&b.end_time))
+    }
+}
+
 /// Extracted metadata for a single media item or playlist.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VideoInfo {
+    #[serde(default)]
+    pub chapters: Vec<ChapterInfo>,
     #[serde(default, skip_serializing)]
     pub http_headers: BTreeMap<String, String>,
     pub id: String,

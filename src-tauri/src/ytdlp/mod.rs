@@ -26,8 +26,8 @@ use crate::ytdlp::args::{
 };
 use crate::ytdlp::cookies::detect_cookie_db_locked;
 use crate::ytdlp::models::{
-    CookieSource, DownloadOptions, DownloadProgressEvent, DownloadResult, DownloadedFileInfo,
-    FormatOption, PlaylistEntry, SearchResult, SubtitleTrackInfo, VideoInfo,
+    ChapterInfo, CookieSource, DownloadOptions, DownloadProgressEvent, DownloadResult,
+    DownloadedFileInfo, FormatOption, PlaylistEntry, SearchResult, SubtitleTrackInfo, VideoInfo,
 };
 use crate::ytdlp::progress::{CompletionRecord, ParsedOutputLine, parse_ytdlp_line, strip_ansi};
 
@@ -500,7 +500,24 @@ pub fn parse_video_info_json(raw: &str) -> AppResult<VideoInfo> {
     }
     available_subtitles.sort_by(|a, b| (a.is_auto, &a.lang).cmp(&(b.is_auto, &b.lang)));
 
+    let mut chapters: Vec<_> = obj
+        .get("chapters")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(idx, c)| {
+            ChapterInfo::validated(
+                idx,
+                c.get("title").and_then(Value::as_str),
+                c.get("start_time")?.as_f64()?,
+                c.get("end_time")?.as_f64()?,
+            )
+        })
+        .collect();
+    chapters.sort_by(ChapterInfo::by_time);
     Ok(VideoInfo {
+        chapters,
         available_subtitles,
         http_headers: extract_allowlisted_http_headers(obj),
         id,
@@ -1177,6 +1194,37 @@ mod tests {
     use super::*;
     use crate::ytdlp::models::PostProcessStage;
     use tempfile::tempdir;
+
+    #[test]
+    fn chapters_filter_intervals_clean_titles_and_sort_by_both_times() {
+        let info = parse_video_info_json(
+            r#"{"chapters":[
+            {"start_time":4,"end_time":6,"title":" A\nB\t "},
+            {"start_time":0,"end_time":3,"title":" \r "},
+            {"start_time":0,"end_time":1.5},
+            {"start_time":-1,"end_time":2},{"start_time":2,"end_time":2},
+            {"start_time":5,"end_time":3},{"start_time":"NaN","end_time":3},
+            {"start_time":"0","end_time":3},null,{}
+        ]}"#,
+        )
+        .unwrap();
+        let times: Vec<_> = info
+            .chapters
+            .iter()
+            .map(|c| (c.title.as_str(), c.start_time, c.end_time))
+            .collect();
+        assert_eq!(
+            times,
+            [
+                ("Chapter 3", 0., 1.5),
+                ("Chapter 2", 0., 3.),
+                ("A B", 4., 6.)
+            ]
+        );
+        assert!(ChapterInfo::validated(0, None, f64::NAN, 2.).is_none());
+        assert!(ChapterInfo::validated(0, None, 0., f64::INFINITY).is_none());
+        assert!(parse_video_info_json("{}").unwrap().chapters.is_empty());
+    }
 
     #[test]
     fn tracks_are_sorted_and_exclude_live_chat_and_signed_links() {

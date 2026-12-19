@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    MAX_CUSTOM_PROMPT_RECIPES,
     TRANSCRIPT_OUTPUT_FORMATS,
     copyToClipboard,
     parseAppError,
@@ -12,13 +13,14 @@
   import Icon, { type IconName } from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
+    settingsStore,
     toastStore,
     transcriptsStore,
     uiStore,
     type TranscriptSubTab,
   } from "../lib/stores";
   import { formatBytes, formatIsoTimestamp } from "../lib/utils/format";
-  import { estimateTokenCount, formatTranscriptForLlm } from "../lib/utils/transcriptLlm";
+  import { estimateTokenCount, formatTranscriptForLlm, getBuiltinPromptRecipes } from "../lib/utils/transcriptLlm";
 
   let queueBatchText = $state<string>("");
   let confirmClearJobs = $state<boolean>(false);
@@ -223,8 +225,28 @@
     }
   }
 
+  let builtinRecipes = $derived(getBuiltinPromptRecipes());
+  let customRecipes = $derived(settingsStore.data.llm_prompt_recipes);
+  let allPromptRecipes = $derived([...builtinRecipes, ...customRecipes]);
+  let activePromptRecipe = $derived(allPromptRecipes.find((r) => r.id === transcriptsStore.selectedPromptRecipeId)
+    ?? builtinRecipes[0]);
+  let managingRecipes = $state(false);
+  let recipeName = $state("");
+  let recipePrompt = $state("");
+  let stripTimestamps = $state(true);
+
+  async function saveRecipe() {
+    const saved = await transcriptsStore.saveCustomPromptRecipe({
+      name: recipeName, prompt: recipePrompt, strip_timestamps: stripTimestamps,
+    });
+    if (saved) {
+      recipeName = recipePrompt = "";
+      stripTimestamps = true;
+    }
+  }
+
   async function copyForLlm(preview: TranscriptPreviewResult) {
-    const { text, words, tokens } = formatTranscriptForLlm(preview);
+    const { text, words, tokens } = formatTranscriptForLlm(preview, activePromptRecipe);
     if (await copyToClipboard(text)) {
       toastStore.success(t("transcripts.copiedForLlm", { words, tokens }), {
         detail: preview.truncated ? t("transcripts.previewTruncated") : undefined,
@@ -1370,7 +1392,9 @@
                 <div class="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]" style="color: var(--text-muted);">
                   <span>{t("transcripts.previewLinesWords", { lines: preview.line_count, words: preview.word_count })}</span>
                   <span class="badge-accent rounded px-1.5 py-0.5">
-                    {t("transcripts.previewTokens", { tokens: estimateTokenCount(preview.word_count, preview.body.length) })}
+                    {t("transcripts.previewTokens", { tokens: activePromptRecipe.prompt.trim()
+                      ? formatTranscriptForLlm(preview, activePromptRecipe).tokens
+                      : estimateTokenCount(preview.word_count, preview.body.length) })}
                   </span>
                   {#if preview.truncated}
                     <span class="badge-yellow rounded px-1.5 py-0.5 text-[10px]">
@@ -1394,6 +1418,23 @@
                   <Icon name="copy" size={12} />
                   <span>{t("common.copy")}</span>
                 </button>
+                <select class="input-field max-w-48 px-2 py-1 text-xs" aria-label={t("transcripts.promptRecipe")}
+                  bind:value={transcriptsStore.selectedPromptRecipeId}>
+                  <optgroup label={t("recipes.builtin")}>
+                    {#each builtinRecipes as recipe (recipe.id)}
+                      <option value={recipe.id}>{recipe.name}</option>
+                    {/each}
+                  </optgroup>
+                  {#if customRecipes.length > 0}
+                    <optgroup label={t("recipes.custom")}>
+                      {#each customRecipes as recipe (recipe.id)}
+                        <option value={recipe.id}>{recipe.name}</option>
+                      {/each}
+                    </optgroup>
+                  {/if}
+                </select>
+                <button type="button" class="btn-secondary px-2.5 py-1 text-xs" aria-expanded={managingRecipes}
+                  onclick={() => managingRecipes = !managingRecipes}>{t("recipes.manage")}</button>
                 <button type="button" class="btn-primary flex items-center gap-1 px-2.5 py-1 text-xs"
                   onclick={() => void copyForLlm(preview)}>
                   <Icon name="clipboard" size={12} />
@@ -1417,6 +1458,34 @@
                 </button>
               </div>
             </div>
+
+            {#if managingRecipes}
+              <section class="panel-inset space-y-2 p-3 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <h4 class="font-semibold">{t("transcripts.promptRecipe")}</h4>
+                  <span class="text-(--text-muted)">{t("recipes.limit", { count: customRecipes.length, max: MAX_CUSTOM_PROMPT_RECIPES })}</span>
+                </div>
+                <input class="input-field w-full px-3 py-2" maxlength="60" bind:value={recipeName}
+                  aria-label={t("recipes.name")} placeholder={t("recipes.name")} />
+                <textarea class="input-field w-full px-3 py-2" maxlength="4000" rows="3" bind:value={recipePrompt}
+                  aria-label={t("recipes.prompt")} placeholder={t("recipes.prompt")}></textarea>
+                <div class="flex items-center justify-between gap-2">
+                  <label class="flex items-center gap-2"><input type="checkbox" bind:checked={stripTimestamps} />
+                    {t("transcripts.stripTimestamps")}</label>
+                  <button class="btn-primary px-3 py-1.5" type="button" onclick={() => void saveRecipe()}
+                    disabled={settingsStore.saving || !recipeName.trim() || !recipePrompt.trim() || customRecipes.length >= MAX_CUSTOM_PROMPT_RECIPES}>
+                    {t("common.save")}
+                  </button>
+                </div>
+                {#each customRecipes as recipe (recipe.id)}
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="truncate" title={recipe.prompt}>{recipe.name}</span>
+                    <button type="button" class="btn-danger px-3 py-1" disabled={settingsStore.saving}
+                      onclick={() => void transcriptsStore.deleteCustomPromptRecipe(recipe.id)}>{t("common.delete")}</button>
+                  </div>
+                {/each}
+              </section>
+            {/if}
 
             <!-- Frontmatter metadata badges (for .md transcripts) -->
             {#if previewFrontmatterEntries.length > 0}

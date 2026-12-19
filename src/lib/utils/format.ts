@@ -1,4 +1,4 @@
-import { AUDIO_FORMATS, THUMBNAIL_EMBED_SUPPORTED } from "../api/types";
+import { STUDIO_MEDIA_EXTENSIONS, AUDIO_FORMATS, THUMBNAIL_EMBED_SUPPORTED } from "../api/types";
 
 export function formatDuration(seconds: number | null | undefined): string {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) {
@@ -175,4 +175,31 @@ export function looksLikePlaylistUrl(url: string): boolean {
     trimmed.includes("/playlist") ||
     trimmed.includes("/sets/")
   );
+}
+
+const MAX_SECTION_SECONDS = 31_536_000;
+
+export function parseTimestampToSeconds(raw: string | null | undefined): number | null {
+  const match = /^(?:(?:(\d+):)?(\d+):)?(\d+(?:\.\d*)?|\.\d+)$/.exec(raw?.trim() ?? "");
+  if (!match) return null;
+  const [, hours, minutes, seconds] = match;
+  // As in Rust, MM:SS permits total minutes. HH:MM:SS requires a clock minute.
+  if ((minutes && +seconds >= 60) || (hours && +minutes >= 60)) return null;
+  const total = Number(hours ?? 0) * 3600 + Number(minutes ?? 0) * 60 + Number(seconds);
+  return total <= MAX_SECTION_SECONDS ? total : null;
+}
+
+export function formatSecondsTimestamp(seconds: number, precise = false): string {
+  const value = Number.isFinite(seconds) ? Math.min(MAX_SECTION_SECONDS, Math.max(0, seconds)) : 0;
+  const millis = precise ? Math.round(value * 1000) : Math.round(value) * 1000;
+  const whole = Math.floor(millis / 1000);
+  const hours = Math.floor(whole / 3600);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const fraction = millis % 1000 ? "." + String(millis % 1000).padStart(3, "0").replace(/0+$/, "") : "";
+  return (hours ? pad(hours) + ":" : "") + pad(Math.floor(whole / 60) % 60) + ":" + pad(whole % 60) + fraction;
+}
+
+export function isStudioMediaPath(path: string | null | undefined): boolean {
+  const ext = /\.([a-z0-9]+)$/i.exec(path?.trim() ?? "")?.[1].toLowerCase();
+  return STUDIO_MEDIA_EXTENSIONS.some((candidate) => candidate === ext);
 }
