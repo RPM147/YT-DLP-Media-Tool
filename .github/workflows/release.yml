@@ -15,7 +15,7 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v6
-      - name: Verify tag against all manifests
+      - name: Verify tag against all manifests and changelog
         run: |
           $version = $env:GITHUB_REF_NAME -creplace '^v', ''
           $package = (Get-Content -Raw package.json | ConvertFrom-Json).version
@@ -25,6 +25,12 @@ jobs:
           $cargo = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           if (!$version -or $version -cne $package -or $version -cne $cargo -or $version -cne $tauri) {
             throw "Tag $env:GITHUB_REF_NAME must match package.json ($package), Cargo.toml ($cargo) and tauri.conf.json ($tauri)."
+          }
+          $changelog = (Get-Content -Raw -Encoding UTF8 CHANGELOG.md) -replace "`r`n", "`n"
+          $sectionPattern = "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## \[|^---|\z)"
+          $sectionMatch = [regex]::Match($changelog, $sectionPattern)
+          if (!$sectionMatch.Success -or [string]::IsNullOrWhiteSpace($sectionMatch.Groups[1].Value)) {
+            throw "CHANGELOG.md must contain a non-empty '## [$version]' section before releasing."
           }
 
   ci:
@@ -51,7 +57,7 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm run tauri build
-      - name: Stage installer and SHA256 checksum
+      - name: Stage installer, SHA256 checksum and release notes
         run: |
           $version = $env:GITHUB_REF_NAME -creplace '^v', ''
           $installers = @(Get-ChildItem -File src-tauri/target/release/bundle/nsis/*-setup.exe)
@@ -67,7 +73,41 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "release-assets/$name").Hash.ToLowerInvariant()
           $checksum = Join-Path $PWD "release-assets/$name.sha256"
           [IO.File]::WriteAllText($checksum, "$hash  $name`n", [Text.UTF8Encoding]::new($false))
+
+          $changelog = (Get-Content -Raw -Encoding UTF8 CHANGELOG.md) -replace "`r`n", "`n"
+          $sectionPattern = "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## \[|^---|\z)"
+          $sectionMatch = [regex]::Match($changelog, $sectionPattern)
+          if (!$sectionMatch.Success -or [string]::IsNullOrWhiteSpace($sectionMatch.Groups[1].Value)) {
+            throw "Missing '## [$version]' notes in CHANGELOG.md."
+          }
+          $notesBody = $sectionMatch.Groups[1].Value.Trim()
+          $linkMatch = [regex]::Match($changelog, "(?m)^\[$([regex]::Escape($version))\]:\s*(\S+)")
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = $env:GITHUB_REF_NAME
+          $lines = @(
+            $notesBody,
+            "",
+            "---",
+            "",
+            "### Windows x64 Verification",
+            "",
+            "Download **$name** and its **.sha256** file from Assets, then verify before installing:",
+            "",
+            '```powershell',
+            "Get-FileHash -Algorithm SHA256 .\$name",
+            '```',
+            "",
+            "Expected SHA256: ``$hash``",
+            "",
+            "[English guide](https://github.com/$repo/blob/$tag/README.md) · [Türkçe kılavuz](https://github.com/$repo/blob/$tag/README.tr.md)"
+          )
+          if ($linkMatch.Success) {
+            $lines += ""
+            $lines += "**Full Changelog**: $($linkMatch.Groups[1].Value)"
+          }
+          $releaseNotes = ($lines -join "`n") + "`n"
+          [IO.File]::WriteAllText((Join-Path $PWD "release-notes.md"), $releaseNotes, [Text.UTF8Encoding]::new($false))
       - uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
-          generate_release_notes: true
+          body_path: release-notes.md
