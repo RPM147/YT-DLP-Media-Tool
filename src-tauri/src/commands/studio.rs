@@ -3,8 +3,9 @@ use tauri::{State, ipc::Channel};
 use crate::AppState;
 use crate::error::AppResult;
 use crate::studio::{
-    ChapterSplitRequest, CompressTargetRequest, HardwareEncoderInfo, MediaProbeInfo, StudioEvent,
-    StudioJobResult,
+    AudioExtractRequest, ChapterSplitRequest, CompressTargetRequest, ConcatClipsRequest,
+    HardwareEncoderInfo, MediaProbeInfo, StudioEvent, StudioJobResult, SubtitleApplyRequest,
+    TrimClipRequest,
 };
 
 #[tauri::command]
@@ -43,6 +44,58 @@ pub async fn run_studio_compress(
 ) -> AppResult<StudioJobResult> {
     state
         .run_studio_compress(request, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn run_studio_trim_clip(
+    request: TrimClipRequest,
+    on_event: Channel<StudioEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<StudioJobResult> {
+    state
+        .run_studio_trim_clip(request, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn run_studio_audio_extract(
+    request: AudioExtractRequest,
+    on_event: Channel<StudioEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<StudioJobResult> {
+    state
+        .run_studio_audio_extract(request, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn run_studio_subtitles(
+    request: SubtitleApplyRequest,
+    on_event: Channel<StudioEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<StudioJobResult> {
+    state
+        .run_studio_subtitles(request, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn run_studio_concat(
+    request: ConcatClipsRequest,
+    on_event: Channel<StudioEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<StudioJobResult> {
+    state
+        .run_studio_concat(request, move |event| {
             let _ = on_event.send(event);
         })
         .await

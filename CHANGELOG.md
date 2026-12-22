@@ -4,6 +4,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Studio backend and typed IPC for trimming, GIF/WebP export, snapshots, audio extraction with optional loudness normalization, subtitles and clip concatenation.
+- The output opener accepts GIF, WebP, PNG and JPEG files.
+
 ## [3.4.2] - 2026-12-19
 
 ### Changed

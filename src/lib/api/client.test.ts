@@ -4,6 +4,10 @@ import {
   listStudioEncoders,
   runStudioChapterSplit,
   runStudioCompress,
+  runStudioTrimClip,
+  runStudioAudioExtract,
+  runStudioSubtitles,
+  runStudioConcat,
   cancelStudioJob,
   subscribeClipboardEvents,
   exportMergedTranscripts,
@@ -77,6 +81,34 @@ describe("typed IPC client & single app-wide Channel subscription manager", () =
     invoke.mock.calls[3][1].onEvent.onmessage({ event: "progress", job_id: "b", percent: 40, stage: "compress_hw" });
     expect(first).toHaveBeenCalledWith({ event: "cancelled", job_id: "a" });
     expect(second).toHaveBeenCalledWith(expect.objectContaining({ percent: 40 }));
+  });
+
+  it("routes Studio editing requests and progress through separate channels", async () => {
+    const invoke = vi.fn().mockResolvedValue({ outputs: [] });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const trim = { input_path: "a.mp4", start_seconds: 1, mode: "snapshot", snapshot_format: "jpg" } as const;
+    const audio = { input_path: "a.mp4", format: "opus", normalize_loudness: true, target_lufs: -16 } as const;
+    const subs = { input_path: "a.mp4", subtitle_path: "tr.ass", mode: "soft", language: "tur" } as const;
+    const concat = { input_paths: ["a.mp4", "b.mp4"], mode: "reencode" as const, job_id: "join" };
+    const handlers = [vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+    const results = await Promise.all([
+      runStudioTrimClip(trim, handlers[0]),
+      runStudioAudioExtract(audio, handlers[1]),
+      runStudioSubtitles(subs, handlers[2]),
+      runStudioConcat(concat, handlers[3]),
+    ]);
+    expect(results).toEqual(Array(4).fill({ outputs: [] }));
+    expect(invoke.mock.calls).toEqual([
+      ["run_studio_trim_clip", { request: trim, onEvent: { onmessage: handlers[0] } }],
+      ["run_studio_audio_extract", { request: audio, onEvent: { onmessage: handlers[1] } }],
+      ["run_studio_subtitles", { request: subs, onEvent: { onmessage: handlers[2] } }],
+      ["run_studio_concat", { request: concat, onEvent: { onmessage: handlers[3] } }],
+    ]);
+    invoke.mock.calls.forEach(([, args], index) => {
+      const event = { event: "cancelled", job_id: String(index) };
+      args.onEvent.onmessage(event);
+      expect(handlers[index]).toHaveBeenCalledWith(event);
+    });
   });
 
   it("keeps clipboard opt-in and sends no installer path or digest over launch IPC", async () => {

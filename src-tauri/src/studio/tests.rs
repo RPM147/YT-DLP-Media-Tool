@@ -708,3 +708,776 @@ async fn cancel_pass_two_kills_tree_removes_part_logs_and_releases_sleep() {
     assert!(!root.join("input (2).mp4").exists());
     assert_clean(&manager);
 }
+
+#[test]
+fn subtitle_paths_and_concat_escaping_are_strict() {
+    let tmp = tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    for ext in ["srt", "VTT", "aSs", "mp4", "exe"] {
+        let file = root.join(format!("İzmir'in altyazısı.{ext}"));
+        fs::write(&file, "text").unwrap();
+        let result = validate_subtitle_input_path(file.to_str().unwrap());
+        if matches!(ext, "mp4" | "exe") {
+            assert!(matches!(result, Err(AppError::Validation(_))));
+        } else {
+            assert_eq!(result.unwrap(), file);
+        }
+    }
+    let dir = root.join("folder.srt");
+    fs::create_dir(&dir).unwrap();
+    assert!(validate_subtitle_input_path(dir.to_str().unwrap()).is_err());
+    for bad in [
+        "../a.srt",
+        r"a\..\a.srt",
+        "file.srt:x.vtt",
+        r"\\.\a.srt",
+        "//./a.srt",
+        "bad\nfile.srt",
+        "a.srt\t",
+        "a\0.srt",
+    ] {
+        assert!(matches!(
+            validate_subtitle_input_path(bad),
+            Err(AppError::Validation(_))
+        ));
+    }
+    assert_eq!(
+        escape_concat_path(Path::new(r"C:\Kayıtlar\Ömer'in filmi.mp4")).unwrap(),
+        r"C:/Kayıtlar/Ömer'\''in filmi.mp4"
+    );
+    for control in ['\r', '\n', '\0', '\t', '\u{7f}'] {
+        assert!(escape_concat_path(Path::new(&format!("a{control}b.mp4"))).is_err());
+    }
+    // Even if a second input disappears during encoding, its name stays reserved.
+    let part = PartFileGuard::new(&root, "second", "mp4").unwrap();
+    fs::write(&part.path, "done").unwrap();
+    let file = part
+        .finish_excluding(
+            &[&root.join("first.mp4"), &root.join("second.mp4")],
+            "second",
+            "mp4",
+            None,
+        )
+        .unwrap();
+    assert_eq!(file.file_name, "second (2).mp4");
+}
+
+fn edit_probe() -> MediaProbeInfo {
+    parse_ffprobe_json(r#"{"format":{"duration":150},"streams":[{"codec_type":"video","width":641,"height":481},{"codec_type":"audio","codec_name":"aac"}]}"#,Path::new("clip 1.mp4"),9).unwrap()
+}
+
+fn trim_request(path: &str) -> TrimClipRequest {
+    serde_json::from_value(serde_json::json!({"input_path":path,"mode":"lossless","start_seconds":1,"end_seconds":10,"job_id":"job"})).unwrap()
+}
+
+fn audio_request(path: &str) -> AudioExtractRequest {
+    serde_json::from_value(serde_json::json!({"input_path":path,"format":"mp3","normalize_loudness":false,"job_id":"job"})).unwrap()
+}
+
+fn arg<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    args.windows(2).find(|a| a[0] == key).map(|a| a[1].as_str())
+}
+
+#[test]
+fn trim_modes_clamp_seek_and_map_only_required_streams() {
+    use TrimClipMode::*;
+    let mut p = edit_probe();
+    let mut r = trim_request(&p.path);
+    r.end_seconds = Some(190.);
+    let plan = build_trim_clip_args(&p, &r).unwrap();
+    assert_eq!(plan.ext, "mp4");
+    assert_eq!(plan.duration, 149.);
+    assert!(
+        plan.args.ends_with(
+            &[
+                "-ss",
+                "1",
+                "-i",
+                "clip 1.mp4",
+                "-t",
+                "149",
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-map",
+                "0:s?",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero"
+            ]
+            .map(String::from)
+        )
+    );
+    r.mode = Reencode;
+    let plan = build_trim_clip_args(&p, &r).unwrap();
+    assert_eq!(arg(&plan.args, "-map"), Some("0:V:0"));
+    assert!(plan.args.iter().any(|v| v == "0:a:0?"));
+    assert_eq!(
+        arg(&plan.args, "-vf"),
+        Some("scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)'")
+    );
+    assert_eq!(arg(&plan.args, "-c:v"), Some("libx264"));
+    assert_eq!(arg(&plan.args, "-b:a"), Some("192k"));
+    p.has_audio = false;
+    assert!(
+        build_trim_clip_args(&p, &r)
+            .unwrap()
+            .args
+            .iter()
+            .any(|a| a == "-an")
+    );
+    r.mode = Snapshot;
+    r.start_seconds = 150.;
+    r.end_seconds = None;
+    let plan = build_trim_clip_args(&p, &r).unwrap();
+    assert_eq!(plan.ext, "png");
+    assert_eq!(arg(&plan.args, "-ss"), Some("149.95"));
+    assert_eq!(arg(&plan.args, "-frames:v"), Some("1"));
+    assert_eq!(arg(&plan.args, "-update"), Some("1"));
+    assert_eq!(arg(&plan.args, "-q:v"), None);
+    r.snapshot_format = Some("JpG".into());
+    r.end_seconds = Some(f64::NAN);
+    let plan = build_trim_clip_args(&p, &r).unwrap();
+    assert_eq!(plan.ext, "jpg");
+    assert_eq!(arg(&plan.args, "-q:v"), Some("2"));
+    r.snapshot_format = Some("bmp".into());
+    assert!(build_trim_clip_args(&p, &r).is_err());
+    r.snapshot_format = None;
+    r.start_seconds = 150.01;
+    assert!(build_trim_clip_args(&p, &r).is_err());
+}
+
+#[test]
+fn trim_ranges_streams_and_animation_limits() {
+    use TrimClipMode::*;
+    let mut p = edit_probe();
+    let mut r = trim_request(&p.path);
+    for (start, end) in [
+        (0., None),
+        (-1., Some(1.)),
+        (f64::NAN, Some(4.)),
+        (0., Some(f64::INFINITY)),
+        (1., Some(1.)),
+        (0., Some(0.049)),
+        (149.96, Some(200.)),
+        (150., Some(160.)),
+    ] {
+        r.start_seconds = start;
+        r.end_seconds = end;
+        assert!(build_trim_clip_args(&p, &r).is_err());
+    }
+    r.start_seconds = 1.15;
+    r.end_seconds = Some(1.2);
+    assert!(build_trim_clip_args(&p, &r).is_ok());
+    r.start_seconds = 0.;
+    for mode in [Gif, Webp] {
+        r.mode = mode;
+        r.end_seconds = Some(120.001);
+        assert!(build_trim_clip_args(&p, &r).is_err());
+        r.end_seconds = Some(120.);
+        let plan = build_trim_clip_args(&p, &r).unwrap();
+        assert_eq!(arg(&plan.args, "-loop"), Some("0"));
+        assert!(plan.args.iter().any(|a| a == "-an"));
+        if mode == Gif {
+            assert_eq!(plan.ext, "gif");
+            assert_eq!(
+                arg(&plan.args, "-filter_complex"),
+                Some(
+                    "[0:V:0]fps=12,scale='min(iw,480)':-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+                )
+            );
+        } else {
+            assert_eq!(plan.ext, "webp");
+            assert_eq!(
+                arg(&plan.args, "-vf"),
+                Some("fps=12,scale='min(iw,480)':-2:flags=lanczos")
+            );
+            assert_eq!(arg(&plan.args, "-c:v"), Some("libwebp_anim"));
+            assert_eq!(arg(&plan.args, "-q:v"), Some("75"));
+        }
+        for (fps, w, loops, valid) in [
+            (5, 160, 0, true),
+            (30, 1280, 100, true),
+            (4, 480, 0, false),
+            (31, 480, 0, false),
+            (12, 159, 0, false),
+            (12, 1281, 0, false),
+            (12, 480, 101, false),
+        ] {
+            let clip = TrimClipRequest {
+                gif_fps: Some(fps),
+                gif_width: Some(w),
+                gif_loop: Some(loops),
+                ..r.clone()
+            };
+            assert_eq!(build_trim_clip_args(&p, &clip).is_ok(), valid);
+        }
+    }
+    p.has_video = false;
+    p.extension = "flac".into();
+    for mode in [Gif, Webp, Reencode, Snapshot] {
+        r.mode = mode;
+        assert!(build_trim_clip_args(&p, &r).is_err());
+    }
+    r.mode = Lossless;
+    assert_eq!(build_trim_clip_args(&p, &r).unwrap().ext, "flac");
+}
+
+#[test]
+fn audio_formats_ranges_and_loudness_validation() {
+    use AudioExtractFormat::*;
+    let mut p = edit_probe();
+    let mut r = audio_request(&p.path);
+    for (format, codec, ext, rate) in [
+        (Mp3, "libmp3lame", "mp3", Some("192k")),
+        (Opus, "libopus", "opus", Some("128k")),
+        (Flac, "flac", "flac", None),
+        (M4a, "aac", "m4a", Some("192k")),
+        (Wav, "pcm_s16le", "wav", None),
+    ] {
+        r.format = format;
+        r.bitrate_kbps = rate.is_none().then_some(999);
+        let (plan, pass) = build_audio_extract_args(&p, &r).unwrap();
+        assert_eq!(plan.ext, ext);
+        assert_eq!(arg(&plan.args, "-c:a"), Some(codec));
+        assert_eq!(arg(&plan.args, "-b:a"), rate);
+        assert_eq!(arg(&plan.args, "-map"), Some("0:a:0"));
+        assert!(plan.args.iter().any(|a| a == "-vn"));
+        assert!(pass.is_none() && arg(&plan.args, "-ar").is_none());
+    }
+    r.format = Opus;
+    for rate in [63, 321, 64, 320] {
+        r.bitrate_kbps = Some(rate);
+        assert_eq!(
+            build_audio_extract_args(&p, &r).is_ok(),
+            (64..=320).contains(&rate)
+        );
+    }
+    r.normalize_loudness = true;
+    for target in [-25., -8., f64::NAN, f64::INFINITY, -24., -9.] {
+        r.target_lufs = Some(target);
+        assert_eq!(
+            build_audio_extract_args(&p, &r).is_ok(),
+            (-24.0..=-9.).contains(&target)
+        );
+    }
+    for (start, end) in [
+        (Some(-1.), None),
+        (Some(f64::NAN), None),
+        (Some(150.), None),
+        (Some(149.99), None),
+        (None, Some(-1.)),
+        (None, Some(f64::INFINITY)),
+        (Some(1.), Some(1.)),
+        (Some(149.99), Some(155.)),
+    ] {
+        r.start_seconds = start;
+        r.end_seconds = end;
+        assert!(build_audio_extract_args(&p, &r).is_err());
+    }
+    r.start_seconds = Some(20.);
+    r.target_lufs = None;
+    let (plan, pass) = build_audio_extract_args(&p, &r).unwrap();
+    let pass = pass.unwrap();
+    assert_eq!(arg(&pass.args, "-v"), Some("info"));
+    assert_eq!(
+        arg(&pass.args, "-af"),
+        Some("loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json")
+    );
+    for args in [&pass.args, &plan.args] {
+        assert_eq!(arg(args, "-ss"), Some("20"));
+        assert_eq!(arg(args, "-t"), Some("130"));
+    }
+    assert_eq!(arg(&plan.args, "-ar"), Some("48000"));
+    assert_eq!(pass.output_filter(None), "loudnorm=I=-14:TP=-1.5:LRA=11");
+    p.has_audio = false;
+    assert!(build_audio_extract_args(&p, &r).is_err());
+}
+
+#[test]
+fn loudnorm_reads_last_complete_stats_and_rejects_nonfinite_values() {
+    let json = r#"{"input_i":"-20.2","input_tp":-1.2,"input_lra":"4","input_thresh":-34,"target_offset":"0.25"}"#;
+    let stats = parse_loudnorm_stats(&[
+        json.replace("-20.2", "10"),
+        format!("[Parsed_loudnorm] {json}"),
+        "output complete {\"other\":1}".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        stats,
+        LoudnormStats {
+            input_i: -20.2,
+            input_tp: -1.2,
+            input_lra: 4.,
+            input_thresh: -34.,
+            target_offset: 0.25
+        }
+    );
+    for bad in ["-inf", "inf", "NaN", ""] {
+        assert!(parse_loudnorm_stats(&[json.into(), json.replace("-20.2", bad)]).is_none());
+    }
+    for bad in ["{broken", r#"{"input_i":1}"#, ""] {
+        assert!(parse_loudnorm_stats(&[bad.into()]).is_none());
+    }
+}
+
+#[test]
+fn subtitle_containers_language_and_relative_burn_in() {
+    let mut p = edit_probe();
+    let path = Path::new("Ömer's [1].ass");
+    for (input, output, codec, fast) in [
+        ("MP4", "mp4", "mov_text", true),
+        ("mov", "mov", "mov_text", true),
+        ("m4v", "m4v", "mov_text", true),
+        ("mkv", "mkv", "copy", false),
+        ("webm", "webm", "webvtt", false),
+        ("avi", "mkv", "copy", false),
+    ] {
+        p.extension = input.into();
+        let plan = build_subtitle_soft_args(&p, path, Some("TuR")).unwrap();
+        assert_eq!(plan.ext, output);
+        assert_eq!(arg(&plan.args, "-c:s"), Some(codec));
+        assert_eq!(arg(&plan.args, "-metadata:s:s:0"), Some("language=tur"));
+        assert_eq!(arg(&plan.args, "-movflags"), fast.then_some("+faststart"));
+        assert!(
+            plan.args
+                .windows(6)
+                .any(|a| a == ["-map", "0:V:0", "-map", "0:a?", "-map", "1:0"])
+        );
+    }
+    for bad in ["", "a", "tr-TR", "üü", "a1", "tr\n", " eng"] {
+        assert!(build_subtitle_soft_args(&p, path, Some(bad)).is_err());
+        assert!(build_subtitle_hard_args(&p, "ass", Some(bad)).is_err());
+    }
+    for (codec, out) in [("aac", "copy"), ("mp3", "copy"), ("opus", "aac")] {
+        p.audio_codec = Some(codec.into());
+        let plan = build_subtitle_hard_args(&p, "ass", Some("EN")).unwrap();
+        assert_eq!(plan.ext, "mp4");
+        assert_eq!(
+            arg(&plan.args, "-vf"),
+            Some("scale='max(2,trunc(iw/2)*2)':'max(2,trunc(ih/2)*2)',subtitles=sub.ass")
+        );
+        assert_eq!(arg(&plan.args, "-c:a"), Some(out));
+        assert_eq!(arg(&plan.args, "-b:a"), (out == "aac").then_some("192k"));
+    }
+    p.has_audio = false;
+    assert!(
+        build_subtitle_hard_args(&p, "srt", None)
+            .unwrap()
+            .args
+            .iter()
+            .any(|a| a == "-an")
+    );
+    p.has_video = false;
+    assert!(build_subtitle_hard_args(&p, "ass", None).is_err());
+    assert!(build_subtitle_soft_args(&p, path, None).is_err());
+}
+
+#[test]
+fn concat_counts_stream_layouts_scaling_and_silence() {
+    let p = edit_probe();
+    let list = Path::new("concat.txt");
+    for count in [0, 1, 2, 50, 51] {
+        let probes = vec![p.clone(); count];
+        let valid = matches!(count, 2 | 50);
+        assert_eq!(build_concat_lossless_args(&probes, list).is_ok(), valid);
+        assert_eq!(build_concat_reencode_args(&probes).is_ok(), valid);
+    }
+    let mut clips = vec![p.clone(), p];
+    clips[1].path = "clip 2.mp4".into();
+    let lossless = build_concat_lossless_args(&clips, list).unwrap();
+    assert_eq!(lossless.ext, "mp4");
+    assert_eq!(lossless.duration, 300.);
+    assert!(
+        lossless.args.ends_with(
+            &[
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                "concat.txt",
+                "-map",
+                "0:v?",
+                "-map",
+                "0:a?",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart"
+            ]
+            .map(String::from)
+        )
+    );
+    clips[0].extension = "MKV".into();
+    let lossless = build_concat_lossless_args(&clips, list).unwrap();
+    assert_eq!(lossless.ext, "mkv");
+    assert_eq!(arg(&lossless.args, "-movflags"), None);
+    let plan = build_concat_reencode_args(&clips).unwrap();
+    assert_eq!(plan.ext, "mp4");
+    assert!(
+        plan.args
+            .windows(4)
+            .any(|w| w == ["-i", "clip 1.mp4", "-i", "clip 2.mp4"])
+    );
+    let fc = arg(&plan.args, "-filter_complex").unwrap();
+    assert!(fc.contains("[0:V:0]scale=640:480:force_original_aspect_ratio=decrease,pad=640:480:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v0]"));
+    assert!(
+        fc.contains("[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a1]")
+    );
+    assert!(fc.ends_with("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"));
+    clips[0].width = None;
+    clips[0].height = None;
+    clips[1].has_audio = false;
+    clips[1].duration_seconds = 7.125;
+    let plan = build_concat_reencode_args(&clips).unwrap();
+    let fc = arg(&plan.args, "-filter_complex").unwrap();
+    assert!(fc.contains("scale=1280:720:"));
+    assert!(
+        fc.contains("anullsrc=r=48000:cl=stereo:d=7.125,atrim=0:7.125,asetpts=PTS-STARTPTS[a1]")
+    );
+    clips[0].has_audio = false;
+    let plan = build_concat_reencode_args(&clips).unwrap();
+    assert!(
+        arg(&plan.args, "-filter_complex")
+            .unwrap()
+            .ends_with("[v0][v1]concat=n=2:v=1:a=0[v]")
+    );
+    assert!(plan.args.iter().any(|a| a == "-an"));
+    clips[0].has_video = false;
+    clips[0].has_audio = true;
+    assert!(matches!(
+        build_concat_reencode_args(&clips),
+        Err(AppError::Validation(_))
+    ));
+    clips[1].has_video = false;
+    clips[1].has_audio = true;
+    let plan = build_concat_reencode_args(&clips).unwrap();
+    assert_eq!(plan.ext, "m4a");
+    assert!(
+        arg(&plan.args, "-filter_complex")
+            .unwrap()
+            .ends_with("[a0][a1]concat=n=2:v=0:a=1[a]")
+    );
+    assert!(
+        plan.args.ends_with(
+            &[
+                "-map",
+                "[a]",
+                "-vn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart"
+            ]
+            .map(String::from)
+        )
+    );
+}
+
+fn assert_edit(events: &[StudioEvent], result: &StudioJobResult, kind: StudioJobKind, stage: &str) {
+    assert_eq!(result.kind, kind);
+    assert_eq!(result.outputs.len(), 1);
+    assert!(result.total_output_bytes > 0);
+    assert_eq!(result.outputs[0].size_bytes, result.total_output_bytes);
+    assert!(
+        matches!(events.first(),Some(StudioEvent::Started{kind:k,total_count:1,..}) if *k==kind)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,StudioEvent::Progress{stage:s,percent:100.,..} if s==stage))
+    );
+    assert!(matches!(events.last(),Some(StudioEvent::Completed{result:r,..}) if r==result));
+}
+
+#[tokio::test]
+async fn native_trim_and_audio_measurement_publish_clean_outputs() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg", &[]);
+    let input = request(root).input_path;
+    let mut events = vec![];
+    let mut trim = trim_request(&input);
+    trim.mode = TrimClipMode::Gif;
+    trim.output_name = Some("demo.GIF".into());
+    let result = manager
+        .trim_media_clip(&probe, &ffmpeg, trim, |e| events.push(e))
+        .await
+        .unwrap();
+    assert_edit(&events, &result, StudioJobKind::TrimClip, "trim_clip");
+    assert_eq!(result.outputs[0].file_name, "demo.gif");
+    assert_clean(&manager);
+
+    for (file, normalize, expected) in [
+        ("input.mp4", false, "single"),
+        (
+            "input.mp4",
+            true,
+            "loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=-20.25:measured_TP=-3:measured_LRA=4:measured_thresh=-30:offset=0.5:linear=true:print_format=summary",
+        ),
+        ("silent.mp4", true, "loudnorm=I=-14:TP=-1.5:LRA=11"),
+    ] {
+        let path = root.join(file);
+        fs::write(&path, "source").unwrap();
+        let mut r = audio_request(path.to_str().unwrap());
+        r.normalize_loudness = normalize;
+        events.clear();
+        let result = manager
+            .extract_media_audio(&probe, &ffmpeg, r, |e| events.push(e))
+            .await
+            .unwrap();
+        assert_edit(
+            &events,
+            &result,
+            StudioJobKind::AudioExtract,
+            if normalize {
+                "loudnorm_pass2"
+            } else {
+                "audio_extract"
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(&result.outputs[0].path).unwrap(),
+            expected
+        );
+        if normalize {
+            let mut progress = 0.;
+            for e in &events {
+                if let StudioEvent::Progress { stage, percent, .. } = e {
+                    assert!(*percent >= progress);
+                    match stage.as_str() {
+                        "loudnorm_pass1" => assert!(*percent <= 45.),
+                        "loudnorm_pass2" => assert!(*percent >= 45.),
+                        _ => panic!("unexpected stage {stage}"),
+                    }
+                    progress = *percent;
+                }
+            }
+            assert!(events.iter().any(|e|matches!(e,StudioEvent::Progress{stage,percent:45.,..} if stage=="loudnorm_pass1")));
+        }
+        assert_clean(&manager);
+    }
+}
+
+fn subtitle_request(root: &Path, input: &str) -> SubtitleApplyRequest {
+    let file = root.join("İstanbul'un [altyazısı], 1.ASS");
+    fs::write(&file, "altyazı").unwrap();
+    SubtitleApplyRequest {
+        input_path: input.into(),
+        subtitle_path: file.display().to_string(),
+        output_dir: None,
+        output_name: None,
+        mode: SubtitleApplyMode::Hard,
+        language: Some("TR".into()),
+        job_id: Some("job".into()),
+    }
+}
+
+fn concat_request(root: &Path, input: &str) -> ConcatClipsRequest {
+    let other = root.join("Ömer'in klibi.mp4");
+    fs::write(&other, "other").unwrap();
+    ConcatClipsRequest {
+        input_paths: vec![input.into(), other.display().to_string()],
+        output_dir: None,
+        output_name: Some("Ömer'in klibi.mp4".into()),
+        mode: ConcatMode::Lossless,
+        job_id: Some("job".into()),
+    }
+}
+
+#[tokio::test]
+async fn native_subtitles_and_concat_use_private_temp_files_and_preserve_inputs() {
+    let tmp = tempdir().unwrap();
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let manager = manager(&root);
+    let probe = media_stub(&root, "studio_probe", &[]);
+    let ffmpeg = media_stub(&root, "studio_ffmpeg", &[]);
+    let input = request(&root).input_path;
+    for mode in [SubtitleApplyMode::Hard, SubtitleApplyMode::Soft] {
+        let mut r = subtitle_request(&root, &input);
+        r.mode = mode;
+        let mut events = vec![];
+        let result = manager
+            .apply_media_subtitles(&probe, &ffmpeg, r, |e| events.push(e))
+            .await
+            .unwrap();
+        let hard = mode == SubtitleApplyMode::Hard;
+        assert_edit(
+            &events,
+            &result,
+            StudioJobKind::SubtitleApply,
+            if hard {
+                "subtitle_hard"
+            } else {
+                "subtitle_soft"
+            },
+        );
+        if hard {
+            assert_eq!(
+                fs::read_to_string(&result.outputs[0].path).unwrap(),
+                "altyazı"
+            );
+        }
+        assert_clean(&manager);
+    }
+    let mut r = concat_request(&root, &input);
+    let other = r.input_paths[1].clone();
+    for mode in [ConcatMode::Lossless, ConcatMode::Reencode] {
+        r.mode = mode;
+        let mut events = vec![];
+        let result = manager
+            .concat_media_clips(&probe, &ffmpeg, r.clone(), |e| events.push(e))
+            .await
+            .unwrap();
+        assert_edit(&events, &result, StudioJobKind::ConcatClips, "concat_clips");
+        assert_eq!(result.input_path, input);
+        assert_eq!(result.output_dir, root.to_str().unwrap());
+        assert_eq!(result.input_size_bytes, 11);
+        assert_eq!(fs::read_to_string(&input).unwrap(), "source");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "other");
+        if mode == ConcatMode::Lossless {
+            let prefix = escape_concat_path(&root).unwrap();
+            assert_eq!(result.outputs[0].file_name, "Ömer'in klibi (2).mp4");
+            assert_eq!(
+                fs::read_to_string(&result.outputs[0].path).unwrap(),
+                format!("file '{prefix}/input.mp4'\nfile '{prefix}/Ömer'\\''in klibi.mp4'\n")
+            );
+        }
+        assert_clean(&manager);
+    }
+    r.input_paths[1] = root.join("missing.mp4").display().to_string();
+    assert!(
+        manager
+            .concat_media_clips(&probe, &ffmpeg, r, |_| {})
+            .await
+            .is_err()
+    );
+    assert_clean(&manager);
+}
+
+#[tokio::test]
+async fn private_working_directory_cannot_be_used_for_final_output() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg", &[]);
+    let input = request(root).input_path;
+    let mut sub = subtitle_request(root, &input);
+    sub.output_dir = Some(root.join("studio-tmp/job").display().to_string());
+    let mut concat = concat_request(root, &input);
+    concat.output_dir = Some(root.join("studio-tmp/job/output").display().to_string());
+    for work in [Work::SubtitleApply(sub), Work::ConcatClips(concat)] {
+        assert!(matches!(
+            manager.run(&probe, &ffmpeg, work, |_| {}).await,
+            Err(AppError::Validation(_))
+        ));
+        assert_clean(&manager);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_each_edit_removes_partial_output_and_private_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let manager = manager(root);
+    let probe = media_stub(root, "studio_probe", &[]);
+    let ffmpeg = media_stub(root, "studio_ffmpeg_slow", &[&root.join("marker")]);
+    let input = request(root).input_path;
+    let mut audio = audio_request(&input);
+    audio.normalize_loudness = true;
+    for work in [
+        Work::TrimClip(trim_request(&input)),
+        Work::AudioExtract(audio),
+        Work::SubtitleApply(subtitle_request(root, &input)),
+        Work::ConcatClips(concat_request(root, &input)),
+    ] {
+        let mut cancelled = false;
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            manager.run(&probe, &ffmpeg, work, |e| match e {
+                StudioEvent::Progress { stage, .. } => {
+                    let dir = root.join("studio-tmp/job");
+                    match stage.as_str() {
+                        "subtitle_hard" => {
+                            assert_eq!(fs::read_to_string(dir.join("sub.ass")).unwrap(), "altyazı")
+                        }
+                        "concat_clips" => assert!(dir.join("concat.txt").is_file()),
+                        "trim_clip" | "loudnorm_pass1" => {}
+                        _ => panic!("unexpected stage {stage}"),
+                    }
+                    assert!(manager.cancel_job("job").unwrap());
+                }
+                StudioEvent::Cancelled { .. } => cancelled = true,
+                _ => {}
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(AppError::Cancelled)));
+        assert!(cancelled);
+        assert!(!root.join("input (2).mp4").exists());
+        assert!(!root.join("input.mp3").exists());
+        assert!(!root.join("Ömer'in klibi (2).mp4").exists());
+        assert_clean(&manager);
+    }
+}
+
+#[test]
+fn edit_ipc_uses_snake_case_and_omits_unset_options() {
+    use serde_json::{json, to_value};
+    assert_eq!(
+        to_value([
+            StudioJobKind::TrimClip,
+            StudioJobKind::AudioExtract,
+            StudioJobKind::SubtitleApply,
+            StudioJobKind::ConcatClips
+        ])
+        .unwrap(),
+        json!([
+            "trim_clip",
+            "audio_extract",
+            "subtitle_apply",
+            "concat_clips"
+        ])
+    );
+    assert_eq!(
+        to_value([
+            TrimClipMode::Lossless,
+            TrimClipMode::Reencode,
+            TrimClipMode::Gif,
+            TrimClipMode::Webp,
+            TrimClipMode::Snapshot
+        ])
+        .unwrap(),
+        json!(["lossless", "reencode", "gif", "webp", "snapshot"])
+    );
+    assert_eq!(
+        to_value([
+            AudioExtractFormat::Mp3,
+            AudioExtractFormat::Opus,
+            AudioExtractFormat::Flac,
+            AudioExtractFormat::M4a,
+            AudioExtractFormat::Wav
+        ])
+        .unwrap(),
+        json!(["mp3", "opus", "flac", "m4a", "wav"])
+    );
+    let sub = json!({"input_path":"a.mp4","subtitle_path":"tr.ass","mode":"soft","language":"tur"});
+    let concat = json!({"input_paths":["a.mp4","b.mp4"],"mode":"reencode","job_id":"join"});
+    assert_eq!(
+        to_value(serde_json::from_value::<SubtitleApplyRequest>(sub.clone()).unwrap()).unwrap(),
+        sub
+    );
+    assert_eq!(
+        to_value(serde_json::from_value::<ConcatClipsRequest>(concat.clone()).unwrap()).unwrap(),
+        concat
+    );
+}

@@ -338,6 +338,50 @@ impl AppState {
             .await
     }
 
+    pub async fn run_studio_trim_clip(
+        &self,
+        request: studio::TrimClipRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .trim_media_clip(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
+    pub async fn run_studio_audio_extract(
+        &self,
+        request: studio::AudioExtractRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .extract_media_audio(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
+    pub async fn run_studio_subtitles(
+        &self,
+        request: studio::SubtitleApplyRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .apply_media_subtitles(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
+    pub async fn run_studio_concat(
+        &self,
+        request: studio::ConcatClipsRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .concat_media_clips(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
     pub fn cancel_studio_job(&self, job_id: &str) -> AppResult<bool> {
         self.studio.cancel_job(job_id)
     }
@@ -707,6 +751,10 @@ pub fn run() {
             commands::studio::list_studio_encoders,
             commands::studio::run_studio_chapter_split,
             commands::studio::run_studio_compress,
+            commands::studio::run_studio_trim_clip,
+            commands::studio::run_studio_audio_extract,
+            commands::studio::run_studio_subtitles,
+            commands::studio::run_studio_concat,
             commands::studio::cancel_studio_job,
             commands::get_app_info,
             commands::open_local_output,

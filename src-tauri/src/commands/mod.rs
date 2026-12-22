@@ -14,8 +14,9 @@ pub use queue::{
     stop_queue, subscribe_queue_events,
 };
 pub use studio::{
-    cancel_studio_job, list_studio_encoders, probe_media_file, run_studio_chapter_split,
-    run_studio_compress,
+    cancel_studio_job, list_studio_encoders, probe_media_file, run_studio_audio_extract,
+    run_studio_chapter_split, run_studio_compress, run_studio_concat, run_studio_subtitles,
+    run_studio_trim_clip,
 };
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,
@@ -70,6 +71,11 @@ fn checked_output_path(path: &Path) -> AppResult<PathBuf> {
                         | "md"
                         | "json"
                         | "csv"
+                        | "gif"
+                        | "webp"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
                 )))
     {
         return Ok(target);
@@ -209,12 +215,26 @@ mod tests {
             "a.VTT",
             "a.ass",
             "a.lrc",
+            "a.gif",
+            "a.WEBP",
+            "a.png",
+            "a.jpg",
+            "a.jpeg",
         ] {
             let path = folder.join(file);
             std::fs::write(&path, b"sample").unwrap();
             assert!(checked_output_path(&path).is_ok());
         }
-        for file in ["a.mp4.exe", "a.cmd", "a.lnk", "a.url", "a.ps1", "a"] {
+        for file in [
+            "a.mp4.exe",
+            "a.jpg.exe",
+            "a.gif.bat",
+            "a.cmd",
+            "a.lnk",
+            "a.url",
+            "a.ps1",
+            "a",
+        ] {
             let path = folder.join(file);
             std::fs::write(&path, b"sample").unwrap();
             assert!(checked_output_path(&path).is_err());

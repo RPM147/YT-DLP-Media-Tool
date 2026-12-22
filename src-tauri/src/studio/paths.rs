@@ -49,6 +49,32 @@ pub fn validate_media_input_path(raw: &str) -> AppResult<PathBuf> {
     Ok(path)
 }
 
+pub fn validate_subtitle_input_path(raw: &str) -> AppResult<PathBuf> {
+    let path = dunce::canonicalize(checked_path(raw)?)?;
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    if !path.is_file()
+        || !["srt", "vtt", "ass"]
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(ext))
+    {
+        return Err(AppError::Validation(
+            "Expected an SRT, VTT or ASS subtitle file".into(),
+        ));
+    }
+    Ok(path)
+}
+
+pub fn escape_concat_path(path: &Path) -> AppResult<String> {
+    let raw = path
+        .to_str()
+        .filter(|s| !s.contains(char::is_control))
+        .ok_or_else(|| AppError::Validation("Invalid concat input path".into()))?;
+    Ok(raw.replace('\\', "/").replace('\'', r"'\''"))
+}
+
 pub fn validate_output_dir(raw: Option<&str>, fallback_parent: &Path) -> AppResult<PathBuf> {
     let dir = match raw {
         Some(s) if !s.trim().is_empty() => {
@@ -151,7 +177,7 @@ impl PartFileGuard {
         dir: &Path,
         stem: &str,
         ext: &str,
-        input_canonical: &Path,
+        inputs: &[&Path],
     ) -> AppResult<PathBuf> {
         for n in 1..=10000 {
             let file = if n == 1 {
@@ -160,7 +186,13 @@ impl PartFileGuard {
                 format!("{stem} ({n}).{ext}")
             };
             let candidate = dir.join(file);
-            if candidate == input_canonical || candidate.try_exists()? {
+            if inputs.iter().any(|input| {
+                candidate == *input
+                    || candidate
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&input.to_string_lossy())
+            }) || candidate.try_exists()?
+            {
                 continue;
             }
             match publish(&self.path, &candidate) {
@@ -183,8 +215,18 @@ impl PartFileGuard {
     }
 
     pub fn finish(
-        mut self,
+        self,
         input: &Path,
+        stem: &str,
+        ext: &str,
+        title: Option<String>,
+    ) -> AppResult<StudioOutputFile> {
+        self.finish_excluding(&[input], stem, ext, title)
+    }
+
+    pub fn finish_excluding(
+        mut self,
+        inputs: &[&Path],
         stem: &str,
         ext: &str,
         title: Option<String>,
@@ -194,7 +236,7 @@ impl PartFileGuard {
             return Err(AppError::Process("FFmpeg produced an empty file".into()));
         }
         let dir = super::parent(&self.path)?;
-        let target = self.allocate_unique_output_path(dir, stem, ext, input)?;
+        let target = self.allocate_unique_output_path(dir, stem, ext, inputs)?;
         self.armed = false;
         Ok(StudioOutputFile {
             file_name: target

@@ -68,9 +68,40 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
                     _ => fail("bad pass"),
                 }
             }
-            if pass != Some("1") {
+            if value("-f") == Some("null") && has("-af") {
+                assert_eq!(value("-v"), Some("info"));
+                assert_eq!(url, if cfg!(windows) { "NUL" } else { "/dev/null" });
+                assert!(value("-af").unwrap().ends_with(":print_format=json"));
+                for _ in 0..300 {
+                    eprintln!("input stream metadata");
+                }
+                let input = value("-i").unwrap();
+                let level = if input.ends_with("silent.mp4") { "-inf" } else { "-20.25" };
+                eprintln!("{{\n\"input_i\":\"{level}\",\n\"input_tp\":-3,\n\"input_lra\":4,\n\"input_thresh\":-30,\n\"target_offset\":0.5\n}}");
+                for _ in 0..40 {
+                    eprintln!("trailing diagnostic");
+                }
+            } else if pass != Some("1") {
                 assert!(url.contains(".part.") && Path::new(url).is_file());
-                fs::write(url, pass.unwrap_or("single"))?;
+                let mut content = pass.unwrap_or("single").to_string();
+                if let Some(filter) = value("-af") {
+                    assert_eq!(value("-ar"), Some("48000"));
+                    content = filter.to_string();
+                }
+                if let Some(filter) = value("-vf")
+                    && let Some((_, name)) = filter.split_once(",subtitles=")
+                {
+                    assert!(matches!(name, "sub.srt" | "sub.ass" | "sub.vtt"));
+                    assert!(std::env::current_dir()?.parent().unwrap().ends_with("studio-tmp"));
+                    content = fs::read_to_string(name)?;
+                }
+                if value("-f") == Some("concat") {
+                    let list = Path::new(value("-i").unwrap());
+                    assert!(list.ends_with("concat.txt"));
+                    assert!(list.ancestors().nth(2).unwrap().ends_with("studio-tmp"));
+                    content = fs::read_to_string(list)?;
+                }
+                fs::write(url, content)?;
             }
             if mode == "studio_ffmpeg_hw_fail" {
                 assert_eq!(value("-c:v"), Some("h264_nvenc"));

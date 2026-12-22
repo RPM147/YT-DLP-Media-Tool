@@ -1170,7 +1170,66 @@ export interface CompressTargetRequest {
   job_id?: string;
 }
 
-export type StudioJobKind = "chapter_split" | "compress_target";
+export type TrimClipMode = "lossless" | "reencode" | "gif" | "webp" | "snapshot";
+
+export interface TrimClipRequest {
+  input_path: string;
+  output_dir?: string;
+  output_name?: string;
+  start_seconds: number;
+  end_seconds?: number;
+  mode: TrimClipMode;
+  gif_fps?: number;
+  gif_width?: number;
+  gif_loop?: number;
+  snapshot_format?: string;
+  job_id?: string;
+}
+
+export type AudioExtractFormat = "mp3" | "opus" | "flac" | "m4a" | "wav";
+
+export interface AudioExtractRequest {
+  input_path: string;
+  output_dir?: string;
+  output_name?: string;
+  format: AudioExtractFormat;
+  bitrate_kbps?: number;
+  normalize_loudness: boolean;
+  target_lufs?: number;
+  start_seconds?: number;
+  end_seconds?: number;
+  job_id?: string;
+}
+
+export type SubtitleApplyMode = "soft" | "hard";
+
+export interface SubtitleApplyRequest {
+  input_path: string;
+  subtitle_path: string;
+  output_dir?: string;
+  output_name?: string;
+  mode: SubtitleApplyMode;
+  language?: string;
+  job_id?: string;
+}
+
+export type ConcatMode = "lossless" | "reencode";
+
+export interface ConcatClipsRequest {
+  input_paths: string[];
+  output_dir?: string;
+  output_name?: string;
+  mode: ConcatMode;
+  job_id?: string;
+}
+
+export type StudioJobKind =
+  | "chapter_split"
+  | "compress_target"
+  | "trim_clip"
+  | "audio_extract"
+  | "subtitle_apply"
+  | "concat_clips";
 
 export interface StudioOutputFile {
   path: string;

@@ -21,7 +21,10 @@ use crate::ytdlp::{
 
 pub use ffmpeg::*;
 use paths::{PartFileGuard, TempDirGuard};
-pub use paths::{sanitize_windows_filename, validate_media_input_path, validate_output_dir};
+pub use paths::{
+    escape_concat_path, sanitize_windows_filename, validate_media_input_path, validate_output_dir,
+    validate_subtitle_input_path,
+};
 pub use probe::*;
 
 fn default_encoder_id() -> String {
@@ -92,9 +95,118 @@ pub struct CompressTargetRequest {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum TrimClipMode {
+    Lossless,
+    Reencode,
+    Gif,
+    Webp,
+    Snapshot,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TrimClipRequest {
+    pub input_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    pub start_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_seconds: Option<f64>,
+    pub mode: TrimClipMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gif_loop: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioExtractFormat {
+    Mp3,
+    Opus,
+    Flac,
+    M4a,
+    Wav,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AudioExtractRequest {
+    pub input_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    pub format: AudioExtractFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitrate_kbps: Option<u32>,
+    pub normalize_loudness: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_lufs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleApplyMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleApplyRequest {
+    pub input_path: String,
+    pub subtitle_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    pub mode: SubtitleApplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConcatMode {
+    Lossless,
+    Reencode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConcatClipsRequest {
+    pub input_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_name: Option<String>,
+    pub mode: ConcatMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum StudioJobKind {
     ChapterSplit,
     CompressTarget,
+    TrimClip,
+    AudioExtract,
+    SubtitleApply,
+    ConcatClips,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -192,6 +304,10 @@ pub struct StudioManager {
 enum Work {
     Split(ChapterSplitRequest),
     Compress(CompressTargetRequest),
+    TrimClip(TrimClipRequest),
+    AudioExtract(AudioExtractRequest),
+    SubtitleApply(SubtitleApplyRequest),
+    ConcatClips(ConcatClipsRequest),
 }
 
 impl StudioManager {
@@ -259,6 +375,50 @@ impl StudioManager {
             .await
     }
 
+    pub async fn trim_media_clip(
+        &self,
+        ffprobe: &Path,
+        ffmpeg: &Path,
+        request: TrimClipRequest,
+        emit: impl FnMut(StudioEvent) + Send,
+    ) -> AppResult<StudioJobResult> {
+        self.run(ffprobe, ffmpeg, Work::TrimClip(request), emit)
+            .await
+    }
+
+    pub async fn extract_media_audio(
+        &self,
+        ffprobe: &Path,
+        ffmpeg: &Path,
+        request: AudioExtractRequest,
+        emit: impl FnMut(StudioEvent) + Send,
+    ) -> AppResult<StudioJobResult> {
+        self.run(ffprobe, ffmpeg, Work::AudioExtract(request), emit)
+            .await
+    }
+
+    pub async fn apply_media_subtitles(
+        &self,
+        ffprobe: &Path,
+        ffmpeg: &Path,
+        request: SubtitleApplyRequest,
+        emit: impl FnMut(StudioEvent) + Send,
+    ) -> AppResult<StudioJobResult> {
+        self.run(ffprobe, ffmpeg, Work::SubtitleApply(request), emit)
+            .await
+    }
+
+    pub async fn concat_media_clips(
+        &self,
+        ffprobe: &Path,
+        ffmpeg: &Path,
+        request: ConcatClipsRequest,
+        emit: impl FnMut(StudioEvent) + Send,
+    ) -> AppResult<StudioJobResult> {
+        self.run(ffprobe, ffmpeg, Work::ConcatClips(request), emit)
+            .await
+    }
+
     async fn run(
         &self,
         ffprobe: &Path,
@@ -269,6 +429,10 @@ impl StudioManager {
         let job_id = match &mut work {
             Work::Split(r) => r.job_id.take(),
             Work::Compress(r) => r.job_id.take(),
+            Work::TrimClip(r) => r.job_id.take(),
+            Work::AudioExtract(r) => r.job_id.take(),
+            Work::SubtitleApply(r) => r.job_id.take(),
+            Work::ConcatClips(r) => r.job_id.take(),
         }
         .unwrap_or_else(|| Uuid::new_v4().to_string());
         let mut hardware_fallback_suggested = false;
@@ -293,15 +457,46 @@ impl StudioManager {
                 emit: &mut emit,
                 hardware_fallback_suggested: &mut hardware_fallback_suggested,
             };
-            let input = match &work {
-                Work::Split(r) => &r.input_path,
-                Work::Compress(r) => &r.input_path,
-            };
-            let probe = probe_media_file(ffprobe, input, Some(job.cancel.clone())).await?;
-            job.check_cancelled()?;
             match work {
-                Work::Split(r) => job.split(probe, r).await,
-                Work::Compress(r) => job.compress(probe, r, &self.data_dir).await,
+                Work::Split(r) => {
+                    let probe = job.probe(ffprobe, &r.input_path).await?;
+                    job.split(probe, r).await
+                }
+                Work::Compress(r) => {
+                    let probe = job.probe(ffprobe, &r.input_path).await?;
+                    job.compress(probe, r, &self.data_dir).await
+                }
+                Work::TrimClip(r) => {
+                    let probe = job.probe(ffprobe, &r.input_path).await?;
+                    let plan = build_trim_clip_args(&probe, &r)?;
+                    job.render(
+                        &[probe],
+                        StudioJobKind::TrimClip,
+                        (r.output_dir, r.output_name),
+                        plan,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                Work::AudioExtract(r) => {
+                    let probe = job.probe(ffprobe, &r.input_path).await?;
+                    let (plan, measurement) = build_audio_extract_args(&probe, &r)?;
+                    job.render(
+                        &[probe],
+                        StudioJobKind::AudioExtract,
+                        (r.output_dir, r.output_name),
+                        plan,
+                        None,
+                        measurement,
+                    )
+                    .await
+                }
+                Work::SubtitleApply(r) => {
+                    let probe = job.probe(ffprobe, &r.input_path).await?;
+                    job.subtitles(probe, r, &self.data_dir).await
+                }
+                Work::ConcatClips(r) => job.concat(ffprobe, r, &self.data_dir).await,
             }
         }
         .await;
@@ -341,9 +536,19 @@ enum Stage<'a> {
     Pass1,
     Pass2,
     Hardware,
+    Single(&'static str),
+    LoudnormPass1,
+    LoudnormPass2,
 }
 
 impl Job<'_> {
+    async fn probe(&mut self, ffprobe: &Path, path: &str) -> AppResult<MediaProbeInfo> {
+        self.check_cancelled()?;
+        let info = probe_media_file(ffprobe, path, Some(self.cancel.clone())).await?;
+        self.check_cancelled()?;
+        Ok(info)
+    }
+
     fn check_cancelled(&self) -> AppResult<()> {
         if self.cancel.is_cancelled() {
             Err(AppError::Cancelled)
@@ -384,9 +589,23 @@ impl Job<'_> {
         duration: f64,
         stage: Stage<'_>,
     ) -> AppResult<()> {
-        let spec = ProcessSpec::new(self.ffmpeg)
-            .args(args)
-            .max_captured_lines(32);
+        self.execute_spec(ProcessSpec::new(self.ffmpeg).args(args), duration, stage)
+            .await?;
+        Ok(())
+    }
+
+    async fn execute_spec(
+        &mut self,
+        spec: ProcessSpec,
+        duration: f64,
+        stage: Stage<'_>,
+    ) -> AppResult<Vec<String>> {
+        self.check_cancelled()?;
+        let spec = spec.max_captured_lines(if matches!(stage, Stage::LoudnormPass1) {
+            256
+        } else {
+            32
+        });
         let mut tracker = FfmpegProgressTracker::default();
         let output = run_command_streaming(&spec, Some(self.cancel.clone()), |line| {
             if line.stream != OutputStream::Stdout {
@@ -409,6 +628,9 @@ impl Job<'_> {
                 ),
                 Stage::Pass1 => ("compress_pass1", p * 0.45, None, None, None),
                 Stage::Pass2 => ("compress_pass2", 45. + p * 0.55, None, None, None),
+                Stage::Single(name) => (name, p, None, None, None),
+                Stage::LoudnormPass1 => ("loudnorm_pass1", p * 0.45, None, None, None),
+                Stage::LoudnormPass2 => ("loudnorm_pass2", 45. + p * 0.55, None, None, None),
                 Stage::Hardware => ("compress_hw", p, None, None, None),
             };
             (self.emit)(StudioEvent::Progress {
@@ -443,7 +665,136 @@ impl Job<'_> {
             }
             return Err(AppError::Process(message));
         }
-        Ok(())
+        Ok(output.stderr)
+    }
+
+    async fn render(
+        &mut self,
+        probes: &[MediaProbeInfo],
+        kind: StudioJobKind,
+        output: (Option<String>, Option<String>),
+        mut plan: RenderPlan,
+        temp: Option<TempDirGuard>,
+        measurement: Option<LoudnormMeasurement>,
+    ) -> AppResult<StudioJobResult> {
+        let first = probes
+            .first()
+            .ok_or_else(|| AppError::Validation("Missing input clip".into()))?;
+        let canonical_inputs: Vec<_> = probes.iter().map(|p| Path::new(&p.path)).collect();
+        let size = probes
+            .iter()
+            .try_fold(0u64, |sum, p| sum.checked_add(p.size_bytes))
+            .ok_or_else(|| AppError::Validation("Total input size is too large".into()))?;
+        let input = Path::new(&first.path);
+        let (output_dir, output_name) = output;
+        let dir = validate_output_dir(output_dir.as_deref(), parent(input)?)?;
+        if let Some(tmp) = &temp
+            && dir.starts_with(dunce::canonicalize(&tmp.0)?)
+        {
+            return Err(AppError::Validation(
+                "Output cannot be stored in the job's temporary directory".into(),
+            ));
+        }
+        let ext = &plan.ext;
+        let name = output_name.as_deref().unwrap_or_default().trim();
+        let name = name
+            .rsplit_once('.')
+            .filter(|(_, suffix)| suffix.eq_ignore_ascii_case(ext))
+            .map_or(name, |(s, _)| s);
+        let fallback = input.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = sanitize_windows_filename(name, &fallback, 110);
+        let mut result = self.start(kind, 1, first, &dir);
+        result.input_size_bytes = size;
+        let part = PartFileGuard::new(&dir, &stem, ext)?;
+        if let Some(mut pass) = measurement {
+            let spec = ProcessSpec::new(self.ffmpeg).args(std::mem::take(&mut pass.args));
+            let stderr = self
+                .execute_spec(spec, plan.duration, Stage::LoudnormPass1)
+                .await?;
+            let filter = pass.output_filter(parse_loudnorm_stats(&stderr));
+            plan.args.extend(["-af".into(), filter]);
+        }
+        plan.args.push(part.path.display().to_string());
+        let mut spec = ProcessSpec::new(self.ffmpeg).args(plan.args);
+        if let Some(tmp) = &temp
+            && kind == StudioJobKind::SubtitleApply
+        {
+            spec = spec.cwd(&tmp.0);
+        }
+        self.execute_spec(spec, plan.duration, plan.stage).await?;
+        let file = part.finish_excluding(&canonical_inputs, &stem, ext, None)?;
+        result.total_output_bytes = file.size_bytes;
+        result.outputs.push(file);
+        Ok(result)
+    }
+
+    async fn subtitles(
+        &mut self,
+        probe: MediaProbeInfo,
+        r: SubtitleApplyRequest,
+        data_dir: &Path,
+    ) -> AppResult<StudioJobResult> {
+        let subtitle = validate_subtitle_input_path(&r.subtitle_path)?;
+        let lang = r.language.as_deref();
+        let (plan, temp) = match r.mode {
+            SubtitleApplyMode::Soft => (build_subtitle_soft_args(&probe, &subtitle, lang)?, None),
+            SubtitleApplyMode::Hard => {
+                let ext = subtitle
+                    .extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                let plan = build_subtitle_hard_args(&probe, &ext, lang)?;
+                let tmp = TempDirGuard::new(data_dir, self.id)?;
+                std::fs::copy(subtitle, tmp.0.join(format!("sub.{ext}")))?;
+                (plan, Some(tmp))
+            }
+        };
+        self.render(
+            &[probe],
+            StudioJobKind::SubtitleApply,
+            (r.output_dir, r.output_name),
+            plan,
+            temp,
+            None,
+        )
+        .await
+    }
+
+    async fn concat(
+        &mut self,
+        ffprobe: &Path,
+        r: ConcatClipsRequest,
+        data_dir: &Path,
+    ) -> AppResult<StudioJobResult> {
+        validate_clip_count(r.input_paths.len())?;
+        let mut probes = Vec::with_capacity(r.input_paths.len());
+        for input in &r.input_paths {
+            probes.push(self.probe(ffprobe, input).await?);
+        }
+        let (plan, temp) = match r.mode {
+            ConcatMode::Lossless => {
+                let tmp = TempDirGuard::new(data_dir, self.id)?;
+                let path = tmp.0.join("concat.txt");
+                let mut lines = String::new();
+                for p in &probes {
+                    let escaped = escape_concat_path(Path::new(&p.path))?;
+                    lines.push_str(&format!("file '{escaped}'\n"));
+                }
+                std::fs::write(&path, lines)?;
+                (build_concat_lossless_args(&probes, &path)?, Some(tmp))
+            }
+            ConcatMode::Reencode => (build_concat_reencode_args(&probes)?, None),
+        };
+        self.render(
+            &probes,
+            StudioJobKind::ConcatClips,
+            (r.output_dir, r.output_name),
+            plan,
+            temp,
+            None,
+        )
+        .await
     }
 
     async fn split(

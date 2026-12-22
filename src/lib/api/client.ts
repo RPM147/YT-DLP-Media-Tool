@@ -2,6 +2,10 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   ChapterSplitRequest,
   CompressTargetRequest,
+  TrimClipRequest,
+  AudioExtractRequest,
+  SubtitleApplyRequest,
+  ConcatClipsRequest,
   HardwareEncoderInfo,
   MediaProbeInfo,
   StudioEvent,
@@ -626,6 +630,34 @@ export function runStudioCompress(
   onEvent: (event: StudioEvent) => void
 ): Promise<StudioJobResult> {
   return call("run_studio_compress", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function runStudioTrimClip(
+  request: TrimClipRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_trim_clip", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function runStudioAudioExtract(
+  request: AudioExtractRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_audio_extract", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function runStudioSubtitles(
+  request: SubtitleApplyRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_subtitles", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function runStudioConcat(
+  request: ConcatClipsRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_concat", { request, onEvent: activeTransport.createChannel(onEvent) });
 }
 
 export function cancelStudioJob(jobId: string): Promise<boolean> {
