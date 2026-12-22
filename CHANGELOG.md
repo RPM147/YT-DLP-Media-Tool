@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.5.1] - 2026-12-22
+
 ### Fixed
 
 - Quitting or putting the PC to sleep after the queue now waits for other tasks and restarts the full countdown when they finish.
@@ -135,7 +137,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.0...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.1...HEAD
+[3.5.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.2...v3.5.0
 [3.4.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.1...v3.4.2
 [3.4.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.0...v3.4.1

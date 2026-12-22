@@ -336,10 +336,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
     expect(uiStore.activePage).toBe("studio");
     await unmount(sidebar);
     toolsStore.report = { all_available: true, managed_bin_dir: "", tools: [] };
-    toolsStore.appUpdate = { current_version: "3.5.0", latest_version: "3.5.1", latest_tag: "v3.5.1",
+    toolsStore.appUpdate = { current_version: "3.5.1", latest_version: "3.5.2", latest_tag: "v3.5.2",
       release_url: "https://example.org", update_available: true };
-    toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.5.1", sha256: "ab".repeat(32),
-      installer_name: "setup.exe", latest_tag: "v3.5.1", size_bytes: 1024 };
+    toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.5.2", sha256: "ab".repeat(32),
+      installer_name: "setup.exe", latest_tag: "v3.5.2", size_bytes: 1024 };
     const invoke = vi.fn().mockResolvedValue(undefined);
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
     uiStore.openSettings("tools");
@@ -476,10 +476,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
   });
 
   it("SettingsModal verifies, copies and opens the parent folder, then confirms installation during active work", async () => {
-    const result = { path: "C:\\updates\\setup.exe", version: "3.5.1", sha256: "ad".repeat(32),
-      installer_name: "setup.exe", latest_tag: "v3.5.1", size_bytes: 1024 };
+    const result = { path: "C:\\updates\\setup.exe", version: "3.5.2", sha256: "ad".repeat(32),
+      installer_name: "setup.exe", latest_tag: "v3.5.2", size_bytes: 1024 };
     toolsStore.report = { all_available: true, managed_bin_dir: "", tools: [] };
-    toolsStore.appUpdate = { current_version: "3.5.0", latest_version: result.version, latest_tag: result.latest_tag,
+    toolsStore.appUpdate = { current_version: "3.5.1", latest_version: result.version, latest_tag: result.latest_tag,
       release_url: "https://example.org", update_available: true, installer_url: "https://example.org/setup.exe" };
     let resolve!: (value: typeof result) => void;
     const invoke = vi.fn().mockRejectedValueOnce(new Error("Bad digest"))
@@ -531,10 +531,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it.each(["queue", "single transcript", "transcript queue", "idle"])("guards installer launch for %s", async (work) => {
     toolsStore.report = { all_available: true, managed_bin_dir: "", tools: [] };
-    toolsStore.appUpdate = { current_version: "3.5.0", latest_version: "3.5.1", latest_tag: "v3.5.1",
+    toolsStore.appUpdate = { current_version: "3.5.1", latest_version: "3.5.2", latest_tag: "v3.5.2",
       release_url: "https://example.org", update_available: true };
-    toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.5.1", sha256: "ab".repeat(32),
-      installer_name: "setup.exe", latest_tag: "v3.5.1", size_bytes: 1024 };
+    toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.5.2", sha256: "ab".repeat(32),
+      installer_name: "setup.exe", latest_tag: "v3.5.2", size_bytes: 1024 };
     queueStore.summary.downloading = work === "queue" ? 1 : 0;
     transcriptsStore.runningSingle = work === "single transcript";
     transcriptsStore.summary.running = work === "transcript queue";
@@ -857,13 +857,13 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   it("SettingsModal only checks on click and opens release links and copies the digest", async () => {
     const release = {
-      current_version: "3.5.0", latest_version: "3.5.1", latest_tag: "v3.5.1",
+      current_version: "3.5.1", latest_version: "3.5.2", latest_tag: "v3.5.2",
       update_available: true, release_url: "https://example.com/release",
       installer_url: "https://example.com/setup.exe", checksum_url: "https://example.com/setup.sha256",
       installer_sha256: "ab".repeat(32),
     };
     const invoke = vi.fn().mockResolvedValueOnce(release)
-      .mockResolvedValueOnce({ ...release, latest_version: "3.5.0", latest_tag: "v3.5.0", update_available: false })
+      .mockResolvedValueOnce({ ...release, latest_version: "3.5.1", latest_tag: "v3.5.1", update_available: false })
       .mockRejectedValueOnce({ code: "NETWORK_ERROR", message: "Offline" });
     const openExternalUrl = vi.fn();
     const copyToClipboard = vi.fn().mockResolvedValue(true);
@@ -877,7 +877,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     flushSync();
     const button = (text: string) => Array.from(target.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === text)!;
-    expect(target.textContent).toContain("v3.5.0");
+    expect(target.textContent).toContain("v3.5.1");
     expect(invoke).not.toHaveBeenCalled();
     button("Check for Updates").click();
     await vi.waitFor(() => expect(target.textContent).toContain(release.latest_tag));
@@ -1427,7 +1427,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
           case "get_app_info":
             return {
               name: "RPM's Media Tool",
-              version: "3.5.0",
+              version: "3.5.1",
               app_id: "rpms.mediatool.downloader.3.0",
               platform: "windows",
             } as T;

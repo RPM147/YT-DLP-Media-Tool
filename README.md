@@ -2,13 +2,13 @@
 
 **English** | [Türkçe](README.tr.md)
 
-Download video and audio on Windows x64, route downloads to folders automatically and schedule batches. Search your transcript archive, play a passage from its timestamp or edit a clip in FFmpeg Studio. Version 3.5.0 uses Rust, Tauri v2 and Svelte 5. English is the default language. To switch to Turkish, open **Settings → General → Language**.
+Download video and audio on Windows x64, route downloads to folders automatically and schedule batches. Search your transcript archive, play a passage from its timestamp or edit a clip in FFmpeg Studio. Version 3.5.1 uses Rust, Tauri v2 and Svelte 5. English is the default language. To switch to Turkish, open **Settings → General → Language**.
 
 See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 
 ## Install on Windows
 
-1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.0/RPMs-Media-Tool_3.5.0_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.0/RPMs-Media-Tool_3.5.0_x64-setup.exe.sha256) from [v3.5.0](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.5.0). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
+1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.1/RPMs-Media-Tool_3.5.1_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.1/RPMs-Media-Tool_3.5.1_x64-setup.exe.sha256) from [v3.5.1](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.5.1). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
 2. Launch **RPM's Media Tool**. If the top banner lists missing tools, choose **Install All Missing**. Internet access is required for these downloads. The FFmpeg archive supplies `ffmpeg`, `ffprobe` and `ffplay` together.
 3. Open **Settings → Tools & Updates** to review tool paths and versions. Choose **Check for Updates** to compare the app version with the latest GitHub release. **Reinstall / Update** next to `yt-dlp` refreshes its managed copy.
 4. Paste a URL into **Download**, select the format and output folder, then choose **Download Now** or **Add to Queue**.
@@ -16,7 +16,7 @@ See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 The installer is unsigned. In PowerShell, run the following in the download folder and compare the hash with the first field in the checksum file. The five external tools are separate and can require several hundred MiB of additional space.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.5.0_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.5.1_x64-setup.exe
 ```
 
 ### How tools are selected
