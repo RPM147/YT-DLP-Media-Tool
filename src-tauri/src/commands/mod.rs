@@ -36,8 +36,10 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 
 use crate::error::AppResult;
-use crate::storage::AppSettings;
 use crate::storage::db::HistoryEntry;
+use crate::storage::{
+    AppSettings, SettingsBundleImportResult, SettingsBundleSummary, SettingsImportMode,
+};
 use crate::tools::updater::{AppUpdateCheckResult, ToolInstallResult};
 use crate::tools::{ToolKind, ToolsStatusReport};
 use crate::{AppInfo, AppState, build_app_info};
@@ -168,6 +170,23 @@ pub async fn install_or_update_tool(
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
     state.get_settings()
+}
+
+#[tauri::command]
+pub async fn export_settings_bundle(
+    path: String,
+    state: State<'_, AppState>,
+) -> AppResult<SettingsBundleSummary> {
+    state.export_settings_bundle(&path)
+}
+
+#[tauri::command]
+pub async fn import_settings_bundle(
+    path: String,
+    mode: SettingsImportMode,
+    state: State<'_, AppState>,
+) -> AppResult<SettingsBundleImportResult> {
+    state.import_settings_bundle(&path, mode)
 }
 
 #[tauri::command]

@@ -21,6 +21,7 @@ export interface NativeBridge {
     filters?: FileFilter[],
     defaultPath?: string
   ): Promise<string | null>;
+  pickFiles(title?: string, filters?: FileFilter[], defaultPath?: string): Promise<string[]>;
   saveFile(title?: string, filters?: FileFilter[], defaultPath?: string): Promise<string | null>;
   openLocalPath(path: string): Promise<void>;
   revealInFolder(path: string): Promise<void>;
@@ -56,6 +57,12 @@ const defaultBridge: NativeBridge = {
       filters,
     });
     return typeof selected === "string" ? selected : null;
+  },
+
+  async pickFiles(title, filters, defaultPath) {
+    if (!isTauriRuntime()) return [];
+    return await openDialog({ title, filters, defaultPath: defaultPath || undefined,
+      directory: false, multiple: true }) ?? [];
   },
 
   async saveFile(title, filters, defaultPath) {
@@ -152,6 +159,10 @@ export function pickFile(
   defaultPath?: string
 ): Promise<string | null> {
   return activeBridge.pickFile(title, filters, defaultPath);
+}
+
+export function pickFiles(title?: string, filters?: FileFilter[], defaultPath?: string): Promise<string[]> {
+  return activeBridge.pickFiles(title, filters, defaultPath);
 }
 
 export function saveFile(

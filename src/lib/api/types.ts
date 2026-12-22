@@ -210,7 +210,39 @@ export interface DownloadArchiveStatus {
   file_size_bytes: number;
 }
 
+export const MAX_ROUTING_RULES = 50;
+
+export interface AutoRoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  host_pattern?: string | null;
+  channel_contains?: string | null;
+  min_duration_secs?: number | null;
+  max_duration_secs?: number | null;
+  preset_id?: string | null;
+  output_dir?: string | null;
+}
+
+export type SettingsImportMode = "merge" | "replace";
+
+export interface SettingsBundleSummary {
+  path: string;
+  preset_count: number;
+  recipe_count: number;
+  routing_rule_count: number;
+}
+
+export interface SettingsBundleImportResult {
+  settings: AppSettings;
+  mode: SettingsImportMode;
+  presets_imported: number;
+  recipes_imported: number;
+  routing_rules_imported: number;
+}
+
 export interface AppSettings extends AdvancedDownloadOptions {
+  routing_rules: AutoRoutingRule[];
   llm_prompt_recipes: LlmPromptRecipe[];
   download_presets: DownloadPreset[];
   use_download_archive: boolean;
@@ -959,6 +991,7 @@ export function normalizeAdvancedOptions(
 
 export function createDefaultSettings(): AppSettings {
   return {
+    routing_rules: [],
     llm_prompt_recipes: [],
     download_presets: [],
     use_download_archive: false,

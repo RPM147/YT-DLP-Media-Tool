@@ -65,6 +65,7 @@ class SettingsStore {
 
     try {
       const fetched = await getSettings();
+      fetched.routing_rules ??= [];
       this.data = fetched;
       this.error = null;
       this.loaded = true;
@@ -96,6 +97,7 @@ class SettingsStore {
           subtitle_format: saved.subtitle_format ?? null,
           proxy_url: saved.proxy_url ?? null,
           download_archive_path: saved.download_archive_path ?? null,
+          routing_rules: saved.routing_rules ?? next.routing_rules ?? [],
           llm_prompt_recipes: saved.llm_prompt_recipes ?? next.llm_prompt_recipes,
           download_presets: saved.download_presets ?? next.download_presets,
           custom_tool_paths: saved?.custom_tool_paths ?? next.custom_tool_paths,

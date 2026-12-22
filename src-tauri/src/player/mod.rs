@@ -497,10 +497,20 @@ fn push_http_header_args(args: &mut Vec<String>, headers: &FfplayHttpHeaders) {
     }
 }
 
+pub(crate) fn validate_start_seconds(start: Option<f64>) -> AppResult<()> {
+    if start.is_some_and(|s| !(0.0..=604_800.0).contains(&s)) {
+        return Err(AppError::Validation(
+            "Start time must be between 0 and 604800 seconds".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn push_input_args(
     args: &mut Vec<String>,
     target: String,
     headers: Option<&FfplayHttpHeaders>,
+    start_seconds: Option<f64>,
 ) -> AppResult<()> {
     let validated = headers.map(FfplayHttpHeaders::validate).transpose()?;
     if is_http_target(&target) {
@@ -508,6 +518,14 @@ fn push_input_args(
         if let Some(headers) = validated {
             push_http_header_args(args, &headers);
         }
+    }
+    validate_start_seconds(start_seconds)?;
+    if let Some(s) = start_seconds.filter(|&s| s > 0.0) {
+        let value = format!("{s:.3}");
+        args.extend([
+            "-ss".into(),
+            value.trim_end_matches('0').trim_end_matches('.').into(),
+        ]);
     }
     args.extend(["-i".into(), target]);
     Ok(())
@@ -543,6 +561,7 @@ pub fn build_ffplay_spec(
     target: &str,
     window_title: Option<&str>,
     http_headers: Option<&FfplayHttpHeaders>,
+    start_seconds: Option<f64>,
 ) -> AppResult<ProcessSpec> {
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
@@ -554,7 +573,7 @@ pub fn build_ffplay_spec(
         "-loglevel".to_string(),
         "warning".to_string(),
     ];
-    push_input_args(&mut args, validated_target, http_headers)?;
+    push_input_args(&mut args, validated_target, http_headers, start_seconds)?;
 
     Ok(ProcessSpec::new(ffplay_path).args(args).no_window(true))
 }
@@ -562,6 +581,7 @@ pub fn build_ffplay_spec(
 /// Builds a shell-free `(ffmpeg_producer, ffplay_consumer)` pipeline pair that remuxes a
 /// separate video stream and audio stream via Matroska stream copy (`-c copy`) over an OS pipe
 /// into external `ffplay`, without transcoding or temporary files.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ffplay_split_specs(
     ffplay_path: &Path,
     ffmpeg_path: &Path,
@@ -570,14 +590,25 @@ pub fn build_ffplay_split_specs(
     window_title: Option<&str>,
     video_headers: Option<&FfplayHttpHeaders>,
     audio_headers: Option<&FfplayHttpHeaders>,
+    start_seconds: Option<f64>,
 ) -> AppResult<(ProcessSpec, ProcessSpec)> {
     let validated_video = validate_ffplay_target(video_target)?;
     let validated_audio = validate_ffplay_target(audio_target)?;
     let sanitized_title = sanitize_window_title(window_title);
 
     let mut ffmpeg_args = vec!["-v".to_string(), "error".to_string()];
-    push_input_args(&mut ffmpeg_args, validated_video, video_headers)?;
-    push_input_args(&mut ffmpeg_args, validated_audio, audio_headers)?;
+    push_input_args(
+        &mut ffmpeg_args,
+        validated_video,
+        video_headers,
+        start_seconds,
+    )?;
+    push_input_args(
+        &mut ffmpeg_args,
+        validated_audio,
+        audio_headers,
+        start_seconds,
+    )?;
 
     ffmpeg_args.extend([
         "-map".to_string(),
@@ -617,6 +648,7 @@ pub fn launch_ffplay(
     target: &str,
     window_title: Option<&str>,
     http_headers: Option<&FfplayHttpHeaders>,
+    start_seconds: Option<f64>,
 ) -> AppResult<FfplayLaunchResult> {
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
@@ -625,6 +657,7 @@ pub fn launch_ffplay(
         &validated_target,
         Some(&sanitized_title),
         http_headers,
+        start_seconds,
     )?;
     let pid = spawn_detached(&spec)?;
 
@@ -641,6 +674,7 @@ pub fn launch_ffplay(
 
 /// Spawns a live shell-free `ffmpeg | ffplay` Matroska copy pipeline for split-DASH video + audio
 /// playback. Closing `ffplay` immediately terminates and reaps the `ffmpeg` muxer process.
+#[allow(clippy::too_many_arguments)]
 pub fn launch_ffplay_split(
     ffplay_path: &Path,
     ffmpeg_path: &Path,
@@ -649,6 +683,7 @@ pub fn launch_ffplay_split(
     window_title: Option<&str>,
     video_headers: Option<&FfplayHttpHeaders>,
     audio_headers: Option<&FfplayHttpHeaders>,
+    start_seconds: Option<f64>,
 ) -> AppResult<FfplayLaunchResult> {
     let validated_video = validate_ffplay_target(video_target)?;
     let validated_audio = validate_ffplay_target(audio_target)?;
@@ -661,6 +696,7 @@ pub fn launch_ffplay_split(
         Some(&sanitized_title),
         video_headers,
         audio_headers,
+        start_seconds,
     )?;
     let pid = spawn_detached_piped(&ffmpeg_spec, &ffplay_spec)?;
 
@@ -1415,14 +1451,14 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                build_ffplay_spec(path, url, None, Some(&bad))
+                build_ffplay_spec(path, url, None, Some(&bad), None)
                     .unwrap_err()
                     .code(),
                 "VALIDATION_ERROR"
             );
             for (video, audio) in [(Some(&bad), None), (None, Some(&bad))] {
                 assert_eq!(
-                    build_ffplay_split_specs(path, path, url, url, None, video, audio)
+                    build_ffplay_split_specs(path, path, url, url, None, video, audio, None)
                         .unwrap_err()
                         .code(),
                     "VALIDATION_ERROR"
@@ -1443,7 +1479,7 @@ mod tests {
         .unwrap();
         let path = Path::new("ffplay.exe");
         let url = "https://cdn.example/video";
-        let spec = build_ffplay_spec(path, url, None, Some(&headers)).unwrap();
+        let spec = build_ffplay_spec(path, url, None, Some(&headers), None).unwrap();
         let redacted = redact_sensitive_ffplay_args(&spec.args);
         assert_eq!(
             &spec.args[spec.args.len() - 6..],
@@ -1466,10 +1502,12 @@ mod tests {
 
         let file = tempfile::NamedTempFile::new().unwrap();
         let local = file.path().to_string_lossy();
-        let spec = build_ffplay_spec(path, &local, None, Some(&headers)).unwrap();
+        let spec = build_ffplay_spec(path, &local, None, Some(&headers), None).unwrap();
         assert_eq!(
             spec.args,
-            build_ffplay_spec(path, &local, None, None).unwrap().args
+            build_ffplay_spec(path, &local, None, None, None)
+                .unwrap()
+                .args
         );
         let (mixed, _) = build_ffplay_split_specs(
             path,
@@ -1479,6 +1517,7 @@ mod tests {
             None,
             Some(&headers),
             Some(&headers),
+            None,
         )
         .unwrap();
         assert_eq!(&mixed.args[..4], ["-v", "error", "-i", &local]);
@@ -1504,12 +1543,58 @@ mod tests {
     }
 
     #[test]
+    fn seek_is_validated_and_applied_to_each_input_once() {
+        let path = Path::new("stub");
+        let video = "https://example.com/v.mp4";
+        let audio = "https://example.com/a.m4a";
+        let single = |s| build_ffplay_spec(path, video, None, None, s);
+        let pair = |s| build_ffplay_split_specs(path, path, video, audio, None, None, None, s);
+        for s in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 604800.001] {
+            assert!(matches!(single(Some(s)), Err(AppError::Validation(_))));
+            assert!(matches!(pair(Some(s)), Err(AppError::Validation(_))));
+        }
+        for s in [None, Some(0.0)] {
+            let (mux, player) = pair(s).unwrap();
+            for spec in [single(s).unwrap(), mux, player] {
+                assert!(!spec.args.iter().any(|arg| arg == "-ss"));
+            }
+        }
+        for (s, value) in [
+            (12.5, "12.5"),
+            (90.0, "90"),
+            (1.2346, "1.235"),
+            (604800.0, "604800"),
+        ] {
+            let (mux, player) = pair(Some(s)).unwrap();
+            assert!(!player.args.iter().any(|arg| arg == "-ss"));
+            for (spec, targets) in [
+                (single(Some(s)).unwrap(), vec![video]),
+                (mux, vec![video, audio]),
+            ] {
+                assert_eq!(
+                    spec.args.iter().filter(|arg| *arg == "-ss").count(),
+                    targets.len()
+                );
+                assert_eq!(
+                    spec.args
+                        .windows(4)
+                        .filter(|w| w[..3] == ["-ss", value, "-i"])
+                        .map(|w| w[3].as_str())
+                        .collect::<Vec<_>>(),
+                    targets
+                );
+            }
+        }
+    }
+
+    #[test]
     fn build_ffplay_spec_validates_inputs_and_avoids_option_injection() {
         let ffplay = PathBuf::from("ffplay.exe");
         let spec = build_ffplay_spec(
             &ffplay,
             "https://cdn.example/video.mp4",
             Some("My\nVideo\tTitle"),
+            None,
             None,
         )
         .expect("valid spec");
@@ -1540,9 +1625,14 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let local_clip = dir.path().join("local.mp4");
         fs::write(&local_clip, b"mp4").expect("write clip");
-        let local_spec =
-            build_ffplay_spec(&ffplay, &local_clip.to_string_lossy(), Some("Local"), None)
-                .expect("valid local spec");
+        let local_spec = build_ffplay_spec(
+            &ffplay,
+            &local_clip.to_string_lossy(),
+            Some("Local"),
+            None,
+            None,
+        )
+        .expect("valid local spec");
         assert!(
             !local_spec.args.iter().any(|a| a == "-reconnect"),
             "local files must not receive HTTP reconnect flags"
@@ -1556,7 +1646,7 @@ mod tests {
             "https://cdn.example/a\nb",
             "ftp://x/a.mp4",
         ] {
-            let err = build_ffplay_spec(&ffplay, bad, None, None)
+            let err = build_ffplay_spec(&ffplay, bad, None, None, None)
                 .expect_err(&format!("must reject '{bad}'"));
             assert_eq!(err.code(), "VALIDATION_ERROR");
         }
@@ -1571,8 +1661,14 @@ mod tests {
 
         let stub = crate::process::fixtures::media_stub(dir.path(), "player", &[&marker]);
 
-        let launched = launch_ffplay(&stub, &media.to_string_lossy(), Some("Clip Title"), None)
-            .expect("launch local clip");
+        let launched = launch_ffplay(
+            &stub,
+            &media.to_string_lossy(),
+            Some("Clip Title"),
+            None,
+            None,
+        )
+        .expect("launch local clip");
         assert!(launched.pid.is_some_and(|p| p > 0));
         assert_eq!(launched.window_title, "Clip Title");
 
@@ -1736,6 +1832,7 @@ mod tests {
             Some("4K\nSplit Title"),
             Some(&streams.video_headers),
             Some(&streams.audio_headers),
+            None,
         )
         .expect("build split specs");
 
@@ -1793,6 +1890,7 @@ mod tests {
             &PathBuf::from("ffmpeg.exe"),
             "https://cdn.example/v.mp4",
             "-malicious",
+            None,
             None,
             None,
             None,

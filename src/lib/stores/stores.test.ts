@@ -120,6 +120,130 @@ describe("Svelte 5 Runes stores", () => {
     chapters: [{ title: "Intro", start_time: 0, end_time: 20 }, { title: "Talk", start_time: 20, end_time: 60 }],
   };
 
+  it("consumes Studio ranges and player offsets once and clears them on reset", () => {
+    uiStore.sendToStudio(media.path, "trim", { startSeconds: 1.125, endSeconds: 50 });
+    expect(uiStore.consumePendingStudioRequest()).toEqual({
+      path: media.path, tab: "trim", startSeconds: 1.125, endSeconds: 50,
+    });
+    expect(uiStore.consumePendingStudioRequest()).toBeNull();
+    uiStore.sendToPlayer(media.path, false, 9.25);
+    expect(uiStore.consumePendingPlayerUrl()).toEqual({ url: media.path, autoResolve: false, startSeconds: 9.25 });
+    expect(uiStore.consumePendingPlayerUrl()).toBeNull();
+    uiStore.sendToPlayer(media.path);
+    expect(uiStore.consumePendingPlayerUrl()).toEqual({ url: media.path, autoResolve: true, startSeconds: null });
+    uiStore.sendToPlayer(media.path, true, 12);
+    uiStore.reset();
+    expect(uiStore.consumePendingPlayerUrl()).toBeNull();
+  });
+
+  it("builds mode-specific clip, audio and subtitle requests and resets every editor", async () => {
+    const invoke = vi.fn().mockResolvedValue({ outputs: [] });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const s = studioStore;
+    s.probeInfo = media;
+    s.trimOutputDir = " out ";
+    s.trimOutputName = " cut ";
+    s.applyTrimRange(15, 4);
+    await s.runTrimClip();
+    expect(invoke).not.toHaveBeenCalled();
+    s.applyTrimRange(1.25, 34);
+    expect(s.trimStartTime).toBe("00:01.25");
+    for (const mode of ["lossless", "reencode", "gif", "webp", "snapshot"] as const) {
+      s.trimMode = mode;
+      s.trimSnapshotFormat = "jpg";
+      await s.runTrimClip();
+      const [cmd, { request }] = invoke.mock.calls.at(-1)!;
+      expect(cmd).toBe("run_studio_trim_clip");
+      expect(request).toMatchObject({ input_path: media.path, output_dir: "out", output_name: "cut",
+        start_seconds: 1.25, end_seconds: mode === "snapshot" ? undefined : 34, mode });
+      expect(request.snapshot_format).toBe(mode === "snapshot" ? "jpg" : undefined);
+      if (mode === "gif" || mode === "webp") {
+        expect(request).toMatchObject({ gif_fps: 12, gif_width: 480, gif_loop: 0 });
+      } else expect(request.gif_fps).toBeUndefined();
+    }
+    await s.runAudioExtract();
+    const audio = invoke.mock.calls.at(-1)![1].request;
+    expect(audio).toMatchObject({ format: "mp3", bitrate_kbps: 192, normalize_loudness: false });
+    expect(audio.start_seconds).toBeUndefined();
+    s.audioUseTrimRange = s.audioNormalizeLoudness = true;
+    s.audioTargetLufs = -16;
+    s.audioOutputName = " voice ";
+    for (const format of ["flac", "wav", "opus", "m4a"] as const) {
+      s.audioFormat = format;
+      await s.runAudioExtract();
+      expect(invoke.mock.calls.at(-1)![1].request).toMatchObject({
+        format, output_name: "voice", start_seconds: 1.25, end_seconds: 34, target_lufs: -16,
+        normalize_loudness: true, bitrate_kbps: ["flac", "wav"].includes(format) ? undefined : 192,
+      });
+    }
+    s.subtitlePath = " captions.srt ";
+    s.subtitleLanguage = "   ";
+    await s.runSubtitles();
+    expect(invoke.mock.calls.at(-1)![1].request).toMatchObject({
+      subtitle_path: "captions.srt", language: undefined, mode: "soft",
+    });
+    s.subtitleMode = "hard";
+    s.subtitleLanguage = " tur ";
+    await s.runSubtitles();
+    expect(invoke.mock.calls.at(-1)![1].request).toMatchObject({ language: "tur", mode: "hard" });
+    s.reset();
+    expect(s).toMatchObject({ trimMode: "lossless", trimStartTime: null, trimEndTime: null,
+      trimOutputName: "", trimSnapshotFormat: "png", audioFormat: "mp3", audioUseTrimRange: false,
+      audioNormalizeLoudness: false, audioTargetLufs: -14, subtitlePath: "", subtitleMode: "soft", subtitleLanguage: "" });
+  });
+
+  it("probes in order, checks stream compatibility, moves and removes clips by identity", async () => {
+    const probe = { ...media, video_codec: "h264", audio_codec: "aac", width: 1280, height: 720 };
+    const invoke = vi.fn().mockImplementation(async (cmd, { path }) => {
+      if (path === "bad") throw new Error("bad probe");
+      return cmd === "probe_media_file" ? { ...probe, path } : { outputs: [] };
+    });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const s = studioStore;
+    expect(s.mergeCompatibility).toBe("tooFew");
+    const pending = s.addMergeClips(["first", "bad", "second"]);
+    expect(s.mergeProbing).toBe(true);
+    await pending;
+    expect(s.mergeClips).toHaveLength(2);
+    expect(s.mergeCompatibility).toBe("safe");
+    const second = s.mergeClips[1];
+    for (const [patch, expected] of [
+      [{ has_video: false }, "mixed"], [{ video_codec: "vp9" }, "videoCodec"],
+      [{ width: 640 }, "dimensions"], [{ height: 480 }, "dimensions"],
+      [{ has_audio: false }, "audioMismatch"], [{ audio_codec: "opus" }, "audioMismatch"],
+    ] as const) {
+      second.probe = { ...probe, path: "second", ...patch };
+      expect(s.mergeCompatibility).toBe(expected);
+      expect(s.canConcat).toBe(false);
+      s.mergeMode = "reencode";
+      expect(s.canConcat).toBe(expected !== "mixed");
+      s.mergeMode = "lossless";
+    }
+    await s.runConcat();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    s.moveMergeClip(0, -1);
+    s.moveMergeClip(1, -1);
+    s.mergeMode = "reencode";
+    s.mergeOutputDir = " merged ";
+    await s.runConcat();
+    expect(invoke.mock.calls.at(-1)).toEqual(["run_studio_concat", expect.objectContaining({
+      request: expect.objectContaining({ mode: "reencode", input_paths: ["second", "first"], output_dir: "merged" }),
+    })]);
+    s.moveMergeClip(0, 1);
+    s.removeMergeClip(second.id);
+    expect(s.mergeClips[0].probe.path).toBe("first");
+    expect(s.mergeCompatibility).toBe("tooFew");
+    const late = s.addMergeClips(["third"]);
+    s.clearMergeClips();
+    await late;
+    expect(s.mergeClips).toHaveLength(0);
+    await s.addMergeClips(["one", "two"]);
+    for (const clip of s.mergeClips) clip.probe.has_video = false;
+    expect(s.mergeCompatibility).toBe("safe");
+    s.reset();
+    expect(s).toMatchObject({ mergeClips: [], mergeMode: "lossless", mergeOutputDir: "", mergeProbing: false });
+  });
+
   it("ignores late probes, including stale failures and responses after reset", async () => {
     let finish!: (value: unknown) => void, fail!: (reason: unknown) => void;
     const invoke = vi.fn().mockReturnValueOnce(new Promise((resolve) => finish = resolve))

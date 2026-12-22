@@ -12,6 +12,9 @@ import type {
   StudioJobResult,
   AppInfo,
   AppSettings,
+  SettingsBundleSummary,
+  SettingsBundleImportResult,
+  SettingsImportMode,
   AppUpdateDownloadEvent,
   AppUpdateDownloadResult,
   ClipboardEvent,
@@ -145,6 +148,14 @@ export function installOrUpdateTool(tool: ToolKind): Promise<ToolInstallResult> 
 
 export function getSettings(): Promise<AppSettings> {
   return call<AppSettings>("get_settings");
+}
+
+export function exportSettingsBundle(path: string): Promise<SettingsBundleSummary> {
+  return call<SettingsBundleSummary>("export_settings_bundle", { path });
+}
+
+export function importSettingsBundle(path: string, mode: SettingsImportMode): Promise<SettingsBundleImportResult> {
+  return call<SettingsBundleImportResult>("import_settings_bundle", { path, mode });
 }
 
 export function saveSettings(settings: AppSettings): Promise<AppSettings> {
@@ -359,6 +370,7 @@ export function launchFfplay(params: {
   cookieSource?: CookieSource | null;
   isDirectStream?: boolean | null;
   audioUrl?: string | null;
+  startSeconds?: number | null;
 }): Promise<FfplayLaunchResult> {
   return call<FfplayLaunchResult>("launch_ffplay", {
     target: params.target,
@@ -366,6 +378,7 @@ export function launchFfplay(params: {
     cookieSource: params.cookieSource ?? null,
     isDirectStream: params.isDirectStream ?? false,
     audioUrl: params.audioUrl ?? null,
+    startSeconds: params.startSeconds ?? null,
   });
 }
 

@@ -18,6 +18,7 @@
   import { formatDuration } from "../lib/utils/format";
 
   let url = $state<string>("");
+  let seek = $state<{ url: string; seconds: number | null } | null>(null);
   let resolvedForUrl = $state<string>("");
   let resolving = $state<boolean>(false);
   let launchingFfplay = $state<boolean>(false);
@@ -39,6 +40,7 @@
     const incoming = uiStore.consumePendingPlayerUrl();
     if (incoming) {
       url = incoming.url;
+      seek = { url: incoming.url.trim(), seconds: incoming.startSeconds };
       if (incoming.autoResolve) {
         void resolveUrl(incoming.url);
       }
@@ -117,6 +119,7 @@
         cookieSource: uiStore.cookieSource,
         isDirectStream: Boolean(directStream),
         audioUrl: pairedAudio,
+        startSeconds: seek?.url === (directStream ? resolvedForUrl : target) ? seek.seconds : null,
       });
       toastStore.success(
         t("player.ffplayLaunchedToast", { title: launched.window_title })

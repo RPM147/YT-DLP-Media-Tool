@@ -68,7 +68,10 @@ class UiStore {
   dragActive = $state<boolean>(false);
 
   // Cross-page handoff URLs (consumed reactively by target pages)
-  pendingStudioRequest = $state<{ path: string; tab?: StudioSubTab } | null>(null);
+  pendingStudioRequest = $state<{
+    path: string; tab?: StudioSubTab; startSeconds?: number; endSeconds?: number;
+  } | null>(null);
+  pendingPlayerStartSeconds = $state<number | null>(null);
   pendingPlayerUrl = $state<string | null>(null);
   pendingPlayerAutoResolve = $state<boolean>(false);
 
@@ -188,8 +191,8 @@ class UiStore {
     return false;
   }
 
-  sendToStudio(path: string, tab?: StudioSubTab): void {
-    this.pendingStudioRequest = { path, tab };
+  sendToStudio(path: string, tab?: StudioSubTab, range?: { startSeconds?: number; endSeconds?: number }): void {
+    this.pendingStudioRequest = { path, tab, ...range };
     this.activePage = "studio";
   }
 
@@ -199,19 +202,22 @@ class UiStore {
     return request;
   }
 
-  sendToPlayer(url: string, autoResolve = true): void {
+  sendToPlayer(url: string, autoResolve = true, startSeconds?: number | null): void {
+    this.pendingPlayerStartSeconds = startSeconds ?? null;
     this.pendingPlayerUrl = url;
     this.pendingPlayerAutoResolve = autoResolve;
     this.activePage = "player";
   }
 
-  consumePendingPlayerUrl(): { url: string; autoResolve: boolean } | null {
+  consumePendingPlayerUrl(): { url: string; autoResolve: boolean; startSeconds: number | null } | null {
     if (!this.pendingPlayerUrl) return null;
     const payload = {
       url: this.pendingPlayerUrl,
       autoResolve: this.pendingPlayerAutoResolve,
+      startSeconds: this.pendingPlayerStartSeconds,
     };
     this.pendingPlayerUrl = null;
+    this.pendingPlayerStartSeconds = null;
     this.pendingPlayerAutoResolve = false;
     return payload;
   }
@@ -292,6 +298,7 @@ class UiStore {
     this.playlistModal = null;
     this.dragActive = false;
     this.pendingPlayerUrl = null;
+    this.pendingPlayerStartSeconds = null;
     this.pendingPlayerAutoResolve = false;
   }
 }

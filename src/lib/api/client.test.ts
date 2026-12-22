@@ -37,6 +37,8 @@ import {
   isCookieDbLockedError,
   isToolMissingError,
   launchFfplay,
+  exportSettingsBundle,
+  importSettingsBundle,
   listTranscriptFiles,
   parseAppError,
   readTranscriptPreview,
@@ -56,6 +58,22 @@ import {
 describe("typed IPC client & single app-wide Channel subscription manager", () => {
   afterEach(() => {
     resetApiTransport();
+  });
+
+  it("forwards portable backup paths, import modes and precise seek offsets", async () => {
+    const invoke = vi.fn().mockResolvedValue({});
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const path = "C:/backup.json";
+    await exportSettingsBundle(path);
+    await importSettingsBundle(path, "merge");
+    await importSettingsBundle(path, "replace");
+    await launchFfplay({ target: "C:/clip.mp4", startSeconds: 12.5 });
+    expect(invoke.mock.calls).toEqual([
+      ["export_settings_bundle", { path }],
+      ["import_settings_bundle", { path, mode: "merge" }],
+      ["import_settings_bundle", { path, mode: "replace" }],
+      ["launch_ffplay", expect.objectContaining({ startSeconds: 12.5 })],
+    ]);
   });
 
   it("maps all Studio commands, request keys and independent job channels", async () => {
@@ -235,6 +253,7 @@ describe("typed IPC client & single app-wide Channel subscription manager", () =
         cookieSource: { kind: "none" },
         isDirectStream: true,
         audioUrl: "https://cdn.example/audio.m4a",
+        startSeconds: null,
       },
     });
     expect(calls[7]).toEqual({ cmd: "cancel_transcript_run", args: { jobId: "tr-9" } });

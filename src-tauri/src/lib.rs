@@ -268,6 +268,34 @@ impl AppState {
             .map_err(|_| AppError::Internal("Settings lock poisoned".to_string()))
     }
 
+    pub fn export_settings_bundle(&self, path: &str) -> AppResult<storage::SettingsBundleSummary> {
+        let path = storage::validate_settings_bundle_path(path)?;
+        if path.exists()
+            && let (Ok(target), Ok(live)) = (
+                dunce::canonicalize(&path),
+                dunce::canonicalize(self.settings_path()),
+            )
+            && target == live
+        {
+            return Err(AppError::Validation(
+                "Choose a backup file separate from settings.json".into(),
+            ));
+        }
+        storage::export_settings_bundle_to_path(&path, &self.get_settings()?)
+    }
+
+    pub fn import_settings_bundle(
+        &self,
+        path: &str,
+        mode: storage::SettingsImportMode,
+    ) -> AppResult<storage::SettingsBundleImportResult> {
+        let path = storage::validate_settings_bundle_path(path)?;
+        let mut result =
+            storage::import_settings_bundle_from_path(&path, &self.get_settings()?, mode)?;
+        result.settings = self.save_settings(result.settings)?;
+        Ok(result)
+    }
+
     pub fn save_settings(&self, incoming: AppSettings) -> AppResult<AppSettings> {
         let saved = {
             let mut guard = self
@@ -652,7 +680,9 @@ impl AppState {
         cookie_source: Option<CookieSource>,
         is_direct_stream: bool,
         audio_url: Option<&str>,
+        start_seconds: Option<f64>,
     ) -> AppResult<FfplayLaunchResult> {
+        player::validate_start_seconds(start_seconds)?;
         let trimmed = target.trim();
         let config = self.tool_search_config()?;
         let ffplay_path = require_tool(ToolKind::Ffplay, &config)?;
@@ -705,6 +735,7 @@ impl AppState {
                 title,
                 Some(&streams.video_headers),
                 Some(&streams.audio_headers),
+                start_seconds,
             );
         }
 
@@ -713,6 +744,7 @@ impl AppState {
             stream_url,
             title,
             Some(&streams.video_headers),
+            start_seconds,
         )
     }
 }
@@ -767,6 +799,8 @@ pub fn run() {
             commands::install_or_update_tool,
             commands::get_settings,
             commands::save_settings,
+            commands::export_settings_bundle,
+            commands::import_settings_bundle,
             commands::list_history,
             commands::clear_history,
             commands::ytdlp::get_info,
@@ -1176,7 +1210,7 @@ mod tests {
                     None
                 };
                 let launched = state
-                    .launch_ffplay(target, None, None, direct, paired)
+                    .launch_ffplay(target, None, None, direct, paired, None)
                     .await
                     .unwrap();
                 assert_eq!(launched.split_muxed, split);
@@ -1205,7 +1239,7 @@ mod tests {
         // An explicit audio URL must never inherit a different track's credentials.
         let other = "https://cdn.example/other";
         state
-            .launch_ffplay(page, None, None, false, Some(other))
+            .launch_ffplay(page, None, None, false, Some(other), None)
             .await
             .unwrap();
         let record = read_record(&stub).await;
@@ -1223,7 +1257,7 @@ mod tests {
         state.resolve_player_preview(page, None).await.unwrap();
         fs::write(stub.with_extension("json"), page_info).unwrap();
         state
-            .launch_ffplay(page, None, None, false, Some(other))
+            .launch_ffplay(page, None, None, false, Some(other), None)
             .await
             .unwrap();
         let record = read_record(&stub).await;
@@ -1238,7 +1272,7 @@ mod tests {
         .unwrap();
         state.resolve_player_preview(page, None).await.unwrap();
         state
-            .launch_ffplay(video, None, None, true, None)
+            .launch_ffplay(video, None, None, true, None, None)
             .await
             .unwrap();
         let record = read_record(&stub).await;
@@ -1871,6 +1905,8 @@ mod tests {
                 commands::queue::get_queue_schedule,
                 commands::player::resolve_player_preview,
                 commands::player::launch_ffplay,
+                commands::export_settings_bundle,
+                commands::import_settings_bundle,
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("build mock tauri app");
@@ -1897,6 +1933,30 @@ mod tests {
                 },
             )
         };
+
+        let backup = data.path().join("portable.json");
+        let summary: storage::SettingsBundleSummary =
+            invoke_cmd("export_settings_bundle", serde_json::json!({"path":backup}))
+                .unwrap()
+                .deserialize()
+                .unwrap();
+        assert_eq!(summary.path, backup.to_string_lossy());
+        let mut bundle: storage::SettingsBundle =
+            serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+        bundle.settings.max_history = 301;
+        fs::write(&backup, serde_json::to_vec(&bundle).unwrap()).unwrap();
+        let imported: storage::SettingsBundleImportResult = invoke_cmd(
+            "import_settings_bundle",
+            serde_json::json!({"path":backup, "mode":"replace"}),
+        )
+        .unwrap()
+        .deserialize()
+        .unwrap();
+        assert_eq!(imported.settings.max_history, 301);
+        let saved: AppSettings =
+            serde_json::from_slice(&fs::read(data.path().join(SETTINGS_FILENAME)).unwrap())
+                .unwrap();
+        assert_eq!(saved, imported.settings);
 
         let archive = data.path().join(storage::DOWNLOAD_ARCHIVE_FILENAME);
         fs::write(&archive, "youtube one\nyoutube two\n").unwrap();
@@ -2202,6 +2262,7 @@ mod tests {
             "launch_ffplay",
             serde_json::json!({
                 "target": "https://example.com/watch?v=prog1",
+                "startSeconds": 12.5,
                 "isDirectStream": false
             }),
         )
@@ -2210,6 +2271,7 @@ mod tests {
         .expect("deserialize FfplayLaunchResult");
         assert_eq!(launched.target, "https://cdn.example/prog_720.mp4");
         assert_eq!(launched.window_title, "Progressive Preview");
+        assert!(launched.args.windows(2).any(|w| w == ["-ss", "12.5"]));
 
         let ffplay_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !ffplay_log.is_file() && std::time::Instant::now() < ffplay_deadline {

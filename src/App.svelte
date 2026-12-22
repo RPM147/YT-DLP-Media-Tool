@@ -34,7 +34,6 @@
   import HistoryPage from "./pages/HistoryPage.svelte";
   import LogsPage from "./pages/LogsPage.svelte";
   import { isStudioMediaPath } from "./lib/utils/format";
-  import StudioPage from "./pages/StudioPage.svelte";
   import PlayerPage from "./pages/PlayerPage.svelte";
   import QueuePage from "./pages/QueuePage.svelte";
   import SearchPage from "./pages/SearchPage.svelte";
@@ -65,9 +64,23 @@
     const cleanText = text?.trim() || null;
 
     if (cleanPaths.length === 0 && !cleanText) return;
-    if (uiStore.activePage === "studio" && cleanPaths.length === 1 && isStudioMediaPath(cleanPaths[0])) {
-      void studioStore.loadFile(cleanPaths[0]);
-      return;
+    if (uiStore.activePage === "studio") {
+      const mediaPaths = cleanPaths.filter(isStudioMediaPath);
+      const subtitle = cleanPaths.length === 1 && /\.(srt|vtt|ass)$/i.test(cleanPaths[0]);
+      if (subtitle || mediaPaths.length) {
+        if (studioStore.isActive) {
+          toastStore.warning(t("studio.busy"));
+        } else if (subtitle) {
+          studioStore.activeTab = "subtitles";
+          studioStore.subtitlePath = cleanPaths[0];
+        } else if (mediaPaths.length > 1 || studioStore.activeTab === "merge") {
+          studioStore.activeTab = "merge";
+          await studioStore.addMergeClips(mediaPaths);
+        } else {
+          await studioStore.loadFile(mediaPaths[0]);
+        }
+        return;
+      }
     }
 
     // If a single URL was dropped directly onto Download, Player, or Transcripts, fill it smartly.
@@ -266,7 +279,13 @@
       {:else if uiStore.activePage === "transcripts"}
         <TranscriptPage />
       {:else if uiStore.activePage === "studio"}
-        <StudioPage />
+        {#await import("./pages/StudioPage.svelte")}
+          <p role="status" class="p-5 text-sm">{t("common.loading")}</p>
+        {:then { default: StudioPage }}
+          <StudioPage />
+        {:catch}
+          <p role="alert" class="badge-red m-5 rounded-lg p-3">{t("studio.loadError")}</p>
+        {/await}
       {:else if uiStore.activePage === "player"}
         <PlayerPage />
       {:else if uiStore.activePage === "history"}

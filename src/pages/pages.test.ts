@@ -121,6 +121,102 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     flushSync();
   }
 
+  it("edits a handed-off range across the six Studio tabs and sends the chosen export options", async () => {
+    const invoke = vi.fn().mockImplementation(async (cmd, args) => {
+      if (cmd === "probe_media_file") return media;
+      return { job_id: args.request.job_id, outputs: [], input_size_bytes: 100, total_output_bytes: 50 };
+    });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const pickFile = vi.fn().mockResolvedValue("C:/captions.vtt");
+    setNativeBridge({ pickFile });
+    uiStore.sendToStudio(media.path, "trim", { startSeconds: 2.5, endSeconds: 17 });
+    const comp = mount(StudioPage, { target: document.body });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Visual Trimmer"));
+    for (const tab of ["Chapter Splitter", "Trim / GIF / Frame", "Audio / Normalize",
+      "Subtitles", "Target Size Compressor", "Merge"]) expect(action(tab)).toBeDefined();
+    const click = (label: string) => { action(label).click(); flushSync(); };
+    const run = async (label: string, command: string) => {
+      expect(action(label).disabled).toBe(false);
+      click(label);
+      await vi.waitFor(() => expect(studioStore.isActive).toBe(false));
+      flushSync();
+      expect(invoke.mock.calls.at(-1)![0]).toBe(command);
+      return invoke.mock.calls.at(-1)![1].request;
+    };
+    expect(studioStore.trimStartTime).toBe("00:02.5");
+    click("GIF");
+    change('input[min="5"]', "18");
+    expect(await run("Export Clip", "run_studio_trim_clip")).toMatchObject({
+      mode: "gif", start_seconds: 2.5, end_seconds: 17, gif_fps: 18,
+    });
+    click("WebP");
+    expect(document.body.textContent).toContain("120 seconds");
+    click("Snapshot");
+    change("select", "jpg");
+    expect(await run("Save Frame", "run_studio_trim_clip")).toMatchObject({
+      mode: "snapshot", start_seconds: 2.5, snapshot_format: "jpg", end_seconds: undefined,
+    });
+    click("Audio / Normalize");
+    expect(Array.from(document.querySelector("select")!.options, o => o.textContent?.trim()))
+      .toEqual(["MP3", "Opus", "FLAC", "M4A", "WAV"]);
+    change("select", "flac");
+    expect(document.querySelectorAll("select")[1].disabled).toBe(true);
+    for (const box of document.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) box.click();
+    flushSync();
+    click("-16 LUFS");
+    change('input[min="-24"]', "-19");
+    expect(await run("Extract Audio", "run_studio_audio_extract")).toMatchObject({
+      format: "flac", normalize_loudness: true, target_lufs: -19, start_seconds: 2.5, end_seconds: 17,
+    });
+    click("Subtitles");
+    click("Choose Subtitles");
+    await vi.waitFor(() => expect(document.body.textContent).toContain("C:/captions.vtt"));
+    expect(pickFile.mock.calls[0][1][0].extensions).toEqual(["srt", "vtt", "ass"]);
+    click("Hardsub");
+    change('input[maxlength="3"]', "tur");
+    expect(await run("Apply Subtitles", "run_studio_subtitles")).toMatchObject({
+      mode: "hard", language: "tur", subtitle_path: "C:/captions.vtt",
+    });
+    click("Merge");
+    click("Add Current File");
+    await vi.waitFor(() => expect(studioStore.mergeClips).toHaveLength(1));
+    await unmount(comp);
+  });
+
+  it("merges without a primary file, showing compatibility and switching to re-encode", async () => {
+    const pickFiles = vi.fn().mockResolvedValue(["a.mp4", "b.mp4", "c.mp4"]);
+    setNativeBridge({ pickFiles });
+    const invoke = vi.fn().mockImplementation(async (cmd, { path }) => cmd === "probe_media_file"
+      ? { ...media, path, file_name: path, width: path === "c.mp4" ? 1280 : 1920 }
+      : { outputs: [], input_size_bytes: 100, total_output_bytes: 80 });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const comp = mount(StudioPage, { target: document.body });
+    flushSync();
+    action("Merge").click();
+    flushSync();
+    expect(action("Merge Clips").disabled).toBe(true);
+    action("Add Clips").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Re-encode Recommended"));
+    expect(pickFiles.mock.calls[0][1][0].extensions).toContain("mp4");
+    expect(studioStore.probeInfo).toBeNull();
+    action("Move Down").click();
+    action("Switch to Re-encode").click();
+    flushSync();
+    action("Merge Clips").click();
+    await vi.waitFor(() => expect(studioStore.status).toBe("completed"));
+    expect(invoke.mock.calls.at(-1)![1].request).toMatchObject({
+      mode: "reencode", input_paths: ["b.mp4", "a.mp4", "c.mp4"],
+    });
+    const removes = Array.from(document.querySelectorAll<HTMLButtonElement>("ol button")).filter(b => b.textContent?.trim() === "Remove");
+    removes[2].click();
+    flushSync();
+    expect(document.body.textContent).toContain("Lossless Safe");
+    action("Clear").click();
+    flushSync();
+    expect(action("Merge Clips").disabled).toBe(true);
+    await unmount(comp);
+  });
+
   it("probes a file from Browse, splits selected chapters and opens the resulting files", async () => {
     const pickFile = vi.fn().mockResolvedValue(media.path);
     const openLocalPath = vi.fn(), revealInFolder = vi.fn();
@@ -308,7 +404,16 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     await vi.waitFor(() => expect(drop).toBeTypeOf("function"));
     drop({ type: "drop", paths: [media.path] });
     await vi.waitFor(() => expect(studioStore.probeInfo?.path).toBe(media.path));
+    await vi.waitFor(() => expect(document.querySelector("main h1")?.textContent).toContain("FFmpeg Studio"));
     expect(invoke).toHaveBeenCalledWith("probe_media_file", { path: media.path });
+    drop({ type: "drop", paths: ["a.mp4", "b.mkv"] });
+    await vi.waitFor(() => expect(studioStore.mergeClips).toHaveLength(2));
+    expect(studioStore.activeTab).toBe("merge");
+    drop({ type: "drop", paths: ["c.mov"] });
+    await vi.waitFor(() => expect(studioStore.mergeClips).toHaveLength(3));
+    drop({ type: "drop", paths: ["tr.ASS"] });
+    await vi.waitFor(() => expect(studioStore.activeTab).toBe("subtitles"));
+    expect(studioStore.subtitlePath).toBe("tr.ASS");
     expect(invoke.mock.calls.some(([cmd]) => cmd === "import_queue_drop")).toBe(false);
     expect(uiStore.activePage).toBe("studio");
     await unmount(comp);
@@ -1210,7 +1315,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
       isRuntimeAvailable: () => true,
     });
 
-    uiStore.sendToPlayer("https://www.youtube.com/watch?v=aqz-KE-bpKQ", true);
+    uiStore.sendToPlayer("https://www.youtube.com/watch?v=aqz-KE-bpKQ", true, 19.5);
 
     const target = document.createElement("div");
     document.body.appendChild(target);
@@ -1233,6 +1338,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     expect(launchPayloads[0]).toMatchObject({
       target: "https://cdn.example/video_av1.mp4",
       audioUrl: "https://cdn.example/audio_aac.m4a",
+      startSeconds: 19.5,
       isDirectStream: true,
       windowTitle: "Split DASH 4K",
     });

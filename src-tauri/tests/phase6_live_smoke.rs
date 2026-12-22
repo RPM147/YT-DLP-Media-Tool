@@ -780,6 +780,7 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
             None,
             false,
             None,
+            None,
         )
         .await
         .expect("live YouTube ffplay launch succeeds");
@@ -898,6 +899,7 @@ async fn phase6_live_player_ffplay_cookies_lock_retry_and_os_hooks() {
             Some("Phase 6 Live ffplay Smoke"),
             None,
             true,
+            None,
             None,
         )
         .await

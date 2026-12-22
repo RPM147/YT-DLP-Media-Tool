@@ -6,6 +6,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Studio now supports timeline trimming, animated GIF/WebP and frame export, audio normalization, subtitle tracks and ordered multi-file merging.
+- ffplay accepts a start time for single and split streams. Settings now support routing rules and portable JSON backup commands that preserve local credentials and folders.
 - Studio backend and typed IPC for trimming, GIF/WebP export, snapshots, audio extraction with optional loudness normalization, subtitles and clip concatenation.
 - The output opener accepts GIF, WebP, PNG and JPEG files.
 

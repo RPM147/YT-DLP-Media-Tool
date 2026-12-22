@@ -2,7 +2,7 @@ pub mod db;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,9 @@ use crate::ytdlp::models::{
 };
 
 pub const DOWNLOAD_ARCHIVE_FILENAME: &str = "download-archive.txt";
+pub const MAX_ROUTING_RULES: usize = 50;
+pub const SETTINGS_BUNDLE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SETTINGS_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_CUSTOM_PRESETS: usize = 50;
 pub const MAX_CUSTOM_PROMPT_RECIPES: usize = 30;
 pub const SETTINGS_FILENAME: &str = "settings.json";
@@ -89,6 +92,105 @@ impl LlmPromptRecipe {
             .trim_end()
             .to_owned();
         !self.name.is_empty() && !self.prompt.is_empty() && ids.insert(self.id.clone())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoRoutingRule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_duration_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+}
+
+impl Default for AutoRoutingRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            enabled: true,
+            host_pattern: None,
+            channel_contains: None,
+            min_duration_secs: None,
+            max_duration_secs: None,
+            preset_id: None,
+            output_dir: None,
+        }
+    }
+}
+
+// Inspect raw separators before path normalization, including mixed Win32 device prefixes.
+fn safe_absolute_path(raw: &str) -> Option<&str> {
+    let path = raw.trim();
+    let rest = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        [b'/' | b'\\', b'/' | b'\\', b'.' | b'?', b'/' | b'\\', ..] => return None,
+        _ => path,
+    };
+    (!raw.contains(char::is_control)
+        && !rest.contains(':')
+        && !rest.split(['/', '\\']).any(|part| part.trim_end() == "..")
+        && Path::new(path).is_absolute())
+    .then_some(path)
+}
+
+impl AutoRoutingRule {
+    pub fn sanitize(&mut self, ids: &mut HashSet<String>) -> bool {
+        if self.id.contains(char::is_control) || self.name.contains(char::is_control) {
+            return false;
+        }
+        self.id = self.id.trim().to_owned();
+        self.name = self
+            .name
+            .trim()
+            .chars()
+            .take(60)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        if self.id.is_empty() || self.id.chars().count() > 80 || self.name.is_empty() {
+            return false;
+        }
+        let clean = |value: &Option<String>, max: usize| {
+            value
+                .as_deref()
+                .filter(|s| !s.contains(char::is_control))
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().count() <= max)
+                .map(str::to_owned)
+        };
+        self.host_pattern = clean(&self.host_pattern, 240);
+        self.channel_contains = clean(&self.channel_contains, 120);
+        self.preset_id = clean(&self.preset_id, 80);
+        self.output_dir = self
+            .output_dir
+            .as_deref()
+            .and_then(safe_absolute_path)
+            .map(str::to_owned);
+        if matches!((self.min_duration_secs, self.max_duration_secs), (Some(min), Some(max)) if min > max)
+        {
+            return false;
+        }
+        self.min_duration_secs = self.min_duration_secs.map(|s| s.min(604_800));
+        self.max_duration_secs = self.max_duration_secs.map(|s| s.min(604_800));
+        (self.host_pattern.is_some()
+            || self.channel_contains.is_some()
+            || self.min_duration_secs.is_some()
+            || self.max_duration_secs.is_some())
+            && (self.preset_id.is_some() || self.output_dir.is_some())
+            && ids.insert(self.id.clone())
     }
 }
 
@@ -362,6 +464,8 @@ pub struct AppSettings {
     pub download_presets: Vec<DownloadPreset>,
     #[serde(default)]
     pub llm_prompt_recipes: Vec<LlmPromptRecipe>,
+    #[serde(default)]
+    pub routing_rules: Vec<AutoRoutingRule>,
     pub use_download_archive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_archive_path: Option<String>,
@@ -390,6 +494,7 @@ impl Default for AppSettings {
         Self {
             download_presets: Vec::new(),
             llm_prompt_recipes: Vec::new(),
+            routing_rules: Vec::new(),
             use_download_archive: false,
             download_archive_path: None,
             prevent_sleep_while_active: true,
@@ -450,6 +555,9 @@ impl AppSettings {
         self.llm_prompt_recipes.retain_mut(|r| {
             recipe_ids.len() < MAX_CUSTOM_PROMPT_RECIPES && r.sanitize(&mut recipe_ids)
         });
+        let mut rule_ids = HashSet::new();
+        self.routing_rules
+            .retain_mut(|r| rule_ids.len() < MAX_ROUTING_RULES && r.sanitize(&mut rule_ids));
         self.download_archive_path =
             validate_download_archive_path(self.download_archive_path.as_deref())
                 .unwrap_or_default();
@@ -564,6 +672,291 @@ impl AppSettings {
             })
             .collect()
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsImportMode {
+    Merge,
+    Replace,
+}
+
+/// Explicit allowlist. Adding an AppSettings field never adds it to backups.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PortableSettings {
+    pub default_quality: String,
+    pub default_format: String,
+    pub default_audio_quality: String,
+    pub subtitle_include_auto: bool,
+    pub subtitle_embed: bool,
+    pub subtitle_format: Option<String>,
+    pub clipboard_watcher_enabled: bool,
+    pub embed_subtitles: bool,
+    pub embed_thumbnail: bool,
+    pub embed_metadata: bool,
+    pub write_description: bool,
+    pub max_history: u32,
+    pub theme_accent: String,
+    pub concurrent_fragments: u32,
+    pub transcript_languages: String,
+    pub transcript_output_format: String,
+    pub transcript_timestamps: bool,
+    pub transcript_metadata_only: bool,
+    pub transcript_auto_fallback: bool,
+    pub transcript_manual_only: bool,
+    pub transcript_keep_cues: bool,
+    pub transcript_retries: u32,
+    pub transcript_retry_delay: f64,
+    pub transcript_progress_interval: u32,
+    pub transcript_delay: f64,
+    pub download_presets: Vec<DownloadPreset>,
+    pub llm_prompt_recipes: Vec<LlmPromptRecipe>,
+    pub routing_rules: Vec<AutoRoutingRule>,
+    pub use_download_archive: bool,
+    pub prevent_sleep_while_active: bool,
+    pub output_template: String,
+    pub rate_limit: Option<String>,
+    pub embed_chapters: bool,
+    pub sponsorblock_mode: SponsorBlockMode,
+    pub sponsorblock_categories: Vec<String>,
+    pub theme_mode: ThemeMode,
+    pub language: AppLanguage,
+    pub max_concurrent_downloads: u32,
+    pub minimize_to_tray: bool,
+    pub notify_on_complete: bool,
+}
+
+impl Default for PortableSettings {
+    fn default() -> Self {
+        Self::from(AppSettings::default())
+    }
+}
+
+impl From<AppSettings> for PortableSettings {
+    fn from(settings: AppSettings) -> Self {
+        Self {
+            default_quality: settings.default_quality,
+            default_format: settings.default_format,
+            default_audio_quality: settings.default_audio_quality,
+            subtitle_include_auto: settings.subtitle_include_auto,
+            subtitle_embed: settings.subtitle_embed,
+            subtitle_format: settings.subtitle_format,
+            clipboard_watcher_enabled: settings.clipboard_watcher_enabled,
+            embed_subtitles: settings.embed_subtitles,
+            embed_thumbnail: settings.embed_thumbnail,
+            embed_metadata: settings.embed_metadata,
+            write_description: settings.write_description,
+            max_history: settings.max_history,
+            theme_accent: settings.theme_accent,
+            concurrent_fragments: settings.concurrent_fragments,
+            transcript_languages: settings.transcript_languages,
+            transcript_output_format: settings.transcript_output_format,
+            transcript_timestamps: settings.transcript_timestamps,
+            transcript_metadata_only: settings.transcript_metadata_only,
+            transcript_auto_fallback: settings.transcript_auto_fallback,
+            transcript_manual_only: settings.transcript_manual_only,
+            transcript_keep_cues: settings.transcript_keep_cues,
+            transcript_retries: settings.transcript_retries,
+            transcript_retry_delay: settings.transcript_retry_delay,
+            transcript_progress_interval: settings.transcript_progress_interval,
+            transcript_delay: settings.transcript_delay,
+            download_presets: settings.download_presets,
+            llm_prompt_recipes: settings.llm_prompt_recipes,
+            routing_rules: settings.routing_rules,
+            use_download_archive: settings.use_download_archive,
+            prevent_sleep_while_active: settings.prevent_sleep_while_active,
+            output_template: settings.output_template,
+            rate_limit: settings.rate_limit,
+            embed_chapters: settings.embed_chapters,
+            sponsorblock_mode: settings.sponsorblock_mode,
+            sponsorblock_categories: settings.sponsorblock_categories,
+            theme_mode: settings.theme_mode,
+            language: settings.language,
+            max_concurrent_downloads: settings.max_concurrent_downloads,
+            minimize_to_tray: settings.minimize_to_tray,
+            notify_on_complete: settings.notify_on_complete,
+        }
+    }
+}
+
+impl From<PortableSettings> for AppSettings {
+    fn from(portable: PortableSettings) -> Self {
+        Self {
+            default_quality: portable.default_quality,
+            default_format: portable.default_format,
+            default_audio_quality: portable.default_audio_quality,
+            subtitle_include_auto: portable.subtitle_include_auto,
+            subtitle_embed: portable.subtitle_embed,
+            subtitle_format: portable.subtitle_format,
+            clipboard_watcher_enabled: portable.clipboard_watcher_enabled,
+            embed_subtitles: portable.embed_subtitles,
+            embed_thumbnail: portable.embed_thumbnail,
+            embed_metadata: portable.embed_metadata,
+            write_description: portable.write_description,
+            max_history: portable.max_history,
+            theme_accent: portable.theme_accent,
+            concurrent_fragments: portable.concurrent_fragments,
+            transcript_languages: portable.transcript_languages,
+            transcript_output_format: portable.transcript_output_format,
+            transcript_timestamps: portable.transcript_timestamps,
+            transcript_metadata_only: portable.transcript_metadata_only,
+            transcript_auto_fallback: portable.transcript_auto_fallback,
+            transcript_manual_only: portable.transcript_manual_only,
+            transcript_keep_cues: portable.transcript_keep_cues,
+            transcript_retries: portable.transcript_retries,
+            transcript_retry_delay: portable.transcript_retry_delay,
+            transcript_progress_interval: portable.transcript_progress_interval,
+            transcript_delay: portable.transcript_delay,
+            download_presets: portable.download_presets,
+            llm_prompt_recipes: portable.llm_prompt_recipes,
+            routing_rules: portable.routing_rules,
+            use_download_archive: portable.use_download_archive,
+            prevent_sleep_while_active: portable.prevent_sleep_while_active,
+            output_template: portable.output_template,
+            rate_limit: portable.rate_limit,
+            embed_chapters: portable.embed_chapters,
+            sponsorblock_mode: portable.sponsorblock_mode,
+            sponsorblock_categories: portable.sponsorblock_categories,
+            theme_mode: portable.theme_mode,
+            language: portable.language,
+            max_concurrent_downloads: portable.max_concurrent_downloads,
+            minimize_to_tray: portable.minimize_to_tray,
+            notify_on_complete: portable.notify_on_complete,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SettingsBundle {
+    pub schema_version: u32,
+    pub exported_at: String,
+    pub app_version: String,
+    pub settings: PortableSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SettingsBundleSummary {
+    pub path: String,
+    pub preset_count: usize,
+    pub recipe_count: usize,
+    pub routing_rule_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SettingsBundleImportResult {
+    pub settings: AppSettings,
+    pub mode: SettingsImportMode,
+    pub presets_imported: usize,
+    pub recipes_imported: usize,
+    pub routing_rules_imported: usize,
+}
+
+pub fn validate_settings_bundle_path(raw: &str) -> AppResult<PathBuf> {
+    safe_absolute_path(raw)
+        .map(PathBuf::from)
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .ok_or_else(|| AppError::Validation("Expected a safe absolute .json backup path".into()))
+}
+
+fn bundle_path(path: &Path) -> AppResult<PathBuf> {
+    validate_settings_bundle_path(
+        path.to_str()
+            .ok_or_else(|| AppError::Validation("Invalid backup path".into()))?,
+    )
+}
+
+fn check_bundle_size(bytes: u64) -> AppResult<()> {
+    if bytes > MAX_SETTINGS_BUNDLE_BYTES {
+        return Err(AppError::Validation("Settings backup exceeds 2 MiB".into()));
+    }
+    Ok(())
+}
+
+pub fn export_settings_bundle_to_path(
+    path: &Path,
+    settings: &AppSettings,
+) -> AppResult<SettingsBundleSummary> {
+    let path = bundle_path(path)?;
+    let mut clean = settings.clone();
+    clean.sanitize();
+    let bundle = SettingsBundle {
+        schema_version: SETTINGS_BUNDLE_SCHEMA_VERSION,
+        exported_at: chrono::Utc::now().to_rfc3339(),
+        app_version: env!("CARGO_PKG_VERSION").into(),
+        settings: clean.into(),
+    };
+    let bytes = serde_json::to_vec_pretty(&bundle)?;
+    check_bundle_size(bytes.len() as u64)?;
+    atomic_write_bytes(&path, &bytes)?;
+    Ok(SettingsBundleSummary {
+        path: path.to_string_lossy().into_owned(),
+        preset_count: bundle.settings.download_presets.len(),
+        recipe_count: bundle.settings.llm_prompt_recipes.len(),
+        routing_rule_count: bundle.settings.routing_rules.len(),
+    })
+}
+
+pub fn import_settings_bundle_from_path(
+    path: &Path,
+    current: &AppSettings,
+    mode: SettingsImportMode,
+) -> AppResult<SettingsBundleImportResult> {
+    let file = File::open(bundle_path(path)?)?;
+    check_bundle_size(file.metadata()?.len())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BUNDLE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    check_bundle_size(bytes.len() as u64)?;
+    let bundle: SettingsBundle =
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+    if bundle.schema_version != SETTINGS_BUNDLE_SCHEMA_VERSION {
+        return Err(AppError::Validation(
+            "Unsupported settings backup version".into(),
+        ));
+    }
+
+    // Sanitize existing entries first. AppSettings keeps the first valid occurrence
+    // of each ID, so appending before the final pass also enforces all three caps.
+    let (mut settings, before) = match mode {
+        SettingsImportMode::Replace => (AppSettings::from(bundle.settings), (0, 0, 0)),
+        SettingsImportMode::Merge => {
+            let mut merged = current.clone();
+            merged.sanitize();
+            let counts = (
+                merged.download_presets.len(),
+                merged.llm_prompt_recipes.len(),
+                merged.routing_rules.len(),
+            );
+            merged
+                .download_presets
+                .extend(bundle.settings.download_presets);
+            merged
+                .llm_prompt_recipes
+                .extend(bundle.settings.llm_prompt_recipes);
+            merged.routing_rules.extend(bundle.settings.routing_rules);
+            (merged, counts)
+        }
+    };
+    settings.sanitize();
+    // Machine-local values always come from the caller, even for replace.
+    settings.cookie_source = current.cookie_source.clone();
+    settings.proxy_url = current.proxy_url.clone();
+    settings.custom_tool_paths = current.custom_tool_paths.clone();
+    settings.download_path = current.download_path.clone();
+    settings.transcript_output_path = current.transcript_output_path.clone();
+    settings.download_archive_path = current.download_archive_path.clone();
+    Ok(SettingsBundleImportResult {
+        presets_imported: settings.download_presets.len() - before.0,
+        recipes_imported: settings.llm_prompt_recipes.len() - before.1,
+        routing_rules_imported: settings.routing_rules.len() - before.2,
+        settings,
+        mode,
+    })
 }
 
 fn is_valid_hex_color(value: &str) -> bool {
@@ -791,6 +1184,236 @@ pub fn load_or_init_settings(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn rule(id: &str) -> AutoRoutingRule {
+        AutoRoutingRule {
+            id: id.into(),
+            name: " demo ".into(),
+            host_pattern: Some(" example.org ".into()),
+            preset_id: Some(" preset ".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn routing_filters_invalid_rules_and_caps_unique_ids() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        let mut valid: AutoRoutingRule = serde_json::from_str(
+            r#"{"id":" a ","name":"Demo","min_duration_secs":2,"max_duration_secs":800000}"#,
+        )
+        .unwrap();
+        assert!(valid.enabled);
+        valid.output_dir = Some(default_home_dir().to_string_lossy().into_owned());
+        valid.name = "Ü".repeat(80);
+        valid.channel_contains = Some(" Test ".into());
+        settings.routing_rules = vec![
+            AutoRoutingRule {
+                min_duration_secs: Some(5),
+                max_duration_secs: Some(4),
+                ..rule("a")
+            },
+            AutoRoutingRule {
+                host_pattern: None,
+                ..rule("a")
+            },
+            AutoRoutingRule {
+                preset_id: None,
+                ..rule("a")
+            },
+            AutoRoutingRule {
+                name: "\tx".into(),
+                ..rule("a")
+            },
+            rule("a\n"),
+            rule(&"a".repeat(81)),
+            valid,
+            rule("a"),
+        ];
+        settings
+            .routing_rules
+            .extend((0..60).map(|i| rule(&i.to_string())));
+        settings.sanitize();
+        assert_eq!(settings.routing_rules.len(), 50);
+        let first = &settings.routing_rules[0];
+        assert_eq!(first.id, "a");
+        assert_eq!(first.name.chars().count(), 60);
+        assert_eq!(first.max_duration_secs, Some(604800));
+        assert_eq!(first.channel_contains.as_deref(), Some("Test"));
+        assert_eq!(settings.routing_rules[49].id, "48");
+        assert_eq!(
+            settings.routing_rules[1].host_pattern.as_deref(),
+            Some("example.org")
+        );
+        assert_eq!(
+            settings.routing_rules[1].preset_id.as_deref(),
+            Some("preset")
+        );
+    }
+
+    #[test]
+    fn routing_and_backups_reject_unsafe_paths() {
+        for raw in [
+            "",
+            "relative.json",
+            "C:/a/../b.json",
+            "C:/a\\..\\b.json",
+            "C:/a:stream.json",
+            "C:/a\nb.json",
+            r"\\.\C:\x.json",
+            r"\\?\C:\x.json",
+            "//./C:/x.json",
+            "//?/C:/x.json",
+            r"\/?\UNC\server\share\a.json",
+            r"/\./server/share/a.json",
+        ] {
+            assert!(validate_settings_bundle_path(raw).is_err(), "{raw}");
+            let mut r = rule("r");
+            r.output_dir = Some(raw.into());
+            assert!(r.sanitize(&mut HashSet::new()));
+            assert!(r.output_dir.is_none(), "{raw}");
+            r.preset_id = None;
+            assert!(!r.sanitize(&mut HashSet::new()));
+        }
+    }
+
+    fn preferences(ids: &[&str]) -> AppSettings {
+        AppSettings {
+            download_presets: ids
+                .iter()
+                .map(|id| DownloadPreset {
+                    id: id.to_string(),
+                    name: "Demo".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            llm_prompt_recipes: ids
+                .iter()
+                .map(|id| LlmPromptRecipe {
+                    id: id.to_string(),
+                    name: "Demo".into(),
+                    prompt: "Summarize".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            routing_rules: ids.iter().map(|id| rule(id)).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn private_fields_never_cross_the_bundle_boundary_and_counts_are_exact() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("test.JSON");
+        let mut current = preferences(&["keep", "common"]);
+        current.cookie_source = CookieSource::File {
+            path: "private-cookie".into(),
+        };
+        current.proxy_url = Some("http://private-proxy:9999".into());
+        current
+            .custom_tool_paths
+            .insert(ToolKind::Ffmpeg, "private-tool".into());
+        current.download_path = "private-download".into();
+        current.transcript_output_path = "private-transcripts".into();
+        current.download_archive_path = Some("private-archive.txt".into());
+        current.sanitize();
+        let summary = export_settings_bundle_to_path(&path, &current).unwrap();
+        assert_eq!(
+            (
+                summary.preset_count,
+                summary.recipe_count,
+                summary.routing_rule_count
+            ),
+            (2, 2, 2)
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        for field in [
+            "cookie_source",
+            "proxy_url",
+            "custom_tool_paths",
+            "download_path",
+            "transcript_output_path",
+            "download_archive_path",
+            "private-",
+        ] {
+            assert!(!text.contains(field), "{field}");
+        }
+        let mut incoming = preferences(&["common", " new ", "new", ""]);
+        incoming.max_history = 213;
+        incoming.routing_rules[0].name = "Changed".into();
+        let mut bundle: Value = serde_json::from_str(&text).unwrap();
+        // Even a hand-crafted bundle cannot replace local fields.
+        bundle["settings"] = serde_json::to_value(&incoming).unwrap();
+        fs::write(&path, format!("\u{feff}{bundle}")).unwrap();
+        for (mode, count) in [
+            (SettingsImportMode::Merge, 1),
+            (SettingsImportMode::Replace, 2),
+        ] {
+            let result = import_settings_bundle_from_path(&path, &current, mode).unwrap();
+            assert_eq!(
+                (
+                    result.presets_imported,
+                    result.recipes_imported,
+                    result.routing_rules_imported
+                ),
+                (count, count, count)
+            );
+            let mut expected = current.clone();
+            if mode == SettingsImportMode::Merge {
+                let mut extra = preferences(&["new"]);
+                expected
+                    .download_presets
+                    .append(&mut extra.download_presets);
+                expected
+                    .llm_prompt_recipes
+                    .append(&mut extra.llm_prompt_recipes);
+                expected.routing_rules.append(&mut extra.routing_rules);
+            } else {
+                expected.max_history = incoming.max_history;
+                expected.download_presets = incoming.download_presets.clone();
+                expected.llm_prompt_recipes = incoming.llm_prompt_recipes.clone();
+                expected.routing_rules = incoming.routing_rules.clone();
+            }
+            expected.sanitize();
+            assert_eq!(result.settings, expected);
+        }
+        let ids: Vec<_> = (0..50).map(|i| i.to_string()).collect();
+        let full = preferences(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        let capped =
+            import_settings_bundle_from_path(&path, &full, SettingsImportMode::Merge).unwrap();
+        assert_eq!(
+            (
+                capped.presets_imported,
+                capped.recipes_imported,
+                capped.routing_rules_imported
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_or_oversized_settings_bundles() {
+        let dir = tempdir().unwrap();
+        let settings = AppSettings::default();
+        let path = dir.path().join("test.json");
+        let import =
+            |p: &Path| import_settings_bundle_from_path(p, &settings, SettingsImportMode::Replace);
+        for bad in ["bad.txt", "../test.json", "bad:stream.json"] {
+            assert!(matches!(
+                import(&dir.path().join(bad)),
+                Err(AppError::Validation(_))
+            ));
+        }
+        export_settings_bundle_to_path(&path, &settings).unwrap();
+        let mut bundle: SettingsBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        bundle.schema_version += 1;
+        fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
+        assert!(matches!(import(&path), Err(AppError::Validation(_))));
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_SETTINGS_BUNDLE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(import(&path), Err(AppError::Validation(_))));
+    }
 
     #[test]
     fn prompt_recipes_upgrade_validate_and_persist() {
