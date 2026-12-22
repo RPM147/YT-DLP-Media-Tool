@@ -4,13 +4,16 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-22
+
 ### Added
 
-- Click transcript timestamps to seek in the player or ffplay. Mark A/B points to download a clip or trim a matching local file in Studio.
-- Studio adds timeline trimming, GIF/WebP and still-frame export, audio extraction and normalization, subtitle tracks and ordered merging. Open exported images directly.
-- Ordered routing rules apply presets and folders by site, channel, title or duration. Undo a match in Download, or use site rules when adding links from the clipboard or queue.
-- Press Ctrl+K to search pages, Studio tools, quick actions, presets, recent downloads and loaded transcripts.
-- Export portable settings to JSON or import them by merging or replacing. Credentials, custom tool paths and local folders stay on this computer.
+- **FFmpeg Studio v2** lets you trim local files on a timeline, export animated GIFs or WebP files, and save a frame as a PNG or JPG snapshot. Open exported images directly from Studio.
+- Extract audio with optional two-pass EBU R128 loudness normalization. Add switchable subtitles (softsub), burn them into the video (hardsub), or merge up to 50 clips in playback order.
+- Click a transcript timestamp to start playback there in HTML5 or `ffplay`. Mark A and B to download just that clip or trim a matching local file in Studio.
+- Apply a preset or output folder automatically by site, channel, title or duration. The first matching rule wins. Undo it in **Download** with one click. Site rules also apply to single links added from the clipboard or the Queue page.
+- Press `Ctrl+K` to open the **Command Palette**. Find pages, Studio tools, quick actions, presets, recent downloads and loaded transcripts.
+- Back up portable settings to JSON. Merge new presets, prompt recipes and rules or replace portable settings. Cookies, proxy credentials, custom tool paths and local folders stay on your computer.
 
 ## [3.4.2] - 2026-12-19
 
@@ -109,7 +112,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.2...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.0...HEAD
+[3.5.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.2...v3.5.0
 [3.4.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.1...v3.4.2
 [3.4.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.0...v3.4.1
 [3.4.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.3.0...v3.4.0

@@ -1,14 +1,14 @@
-# RPM's Media Tool v3.4
+# RPM's Media Tool v3.5
 
 [English](README.md) | **Türkçe**
 
-Windows x64 üzerinde video ve ses indirin, toplu işleri zamanlayın, bölümlere göre görsel olarak kırpın, FFmpeg Stüdyosuyla yerel medyayı düzenleyin, yayınları önizleyin ve içinde arama yapabileceğiniz transkript arşivleri oluşturun. 3.4.2 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
+Windows x64’te video ve ses indirin, indirmeleri kurallarla klasörlere ayırın ve toplu işleri zamanlayın. Transkript arşivinizde aradığınız bölümü bulun, o noktadan oynatın veya klibi FFmpeg Stüdyosunda düzenleyin. 3.5.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
 Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde](CHANGELOG.md) bulabilirsiniz.
 
 ## Windows kurulumu
 
-1. [v3.4.2 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.4.2) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.4.2/RPMs-Media-Tool_3.4.2_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.4.2/RPMs-Media-Tool_3.4.2_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+1. [v3.5.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.5.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.0/RPMs-Media-Tool_3.5.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.0/RPMs-Media-Tool_3.5.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
 2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
 3. **Ayarlar → Araçlar & Güncelleme** bölümünden araç yollarını ve sürümlerini kontrol edin. Uygulamanın sürümünü GitHub'daki son sürümle karşılaştırmak için **Güncellemeleri Denetle** düğmesine tıklayın. Yönetilen `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesini kullanın.
 4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
@@ -16,7 +16,7 @@ Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde
 Kurulum paketi dijital imza taşımaz. İndirme klasöründe aşağıdaki PowerShell komutunu çalıştırın ve sonucu özet dosyasındaki ilk değerle karşılaştırın. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.4.2_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.5.0_x64-setup.exe
 ```
 
 ### Araçların seçim sırası
@@ -34,15 +34,15 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 
 | Sayfa | İşlevler |
 | --- | --- |
-| İndir | Medya bilgilerini inceleyin, oynatma listelerini süzün ve öğe veya aralık seçin. Çift tutamaçlı görsel zaman çizelgesiyle veya bölüm etiketlerine tıklayarak klip aralığı belirleyin. MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus veya M4A kaydedin. Kaliteyi, bit hızını, eşzamanlı parça sayısını ve kırpma aralığını ayarlayın. Özel dosya adı şablonu belirleyin, indirme hızını sınırlayın veya HTTP ya da SOCKS vekil sunucusu kullanın. Bölümleri, desteklenen altyazıları, üst verileri ve kapak görsellerini gömün. Açıklamayı kaydedin. Seçtiğiniz SponsorBlock kategorilerindeki kısımları işaretleyin veya çıkarın. Hızı ve kalan süreyi izleyin, iptal edin veya tamamlanan dosyaları doğrudan Stüdyoda açın. |
+| İndir | Medya bilgilerini inceleyin, oynatma listelerini süzün ve öğe veya aralık seçin. Kurallarla ön ayarı ve hedef klasörü otomatik seçin. Uygulanan kuralı tek tıkla geri alın. Zaman çizelgesinde veya bölüm etiketleriyle klip aralığını belirleyin. MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus veya M4A biçiminde kaydedin. Kaliteyi, bit hızını, eşzamanlı parça sayısını ve dosya adı şablonunu ayarlayın. İndirme hızını sınırlayın veya HTTP ya da SOCKS vekil sunucusu kullanın. Bölümleri, desteklenen altyazıları, üst verileri ve kapak görsellerini gömün. Açıklamayı kaydedin. SponsorBlock kategorilerine göre bölümleri işaretleyin veya çıkarın. Hızı ve kalan süreyi izleyin, indirmeyi iptal edin veya tamamlanan dosyaları Stüdyoda açın. |
 | Ön ayarlar ve akışlar | 1080p MP4, MP3 podcast veya altyazılı MKV için hazır ön ayarlardan birini seçin. Kendi ayarlarınızı da kaydedebilirsiniz. **Akış ve kodek seçimi** bölümünde video kodeğine ve ses diline göre filtreleyin. HDR bilgisini ve tahmini dosya boyutlarını karşılaştırıp görüntü ve ses akışlarını seçin. |
 | İndirme arşivi | **Arşivdeki videoları atla** seçeneğini açtığınızda `yt-dlp`, indirdiği videoların kimliklerini bir metin dosyasına kaydeder ve dosyada kayıtlı videoları atlar (`--download-archive`). Ayarlar bölümünden dosyayı seçebilir ve kayıt sayısını görebilirsiniz. |
 | Kuyruk | Bağlantıları topluca yapıştırın, sürükleyip bırakın veya metin dosyasından alın. Kuyrukta bekleyen veya indirilmekte olan bir bağlantıyı eklediğinizde uyarı alırsınız. Toplu içe aktarmada yinelenen bağlantılar otomatik olarak atlanır. Her öğenin hedef klasörünü, biçimini ve seçeneklerini görün. Bekleyen işleri tek tek duraklatıp sürdürün. İşleri sıralayın, iptal edin, yeniden deneyin veya temizleyin. Bekleyen ve başarısız olanlar dahil tamamlanmamış işlerin bağlantılarını yeniden içe aktarabileceğiniz bir `.txt` dosyasına kaydedin. |
 | Arama | YouTube'da arayın ve sonuçları İndir, Kuyruk veya Oynatıcı sayfasına gönderin. |
-| Transkriptler | Video, oynatma listesi ve kanalları ayrı bir kuyrukta sırayla arşivleyin. Dil önceliği belirleyin, elle hazırlanmış altyazıları veya gerekirse otomatik altyazıları kullanın. Zaman damgalarını ve altyazı satırlarını koruyup TXT, Markdown veya iki biçimi birlikte kaydedin. Önizlemeleri hazır ya da özel LLM istem tarifleriyle kopyalayın ve arşivleri tek bir Markdown dosyasında birleştirin. |
-| Stüdyo | Yerel video ve ses dosyalarını `ffprobe` ile inceleyin. Gömülü bölümleri yeniden kodlamadan (`-c copy`) başlık ve parça üst verisiyle ayırın ya da videoları hedef MB boyutuna (Discord 10 MB, WhatsApp 16 MB, E-posta 25 MB, Telegram 50 MB veya özel boyut) iki geçişli `libx264` veya algılanan NVENC/QSV/AMF kodlayıcılarıyla sıkıştırın. |
-| Oynatıcı | Uyumlu akışları HTML5 ile önizleyin veya `ffplay` ile açın. DASH ses ve görüntü akışları ayrıysa `ffmpeg` bunları birleştirip `ffplay`'e iletir. Her iki harici oynatma yönteminde de uygulama, yalnızca `Cookie`, `Referer` ve `User-Agent` HTTP başlıklarını `yt-dlp` çıktısından alır, doğrular ve komut kabuğu kullanmadan aktarır. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
-| Geçmiş | Başlık, bağlantı veya uzantıyla arayın. Dosyayı açın, klasörde gösterin, yerel medyayı Stüdyoya gönderin, yerel olarak oynatın, bağlantıyı kopyalayın veya yeniden kuyruğa ekleyin. |
+| Transkriptler | Video, oynatma listesi ve kanalları ayrı bir kuyrukta sırayla arşivleyin. Dil önceliğini belirleyin ve gerekirse otomatik altyazıları kullanın. Altyazı satırlarını ve zaman damgalarını TXT, Markdown veya her iki biçimde kaydedin. Oynatmak için zaman damgasına tıklayın. Klip seçmek için A ve B noktalarını işaretleyin. Metni hazır veya özel LLM istemleriyle kopyalayın ve arşivleri tek bir Markdown dosyasında birleştirin. |
+| Stüdyo | Yerel dosyaları `ffprobe` ile inceleyin. Klipleri kırpın, GIF veya WebP animasyonları oluşturun ve tek kare kaydedin. Sesi çıkarın, ses seviyesini normalleştirin, altyazı ekleyin veya klipleri istediğiniz sırayla birleştirin. Bölümleri kayıpsız ayırın (`-c copy`) ya da hedef dosya boyutuna ulaşmak için videoyu iki geçişli `libx264` veya NVENC/QSV/AMF ile sıkıştırın. |
+| Oynatıcı | Uyumlu akışları HTML5 veya `ffplay` ile önizleyin. Oynatmayı transkriptte seçtiğiniz noktadan başlatın. DASH ses ve görüntü akışları ayrıysa `ffmpeg` her ikisini de seçilen zamandan itibaren birleştirip `ffplay` aracına iletir. Harici oynatmada uygulama yalnızca `Cookie`, `Referer` ve `User-Agent` HTTP başlıklarını `yt-dlp` çıktısından alır, doğrular ve komut kabuğu kullanmadan aktarır. Bağlantıyı doğrudan kuyruğa ekleyebilirsiniz. |
+| Geçmiş | Başlığa, bağlantıya veya uzantıya göre arayın. Dosyaları açın, klasörde gösterin, oynatın veya Stüdyoya gönderin. Bağlantıları kopyalayın veya yeniden kuyruğa ekleyin. `Ctrl+K` ile son indirmelere ulaşın. Transkriptten klip keserken Stüdyo, indirme geçmişindeki eşleşen yerel dosyayı açar. |
 | Günlükler | Canlı kayıtları metin, kaynak ve seviyeye göre süzün. Eski kayıtları görüntüleyin, otomatik kaydırmayı açın ve günlükleri kopyalayın. |
 
 **Kuyruk ayarları** aynı anda 1–4 indirme çalıştırmanıza izin verir (varsayılan 2). Yerel saatle `HH:mm` veya `YYYY-MM-DD HH:mm` biçiminde başlangıç planlayın. Başlangıç saatine kadar uygulamayı açık tutun.
@@ -51,27 +51,31 @@ Uygulama, indirdiği her EXE veya ZIP dosyasını yönetilen klasöre kurmadan �
 
 **Transkript seçenekleri** arasında aralık sınırları, yeniden deneme, gecikme, dosya yazmadan deneme, yalnızca üst veri alma, yeniden işleme, kaldığı yerden sürdürme ve eksik biçimleri onarma bulunur. İş geçmişini inceleyebilir, dosyaları önizleyebilir, içeriklerinde arama yapabilir ve raporları, Markdown dizinini veya JSON/CSV kataloglarını açabilirsiniz.
 
-**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Varsayılan olarak uygulama indirme, transkript ve FFmpeg Stüdyosu işlemleri sırasında veya kuyruğun başlama saatini beklerken Windows’un uyku moduna geçmesini önler. Ekran yine de kapanabilir.
+**Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Varsayılan olarak uygulama indirme, transkript ve FFmpeg Stüdyosu işlemleri sırasında veya kuyruğun başlama saatini beklerken Windows’un uyku moduna geçmesini önler. Ekran yine de kapanabilir. Uygulama içinde `Ctrl+K` ile **Komut paleti** açılır.
 
-Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Uygulama çerez kaynağı seçiminizi `settings.json` dosyasına kaydeder ve her açılışta geri yükler. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar.
+Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Uygulama çerez kaynağı seçiminizi `settings.json` dosyasına kaydeder ve her açılışta geri yükler. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar. **Ayarlar → Genel** bölümünden taşınabilir ayarlarınızı bir JSON dosyasına yedekleyebilirsiniz.
 
-### v3.4 ile gelen yenilikler
+### v3.5 ile gelen yenilikler
 
-#### Görsel bölüm ve zaman çizelgesi kırpıcısı
+#### FFmpeg Stüdyosu v2
 
-**İndir** sayfasında tekil bir videonun bilgileri çekildiğinde akış ve biçim seçeneklerinin üzerinde **Görsel Kırpıcı** açılır. Başlangıç ve bitiş tutamaçlarını sürükleyin, ok tuşlarını kullanın (`Shift` ile 10 saniyelik adımlar) veya bir bölümü seçmek için bölüm etiketine tıklayın (aralık seçmek için ikinci bölüme `Shift` basılı tutarak tıklayın). Tüm video seçiliyken başlangıç (`start_time`) ve bitiş (`end_time`) alanları boş kalır. Böylece videonun tamamı indirilirken `--download-sections` seçeneği kullanılmaz.
+Yerel bir dosyayı zaman çizelgesinde kırpın, GIF veya WebP animasyonu oluşturun ya da tek bir kareyi PNG veya JPG olarak kaydedin. Görüntüyü doğrudan Stüdyoda açabilirsiniz. Sesi çıkarırken isterseniz ses seviyesini iki geçişte EBU R128 standardına göre normalleştirin. Açılıp kapatılabilen bir altyazı parçası ekleyin (**Seçilebilir Altyazı**) veya altyazıyı görüntüye kalıcı olarak işleyin (**Videoya Göm**). En fazla 50 video klibini ya da ses dosyasını sürükleyip bırakın, oynatma sırasını belirleyin ve birleştirin.
 
-#### Kayıpsız bölüm bölücü (FFmpeg Stüdyosu)
+#### Transkriptte zaman damgaları ve A/B noktalarıyla klip seçimi
 
-**Stüdyo** sekmesinde bilgisayarınızdaki medya dosyalarını göz atarak, sayfaya sürükleyip bırakarak veya tamamlanan indirmeler ile **Geçmiş** satırlarındaki **Stüdyoda Aç** düğmesiyle açabilirsiniz. Stüdyo, `ffprobe` ile akışları ve gömülü bölümleri okur; seçtiğiniz bölümleri yeniden kodlamadan (`-c copy`) başlık ve parça numarası üst verileriyle güvenli dosya adlarına ayırır. Tüm alt süreçler temiz iptal için Windows Job Object altında çalıştırılır.
+Kaynak bağlantısı olan bir transkriptte zaman damgasına tıkladığınızda HTML5 oynatıcı seçtiğiniz ana gider. Harici oynatıcıda doğrudan açılan akışlar `ffplay -ss` ile o noktadan başlar. Klibin başlangıcını **A**, bitişini **B** ile işaretleyin. **Klibi indir** ile seçtiğiniz aralığı İndir sayfasına aktarın. **Stüdyoda kes** seçeneği, indirme geçmişinde eşleşen bir dosya bulursa onu açar. Bulamazsa dosyayı siz seçebilirsiniz.
 
-#### Hedef boyuta video sıkıştırıcı
+#### Akıllı yönlendirme kuralları ve tek tıkla geri alma
 
-**Stüdyo → Hedef Boyuta Sıkıştır** sekmesinde hazır hedeflerden (**10 MB · Discord**, **16 MB · WhatsApp**, **25 MB · E-posta**, **50 MB · Telegram**) birini seçin veya özel bir MB değeri girin. Canlı hesaplayıcı, %5 kapsayıcı payıyla tahmini video ve ses bit hızlarını gösterir ve hedef boyut video süresine göre çok küçükse uyarır. Varsayılan iki geçişli `libx264` modu hedef boyutu hassas biçimde tutturmayı önceler; algılanan `h264_nvenc`, `h264_qsv` ve `h264_amf` donanım kodlayıcıları tek geçişte daha hızlı sıkıştırma sunar ve GPU kodlaması başarısız olursa tek tıkla yazılım kodlayıcısına geçiş uyarısı verir.
+**Ayarlar → Gelişmiş** bölümünde kuralları önceliğe göre sıralayın. Eşleşen ilk kural ön ayarı, hedef klasörü veya her ikisini belirler. Panodan veya Kuyruk sayfasından tek bir bağlantı eklediğinizde de siteye göre yönlendirme kuralları uygulanır. Kanal, başlık ve süreye göre eşleştirme için video bilgileri gerekir. Önceki seçeneklerinize dönmek için İndir sayfasında **Geri al** düğmesine tıklayın.
 
-#### Transkriptler için LLM istem tarifleri
+#### Uygulama genelinde komut paleti
 
-**Transkriptler → Önizleme & Arama** bölümünde beş hazır istem tarifinden (**Temiz Transkript**, **Özet ve Yapılacaklar**, **Düzenli Ders Notları**, **Anki Bilgi Kartları (CSV)**, **Temel İddialar ve Eleştirel İnceleme**) birini seçin veya **İstem Tarifleri** panelinden 30 adede kadar kendi tarifinizi kaydedin. Her tarif zaman damgalarının kaldırılıp kaldırılmayacağını belirler ve panoya kopyalamadan önce tahmini token sayısını canlı olarak günceller.
+`Ctrl+K` ile bir sayfaya geçin, Stüdyo araçlarını açın, hızlı işlem başlatın veya ön ayar uygulayın. Son indirmelerde ve yüklü transkriptlerde başlığa göre arama yapın. Bir indirmeyi seçtiğinizde dosya bilgisayarınızda varsa ve biçimi destekleniyorsa Stüdyoda açılır. Aksi hâlde bağlantısı İndir sayfasında açılır.
+
+#### Taşınabilir JSON ayar yedeği
+
+**Ayarlar → Genel → Taşınabilir yedek** bölümünden kayıtlı ayarlarınızı dışa aktarın. Çerezler, vekil sunucu kimlik bilgileri, özel araç yolları ve yerel klasörler yedeğe dahil edilmez. Yeni ön ayarları, istem tariflerini ve kuralları eklemek için **İçe aktar ve birleştir** seçeneğini kullanın. **İçe aktar ve mevcut ayarları değiştir** seçeneği taşınabilir ayarlarınızı hemen yedektekilerle değiştirir. Her iki işlem de yerel ayarlarınızı korur ve kaydedilmemiş değişiklikleri siler. Yalnızca klasör belirleyen kurallar için bu bilgisayarda önceden kaydedilmiş bir hedef klasör gerekir.
 
 ## Veriler ve geçiş
 
@@ -148,6 +152,7 @@ Tüm fazlar tamamlandı. [Python v2.3 kaynak koduna](https://github.com/RPM147/Y
 | v3.2 | İndirme ön ayarları, akış seçimi, isteğe bağlı indirme arşivi, yinelenen bağlantıların denetimi, uyku modunu engelleme ve kuyruk sonunda tek seferlik işlemler | Tamamlandı |
 | v3.3 | İsteğe bağlı pano izleme, altyazı seçimi ve yalnızca altyazı indirme, LLM için kopyalama, transkriptleri tek bir Markdown dosyasında birleştirme, kurulum dosyasını uygulama içinden indirip SHA256 doğrulamasından sonra çalıştırma | Tamamlandı |
 | v3.4 | Görsel bölüm ve zaman çizelgesi kırpıcısı, FFmpeg Stüdyosu (kayıpsız bölüm bölücü ve iki geçişli yazılım / donanım kodlayıcılı hedef boyut sıkıştırıcısı), hazır ve özel LLM istem tarifleri, CI ve test güvenilirlik iyileştirmeleri | Tamamlandı |
+| v3.5 | FFmpeg Stüdyosu v2, transkriptte zaman damgasından oynatma ve A/B noktalarıyla klip seçimi, geri alınabilen otomatik yönlendirme kuralları, komut paleti ve taşınabilir JSON ayar yedekleri | Tamamlandı |
 
 ## Katkılar ve lisans
 
