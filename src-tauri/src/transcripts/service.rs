@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -12,28 +11,28 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
-use crate::process::{ProcessOutput, ProcessSpec, run_command_capture};
+use crate::process::{ProcessOutput, ProcessSpec};
 use crate::transcripts::io::{
-    self, ProgressSnapshot, atomic_write_json, atomic_write_text_with_replacer,
-    build_cumulative_report, build_existing_files_index, build_existing_txt_index,
-    build_md_content, build_metadata_payload, build_metadata_videos_list, build_txt_content,
-    collect_index_items_from_disk, count_partial_repaired, count_skip_reasons, format_upload_date,
-    is_retryable_error, make_basename, normalize_channel_url, relative_path_string,
-    resolve_video_action, resolve_video_url, run_report_filename, save_progress, select_videos,
-    should_write_progress, slugify, transcript_file_fields, utc_now, write_index_md,
-    write_videos_csv, write_videos_json,
+    self, ProgressSnapshot, ResumeIndex, atomic_write_json, atomic_write_text_with_replacer,
+    build_cumulative_report, build_md_content, build_metadata_payload, build_metadata_videos_list,
+    build_txt_content, channel_folder, collect_index_items_from_disk, count_partial_repaired,
+    count_skip_reasons, format_upload_date, is_retryable_error, normalize_channel_url,
+    relative_path_string, resolve_video_url, run_report_filename, save_progress, select_videos,
+    should_write_progress, transcript_file_fields, utc_now, write_index_md, write_videos_csv,
+    write_videos_json,
 };
 use crate::transcripts::models::{
-    RawVideoEntry, SubtitleType, TranscriptPlannedItem, TranscriptProcessedItem,
-    TranscriptProgress, TranscriptReport, TranscriptRequest, TranscriptSkippedItem,
-    TranscriptVideo, VideoAction, VideoSubtitleMetadata,
+    RawVideoEntry, SubtitleType, TranscriptOutputFormat, TranscriptPlannedItem,
+    TranscriptProcessedItem, TranscriptProgress, TranscriptReport, TranscriptRequest,
+    TranscriptSkippedItem, TranscriptVideo, VideoAction, VideoSubtitleMetadata,
 };
 use crate::transcripts::subtitle_parser::{
     find_subtitle_file, parse_subtitle_file, pick_subtitle, subtitle_skip_reason,
 };
 use crate::ytdlp::ResolvedYtDlpRuntime;
 use crate::ytdlp::args::{
-    YtDlpRuntimePaths, append_cookie_args, append_runtime_args, push_flag_value, validate_media_url,
+    YtDlpRuntimePaths, append_cookie_args, append_proxy_args, append_runtime_args, push_flag_value,
+    validate_media_url,
 };
 use crate::ytdlp::cookies::detect_cookie_db_locked;
 use crate::ytdlp::models::CookieSource;
@@ -129,6 +128,7 @@ pub fn build_transcript_list_args(
         "never".to_string(),
     ];
     append_runtime_args(&mut args, runtime);
+    append_proxy_args(&mut args, runtime.proxy_url.as_deref())?;
     append_cookie_args(&mut args, cookie_source)?;
     args.push("--".to_string());
     args.push(valid_url);
@@ -152,6 +152,7 @@ pub fn build_transcript_metadata_args(
         "never".to_string(),
     ];
     append_runtime_args(&mut args, runtime);
+    append_proxy_args(&mut args, runtime.proxy_url.as_deref())?;
     append_cookie_args(&mut args, cookie_source)?;
     args.push("--".to_string());
     args.push(valid_url);
@@ -211,6 +212,7 @@ pub fn build_transcript_download_subtitle_args(
     push_flag_value(&mut args, "-o", out_tmpl);
 
     append_runtime_args(&mut args, runtime);
+    append_proxy_args(&mut args, runtime.proxy_url.as_deref())?;
     append_cookie_args(&mut args, cookie_source)?;
     args.push("--".to_string());
     args.push(valid_url);
@@ -421,7 +423,7 @@ impl TranscriptYtDlpAdapter for CliYtDlpTranscriptAdapter {
         validate_cookie_file_exists(cookie_source)?;
         let args = build_transcript_list_args(url, cookie_source, &self.runtime.paths)?;
         let spec = build_ytdlp_spec(&self.runtime, args, TRANSCRIPT_LIST_TIMEOUT);
-        let output = run_command_capture(&spec, cancel).await?;
+        let output = self.runtime.capture(&spec, cancel).await?;
         if !output.success {
             return Err(map_transcript_process_failure(&output, cookie_source));
         }
@@ -437,7 +439,7 @@ impl TranscriptYtDlpAdapter for CliYtDlpTranscriptAdapter {
         validate_cookie_file_exists(cookie_source)?;
         let args = build_transcript_metadata_args(video_url, cookie_source, &self.runtime.paths)?;
         let spec = build_ytdlp_spec(&self.runtime, args, TRANSCRIPT_METADATA_TIMEOUT);
-        let output = run_command_capture(&spec, cancel).await?;
+        let output = self.runtime.capture(&spec, cancel).await?;
         if !output.success {
             return Err(map_transcript_process_failure(&output, cookie_source));
         }
@@ -464,7 +466,7 @@ impl TranscriptYtDlpAdapter for CliYtDlpTranscriptAdapter {
             &self.runtime.paths,
         )?;
         let spec = build_ytdlp_spec(&self.runtime, args, TRANSCRIPT_SUBTITLE_TIMEOUT);
-        let output = run_command_capture(&spec, cancel).await?;
+        let output = self.runtime.capture(&spec, cancel).await?;
         if !output.success {
             return Err(map_transcript_process_failure(&output, cookie_source));
         }
@@ -774,7 +776,7 @@ impl TranscriptService {
             ));
         }
 
-        let channel_slug = slugify(&channel_name, 80);
+        let channel_slug = channel_folder(&channel_name);
         let base_dir = req.output_path().join(channel_slug);
 
         if req.metadata_only {
@@ -806,15 +808,7 @@ impl TranscriptService {
         let mut processed: Vec<TranscriptProcessedItem> = Vec::new();
         let mut skipped: Vec<TranscriptSkippedItem> = Vec::new();
         let mut planned: Vec<TranscriptPlannedItem> = Vec::new();
-        let mut used_basenames: HashSet<String> = HashSet::new();
-        let mut existing_by_id = build_existing_files_index(&md_dir, &txt_dir);
-        let existing_by_index =
-            if req.output_format == crate::transcripts::models::TranscriptOutputFormat::Txt {
-                build_existing_txt_index(&md_dir, &txt_dir)
-            } else {
-                std::collections::HashMap::new()
-            };
-
+        let mut resume = ResumeIndex::load(&base_dir, req.output_format);
         let run_started_at = utc_now();
         let mut last_global_index: Option<usize>;
         let mut would_process_count = 0usize;
@@ -831,23 +825,7 @@ impl TranscriptService {
             let title = &video.title;
             let video_url = &video.url;
 
-            let proposed_basename =
-                make_basename(global_index, title, video_id, &mut used_basenames);
-            let proposed_txt_path = txt_dir.join(format!("{proposed_basename}.txt"));
-            let proposed_md_path = md_dir.join(format!("{proposed_basename}.md"));
-
-            let resolved = resolve_video_action(
-                video_id,
-                &proposed_basename,
-                &proposed_txt_path,
-                &proposed_md_path,
-                &existing_by_id,
-                req.force,
-                req.output_format,
-                Some(global_index),
-                Some(&existing_by_index),
-            );
-
+            let resolved = resume.resolve(video, req.force, req.output_format);
             if req.dry_run {
                 let plan = Self::record_dry_run_plan(
                     resolved.action,
@@ -877,6 +855,9 @@ impl TranscriptService {
             }
 
             if resolved.action == VideoAction::Skip {
+                if req.output_format == TranscriptOutputFormat::Txt {
+                    resume.record_txt(&base_dir, video_id, &resolved.basename, false)?;
+                }
                 let (txt_file, md_file) = transcript_file_fields(
                     req.output_format,
                     &resolved.txt_path,
@@ -933,7 +914,7 @@ impl TranscriptService {
                     &resolved,
                     &mut processed,
                     &mut skipped,
-                    &mut existing_by_id,
+                    &mut resume,
                     hooks,
                 )
                 .await;
@@ -1072,7 +1053,7 @@ impl TranscriptService {
         resolved: &io::ResolvedVideoAction,
         processed: &mut Vec<TranscriptProcessedItem>,
         skipped: &mut Vec<TranscriptSkippedItem>,
-        existing_by_id: &mut std::collections::HashMap<String, io::ExistingTranscriptEntry>,
+        resume: &mut ResumeIndex,
         hooks: &TranscriptServiceHooks,
     ) -> AppResult<()> {
         let global_index = video.index;
@@ -1208,6 +1189,9 @@ impl TranscriptService {
 
         if req.output_format.includes_txt() {
             self.write_text_atomic(&resolved.txt_path, &build_txt_content(&transcript))?;
+            if req.output_format == TranscriptOutputFormat::Txt {
+                resume.record_txt(base_dir, video_id, &resolved.basename, true)?;
+            }
         }
         if req.output_format.includes_md() {
             let md_body = build_md_content(
@@ -1241,17 +1225,6 @@ impl TranscriptService {
             md_file,
             partial_repaired: resolved.partial_repair,
         });
-        existing_by_id.insert(
-            video_id.clone(),
-            io::ExistingTranscriptEntry {
-                video_id: video_id.clone(),
-                basename: resolved.basename.clone(),
-                txt_path: resolved.txt_path.clone(),
-                md_path: resolved.md_path.clone(),
-                index: global_index,
-                title: resolved_title.clone(),
-            },
-        );
         hooks.emit(
             position,
             run_videos,

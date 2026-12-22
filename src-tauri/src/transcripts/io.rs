@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chrono::{SecondsFormat, Utc};
-use icu_normalizer::DecomposingNormalizerBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -118,8 +118,7 @@ pub fn resolve_video_url(webpage_url: Option<&str>, url: Option<&str>, video_id:
     format!("https://www.youtube.com/watch?v={video_id}")
 }
 
-/// Converts text into a filename-safe lowercase ASCII slug using Unicode NFKD decomposition,
-/// matching `legacy-python/core/transcripts/io.py::slugify`.
+/// Preserve legacy ASCII archive paths, falling back to Unicode for other scripts.
 pub fn slugify(text: &str, max_length: usize) -> String {
     const NFKD: DecomposingNormalizerBorrowed<'static> = DecomposingNormalizerBorrowed::new_nfkd();
     let decomposed = NFKD.normalize(text);
@@ -130,10 +129,26 @@ pub fn slugify(text: &str, max_length: usize) -> String {
     let trimmed = dashed.trim_matches('-');
     let truncated: String = trimmed.chars().take(max_length).collect();
     let final_slug = truncated.trim_end_matches('-');
-    if final_slug.is_empty() {
-        "untitled".to_string()
+    if !final_slug.is_empty() {
+        return final_slug.to_string();
+    }
+
+    const NFKC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfkc();
+    static STRIP: OnceLock<Regex> = OnceLock::new();
+    static DASH: OnceLock<Regex> = OnceLock::new();
+    let strip = STRIP.get_or_init(|| {
+        Regex::new(r"[^\p{L}\p{Nd}\p{M}\s\p{Pd}]").expect("valid Unicode slug regex")
+    });
+    let dash = DASH.get_or_init(|| Regex::new(r"[\s\p{Pd}]+").expect("valid Unicode dash regex"));
+    let lower = NFKC.normalize(text).to_lowercase();
+    let stripped = strip.replace_all(&lower, "");
+    let dashed = dash.replace_all(&stripped, "-");
+    let truncated: String = dashed.trim_matches('-').chars().take(max_length).collect();
+    let slug = truncated.trim_end_matches('-');
+    if slug.is_empty() {
+        "untitled".into()
     } else {
-        final_slug.to_string()
+        slug.into()
     }
 }
 
@@ -535,126 +550,237 @@ pub fn write_videos_csv(path: &Path, videos: &[MetadataVideoRow]) -> AppResult<(
     atomic_write_text(path, &out)
 }
 
-/// Indexed existing transcript file pair discovered on disk for resume/repair decisions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExistingTranscriptEntry {
-    pub video_id: String,
-    pub basename: String,
-    pub txt_path: PathBuf,
-    pub md_path: PathBuf,
-    pub index: usize,
-    pub title: String,
+fn reserved_device_name(name: &str) -> bool {
+    static DEVICE: OnceLock<Regex> = OnceLock::new();
+    DEVICE
+        .get_or_init(|| {
+            Regex::new(r"(?i)^(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$")
+                .expect("valid device name regex")
+        })
+        .is_match(name.split('.').next().unwrap_or_default().trim_end())
 }
 
-/// Indexes existing `.md` transcripts by `video_id` from YAML frontmatter.
-pub fn build_existing_files_index(
-    md_dir: &Path,
-    txt_dir: &Path,
-) -> HashMap<String, ExistingTranscriptEntry> {
-    let mut index = HashMap::new();
-    let Ok(entries) = fs::read_dir(md_dir) else {
-        return index;
-    };
+/// A channel slug stands alone, unlike a title slug with its numeric prefix.
+pub fn channel_folder(name: &str) -> String {
+    let slug = slugify(name, 80);
+    if reserved_device_name(&slug) {
+        format!("_{slug}")
+    } else {
+        slug
+    }
+}
 
-    let mut md_paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
-        .collect();
-    md_paths.sort();
+fn valid_basename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && !name.ends_with([' ', '.'])
+        && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        && !name.chars().any(char::is_control)
+        && !reserved_device_name(name)
+}
 
-    for md_path in md_paths {
-        let meta = parse_md_frontmatter(&md_path);
-        let Some(video_id) = meta.get("video_id").filter(|id| !id.is_empty()).cloned() else {
-            continue;
-        };
+#[derive(Serialize, Deserialize)]
+struct TxtManifest {
+    version: u8,
+    videos: BTreeMap<String, String>,
+}
 
-        let Some(basename) = md_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(ToString::to_string)
-        else {
-            continue;
-        };
-        let txt_path = txt_dir.join(format!("{basename}.txt"));
-        let file_name = md_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let parsed_index = md_index_re()
-            .captures(file_name)
-            .and_then(|c| c.get(1))
-            .and_then(|m| m.as_str().parse::<usize>().ok())
-            .unwrap_or(0);
-        let title = meta
-            .get("title")
-            .filter(|t| !t.is_empty())
-            .cloned()
-            .unwrap_or_else(|| basename.clone());
-
-        index.insert(
-            video_id.clone(),
-            ExistingTranscriptEntry {
-                video_id,
-                basename,
-                txt_path,
-                md_path,
-                index: parsed_index,
-                title,
-            },
-        );
+impl TxtManifest {
+    fn load(base_dir: &Path) -> Self {
+        let mut manifest = fs::read(base_dir.join("txt_index.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|m| m.version == 1)
+            .unwrap_or_else(|| Self {
+                version: 1,
+                videos: BTreeMap::new(),
+            });
+        manifest
+            .videos
+            .retain(|id, name| !id.is_empty() && valid_basename(name));
+        manifest
     }
 
-    index
-}
-
-/// Indexes existing `.txt` transcripts by numeric index prefix for `txt`-only resume.
-pub fn build_existing_txt_index(
-    md_dir: &Path,
-    txt_dir: &Path,
-) -> HashMap<usize, ExistingTranscriptEntry> {
-    let mut index = HashMap::new();
-    let Ok(entries) = fs::read_dir(txt_dir) else {
-        return index;
-    };
-
-    let mut txt_paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("txt"))
-        .collect();
-    txt_paths.sort();
-
-    for txt_path in txt_paths {
-        let file_name = txt_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let Some(caps) = txt_index_re().captures(file_name) else {
-            continue;
-        };
-        let Ok(file_index) = caps[1].parse::<usize>() else {
-            continue;
-        };
-        if index.contains_key(&file_index) {
-            continue;
+    fn owners(&self) -> HashMap<String, String> {
+        let mut owners = HashMap::new();
+        for (id, name) in &self.videos {
+            // Conflicting claims reserve the file but cannot identify it.
+            owners
+                .entry(name.to_uppercase())
+                .and_modify(|owner: &mut String| owner.clear())
+                .or_insert_with(|| id.clone());
         }
-        let Some(basename) = txt_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(ToString::to_string)
-        else {
-            continue;
-        };
-        let md_path = md_dir.join(format!("{basename}.md"));
-        index.insert(
-            file_index,
-            ExistingTranscriptEntry {
-                video_id: String::new(),
-                basename: basename.clone(),
-                txt_path,
-                md_path,
-                index: file_index,
-                title: basename,
-            },
-        );
+        owners
+    }
+}
+
+/// Index both directions: IDs survive reordering, and names protect other videos
+/// even when the current output format only writes one half of a pair.
+pub struct ResumeIndex {
+    md_dir: PathBuf,
+    txt_dir: PathBuf,
+    manifest: TxtManifest,
+    by_id: HashMap<String, String>,
+    owners: HashMap<String, String>,
+    legacy: HashMap<String, Vec<String>>,
+    used: HashSet<String>,
+}
+
+impl ResumeIndex {
+    pub fn load(base_dir: &Path, format: TranscriptOutputFormat) -> Self {
+        let md_dir = base_dir.join("md");
+        let txt_dir = base_dir.join("txt");
+        let manifest = TxtManifest::load(base_dir);
+        let mut owners = manifest.owners();
+        let mut by_id: HashMap<_, _> = manifest.videos.clone().into_iter().collect();
+
+        let mut paths: Vec<_> = fs::read_dir(&md_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    && p.is_file()
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            let meta = parse_md_frontmatter(&path);
+            let Some(id) = meta.get("video_id").filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let owner = owners
+                .entry(name.to_uppercase())
+                .or_insert_with(|| id.clone());
+            if owner != id {
+                owner.clear();
+            }
+            by_id.insert(id.clone(), name.to_owned());
+        }
+        by_id.retain(|id, name| owners.get(&name.to_uppercase()) == Some(id));
+
+        let mut legacy: HashMap<String, Vec<String>> = HashMap::new();
+        if format == TranscriptOutputFormat::Txt
+            && let Ok(entries) = fs::read_dir(&txt_dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(file) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !txt_index_re().is_match(file) || !path.is_file() {
+                    continue;
+                }
+                let Some((name, _)) = file.rsplit_once('.') else {
+                    continue;
+                };
+                if !owners.contains_key(&name.to_uppercase())
+                    && let Some((_, slug)) = name.split_once('_')
+                {
+                    legacy
+                        .entry(slug.to_owned())
+                        .or_default()
+                        .push(name.to_owned());
+                }
+            }
+        }
+        Self {
+            md_dir,
+            txt_dir,
+            manifest,
+            by_id,
+            owners,
+            legacy,
+            used: HashSet::new(),
+        }
     }
 
-    index
+    fn legacy_match(&self, video: &TranscriptVideo) -> Option<String> {
+        let slug = slugify(&video.title, 80);
+        if slug == "untitled" {
+            return None;
+        }
+        let suffixed = format!("{slug}_{}", sanitize_video_id_for_filename(&video.video_id));
+        let keys = [slug, suffixed];
+        let mut matches = keys
+            .iter()
+            .filter_map(|key| self.legacy.get(key))
+            .flatten()
+            .filter(|name| !self.owners.contains_key(&name.to_uppercase()));
+        let first = matches.next()?;
+        matches.next().is_none().then(|| first.clone())
+    }
+
+    pub fn resolve(
+        &mut self,
+        video: &TranscriptVideo,
+        force: bool,
+        format: TranscriptOutputFormat,
+    ) -> ResolvedVideoAction {
+        let id = &video.video_id;
+        let existing = self
+            .by_id
+            .get(id)
+            .cloned()
+            .or_else(|| self.legacy_match(video));
+        let basename = existing.unwrap_or_else(|| {
+            let proposed = make_basename(video.index, &video.title, id, &mut self.used);
+            // In TXT-only mode a rejected legacy match (ambiguous or untitled)
+            // must not sneak back in through the proposed path.
+            let occupied = |name: &str| {
+                self.owners.contains_key(&name.to_uppercase())
+                    || (format == TranscriptOutputFormat::Txt
+                        && self.txt_dir.join(format!("{name}.txt")).is_file())
+            };
+            if !occupied(&proposed) {
+                return proposed;
+            }
+            let suffixed = format!("{proposed}_{}", sanitize_video_id_for_filename(id));
+            let mut candidate = suffixed.clone();
+            let mut counter = 2;
+            while occupied(&candidate) {
+                candidate = format!("{suffixed}_{counter}");
+                counter += 1;
+            }
+            candidate
+        });
+        self.owners.insert(basename.to_uppercase(), id.clone());
+        self.by_id.insert(id.clone(), basename.clone());
+        resolve_video_action(
+            self.txt_dir.join(format!("{basename}.txt")),
+            self.md_dir.join(format!("{basename}.md")),
+            basename,
+            force,
+            format,
+        )
+    }
+
+    pub fn record_txt(
+        &mut self,
+        base_dir: &Path,
+        id: &str,
+        basename: &str,
+        written: bool,
+    ) -> AppResult<()> {
+        if !written
+            && self
+                .manifest
+                .videos
+                .get(id)
+                .is_some_and(|name| name == basename)
+        {
+            return Ok(());
+        }
+        self.manifest
+            .videos
+            .insert(id.to_owned(), basename.to_owned());
+        atomic_write_json(&base_dir.join("txt_index.json"), &self.manifest)
+    }
 }
 
 /// Result of resolving format-aware resume/repair action for one video.
@@ -667,39 +793,13 @@ pub struct ResolvedVideoAction {
     pub partial_repair: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_video_action(
-    video_id: &str,
-    proposed_basename: &str,
-    proposed_txt_path: &Path,
-    proposed_md_path: &Path,
-    existing_by_id: &HashMap<String, ExistingTranscriptEntry>,
+fn resolve_video_action(
+    txt_path: PathBuf,
+    md_path: PathBuf,
+    basename: String,
     force: bool,
     output_format: TranscriptOutputFormat,
-    global_index: Option<usize>,
-    existing_by_index: Option<&HashMap<usize, ExistingTranscriptEntry>>,
 ) -> ResolvedVideoAction {
-    let mut entry = existing_by_id.get(video_id);
-    if entry.is_none()
-        && output_format == TranscriptOutputFormat::Txt
-        && let (Some(by_idx), Some(g_idx)) = (existing_by_index, global_index)
-    {
-        entry = by_idx.get(&g_idx);
-    }
-
-    let (txt_path, md_path, basename) = match entry {
-        Some(existing) => (
-            existing.txt_path.clone(),
-            existing.md_path.clone(),
-            existing.basename.clone(),
-        ),
-        None => (
-            proposed_txt_path.to_path_buf(),
-            proposed_md_path.to_path_buf(),
-            proposed_basename.to_string(),
-        ),
-    };
-
     let txt_exists = txt_path.exists();
     let md_exists = md_path.exists();
 
@@ -804,6 +904,7 @@ pub fn collect_completed_from_disk(
     let mut items = Vec::new();
 
     if output_format == TranscriptOutputFormat::Txt {
+        let owners = TxtManifest::load(base_dir).owners();
         let Ok(entries) = fs::read_dir(txt_dir) else {
             return items;
         };
@@ -826,7 +927,10 @@ pub fn collect_completed_from_disk(
                 .to_string();
             items.push(CompletedDiskItem {
                 index: file_index,
-                video_id: String::new(),
+                video_id: owners
+                    .get(&basename.to_uppercase())
+                    .cloned()
+                    .unwrap_or_default(),
                 title: basename.clone(),
                 url: String::new(),
                 upload_date: String::new(),
@@ -1292,6 +1396,22 @@ mod tests {
             "https://www.youtube.com/playlist?list=PL123"
         );
         assert_eq!(normalize_channel_url("   "), "");
+    }
+
+    #[test]
+    fn slugify_preserves_ascii_and_falls_back_to_unicode() {
+        assert_eq!(slugify("Işık Çağ", 80), "isk-cag");
+        assert_eq!(slugify("日本語 12", 80), "12");
+        assert_eq!(slugify("Привет —  Мир!", 80), "привет-мир");
+        assert_eq!(slugify("مَرْحَبًا ١٢", 80), "مَرْحَبًا-١٢");
+        assert_eq!(slugify("ｶﾅ:/\\*?<>|\". 東京", 80), "カナ-東京");
+        assert_eq!(slugify("東京 大阪", 3), "東京");
+        assert_eq!(slugify("東京 大阪", 4), "東京-大");
+        assert_eq!(slugify("東京", 0), "untitled");
+        assert_eq!(slugify("🎞!", 80), "untitled");
+        assert_eq!(slugify("CON", 80), "con");
+        assert_eq!(channel_folder("CON"), "_con");
+        assert_eq!(channel_folder("東京"), "東京");
     }
 
     #[test]

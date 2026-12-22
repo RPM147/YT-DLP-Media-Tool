@@ -73,8 +73,28 @@ fn base_args_with_level(level: &str) -> Vec<String> {
     .into()
 }
 
+fn lossless_streams(args: &mut Vec<String>, p: &MediaProbeInfo, subtitles: bool) {
+    // Ogg cannot mux attached pictures as separate video streams.
+    let ogg_audio = !p.has_video
+        && ["opus", "ogg", "oga"]
+            .iter()
+            .any(|ext| p.extension.eq_ignore_ascii_case(ext));
+    if !ogg_audio {
+        args.extend(["-map", "0:v?"].map(String::from));
+    }
+    args.extend(["-map", "0:a?"].map(String::from));
+    if subtitles {
+        args.extend(["-map", "0:s?"].map(String::from));
+    }
+    args.extend(["-c", "copy"].map(String::from));
+    // Regenerate FLAC STREAMINFO with the actual output sample count.
+    if p.extension.eq_ignore_ascii_case("flac") {
+        args.extend(["-c:a", "flac"].map(String::from));
+    }
+}
+
 pub fn build_chapter_split_args(
-    input: &Path,
+    probe: &MediaProbeInfo,
     chapter: &ChapterInfo,
     chapter_num: usize,
     total_chapters: usize,
@@ -87,17 +107,15 @@ pub fn build_chapter_split_args(
             "-ss",
             &chapter.start_time.to_string(),
             "-i",
-            &input.to_string_lossy(),
+            &probe.path,
             "-t",
             &(chapter.end_time - chapter.start_time).to_string(),
-            "-map",
-            "0:v?",
-            "-map",
-            "0:a?",
-            "-map",
-            "0:s?",
-            "-c",
-            "copy",
+        ]
+        .map(String::from),
+    );
+    lossless_streams(&mut args, probe, true);
+    args.extend(
+        [
             "-map_chapters",
             "-1",
             "-avoid_negative_ts",
@@ -329,12 +347,29 @@ fn clip_duration(start: f64, end: f64, total: f64) -> AppResult<f64> {
     Ok((stop - start).max(0.05))
 }
 
+pub(super) fn snapshot_args(input: &str, ext: &str, seek: f64, fallback: bool) -> Vec<String> {
+    let mut args = base_args();
+    let base = if fallback { (seek - 10.).max(0.) } else { seek };
+    args.extend(["-ss", &base.to_string(), "-i", input, "-map", "0:V:0"].map(String::from));
+    if fallback {
+        let wait = seek - base;
+        args.extend([
+            "-vf".into(),
+            format!("tpad=stop_mode=clone:stop_duration=11,select='gte(t,{wait})'"),
+        ]);
+    }
+    args.extend(["-frames:v", "1", "-update", "1"].map(String::from));
+    if ext == "jpg" {
+        args.extend(["-q:v", "2"].map(String::from));
+    }
+    args
+}
+
 pub(super) fn build_trim_clip_args(
     p: &MediaProbeInfo,
     r: &TrimClipRequest,
 ) -> AppResult<RenderPlan> {
     use TrimClipMode::*;
-    let mut args = base_args();
     let start = r.start_seconds;
     let total = p.duration_seconds;
     if !start.is_finite() || start < 0. || start > total {
@@ -345,7 +380,6 @@ pub(super) fn build_trim_clip_args(
             "This trim mode requires a video stream".into(),
         ));
     }
-    let stage = Stage::Single("trim_clip");
     if r.mode == Snapshot {
         let ext = r
             .snapshot_format
@@ -357,36 +391,20 @@ pub(super) fn build_trim_clip_args(
                 "Snapshot format must be PNG or JPG".into(),
             ));
         }
-        let seek = if total > 0.1 {
-            start.min(total - 0.05)
+        let video_end = total.min(p.video_duration_seconds.unwrap_or(total));
+        let seek = if video_end > 0.1 {
+            start.min(video_end - 0.05)
         } else {
-            start
+            start.min(video_end)
         };
-        args.extend(
-            [
-                "-ss",
-                &seek.to_string(),
-                "-i",
-                &p.path,
-                "-map",
-                "0:V:0",
-                "-frames:v",
-                "1",
-                "-update",
-                "1",
-            ]
-            .map(String::from),
-        );
-        if ext == "jpg" {
-            args.extend(["-q:v", "2"].map(String::from));
-        }
         return Ok(RenderPlan {
-            args,
+            args: snapshot_args(&p.path, &ext, seek, false),
             ext,
             duration: 0.,
-            stage,
+            stage: Stage::Snapshot(seek),
         });
     }
+    let mut args = base_args();
     let end = r
         .end_seconds
         .ok_or_else(|| AppError::Validation("Clip end time is required".into()))?;
@@ -404,21 +422,8 @@ pub(super) fn build_trim_clip_args(
     );
     let ext = match r.mode {
         Lossless => {
-            args.extend(
-                [
-                    "-map",
-                    "0:v?",
-                    "-map",
-                    "0:a?",
-                    "-map",
-                    "0:s?",
-                    "-c",
-                    "copy",
-                    "-avoid_negative_ts",
-                    "make_zero",
-                ]
-                .map(String::from),
-            );
+            lossless_streams(&mut args, p, true);
+            args.extend(["-avoid_negative_ts", "make_zero"].map(String::from));
             p.extension.as_str()
         }
         Reencode => {
@@ -476,7 +481,7 @@ pub(super) fn build_trim_clip_args(
         args,
         ext: ext.into(),
         duration,
-        stage,
+        stage: Stage::Single("trim_clip"),
     })
 }
 
@@ -527,21 +532,29 @@ pub fn parse_loudnorm_stats(stderr_lines: &[String]) -> Option<LoudnormStats> {
     None
 }
 
+const OPUS_LAYOUTS: &str = "aformat=channel_layouts=mono|stereo|3.0|quad|5.0|5.1|6.1|7.1";
+
 pub(super) struct LoudnormMeasurement {
     pub args: Vec<String>,
     filter: String,
+    opus: bool,
 }
 
 impl LoudnormMeasurement {
     pub fn output_filter(&self, stats: Option<LoudnormStats>) -> String {
         let base = &self.filter;
-        match stats {
+        let mut filter = match stats {
             Some(s) => format!(
                 "{base}:measured_I={}:measured_TP={}:measured_LRA={}:measured_thresh={}:offset={}:linear=true:print_format=summary",
                 s.input_i, s.input_tp, s.input_lra, s.input_thresh, s.target_offset
             ),
             None => base.clone(),
+        };
+        if self.opus {
+            filter.push(',');
+            filter.push_str(OPUS_LAYOUTS);
         }
+        filter
     }
 }
 
@@ -599,6 +612,11 @@ pub(super) fn build_audio_extract_args(
                 "Audio bitrate must be 64–320 kbps".into(),
             ));
         }
+        let rate = if r.format == Opus {
+            rate.min(p.audio_channels.unwrap_or(1).max(1).saturating_mul(256))
+        } else {
+            rate
+        };
         args.extend(["-b:a".into(), format!("{rate}k")]);
     }
     let (stage, measurement) = if r.normalize_loudness {
@@ -623,9 +641,13 @@ pub(super) fn build_audio_extract_args(
             Some(LoudnormMeasurement {
                 args: first,
                 filter,
+                opus: r.format == Opus,
             }),
         )
     } else {
+        if r.format == Opus {
+            args.extend(["-af", OPUS_LAYOUTS].map(String::from));
+        }
         (Stage::Single("audio_extract"), None)
     };
     Ok((
@@ -756,30 +778,46 @@ fn concat_plan(probes: &[MediaProbeInfo], args: Vec<String>, ext: String) -> App
     })
 }
 
+// Keep in sync with StudioStore.mergeCompatibility. Only the extra stream
+// parameters may be unknown on both sides.
+fn lossless_compatible(first: &MediaProbeInfo, other: &MediaProbeInfo) -> bool {
+    if first.has_video != other.has_video || first.has_audio != other.has_audio {
+        return false;
+    }
+    let video_matches = !first.has_video
+        || (first.video_codec.as_deref().is_some_and(|s| !s.is_empty())
+            && first.video_codec == other.video_codec
+            && first.width.is_some_and(|w| w > 0)
+            && first.height.is_some_and(|h| h > 0)
+            && first.width == other.width
+            && first.height == other.height
+            && first.rotation == other.rotation
+            && first.video_time_base == other.video_time_base
+            && first.pixel_format == other.pixel_format);
+    let audio_matches = !first.has_audio
+        || (first.audio_codec.as_deref().is_some_and(|s| !s.is_empty())
+            && first.audio_codec == other.audio_codec
+            && first.audio_time_base == other.audio_time_base
+            && first.audio_sample_rate == other.audio_sample_rate
+            && first.audio_channels == other.audio_channels);
+    video_matches && audio_matches
+}
+
 pub(super) fn build_concat_lossless_args(
     probes: &[MediaProbeInfo],
     list: &Path,
 ) -> AppResult<RenderPlan> {
     validate_clip_count(probes.len())?;
-    let ext = probes[0].extension.to_ascii_lowercase();
+    let first = &probes[0];
+    if probes[1..].iter().any(|p| !lossless_compatible(first, p)) {
+        return Err(AppError::Validation(
+            "Clips are incompatible for lossless merging. Switch to re-encode.".into(),
+        ));
+    }
+    let ext = first.extension.to_ascii_lowercase();
     let mut args = base_args();
-    args.extend(
-        [
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            &list.to_string_lossy(),
-            "-map",
-            "0:v?",
-            "-map",
-            "0:a?",
-            "-c",
-            "copy",
-        ]
-        .map(String::from),
-    );
+    args.extend(["-f", "concat", "-safe", "0", "-i", &list.to_string_lossy()].map(String::from));
+    lossless_streams(&mut args, first, false);
     if faststart(&ext) {
         args.extend(["-movflags", "+faststart"].map(String::from));
     }

@@ -9,6 +9,7 @@
     toastStore,
     uiStore,
   } from "../lib/stores";
+  import { downloadWarnings } from "../lib/utils/downloadWarnings";
   import { formatBytes, formatCountdown, formatSpeed } from "../lib/utils/format";
 
   let quickUrl = $state<string>("");
@@ -46,7 +47,7 @@
 
   async function importBatchText() {
     if (!batchText.trim()) return;
-    const opts = { ...downloadsStore.buildCurrentOptions(), custom_format: null };
+    const opts = downloadsStore.buildBatchOptions();
     const res = await queueStore.importText(batchText, opts);
     if (res && res.added_items.length > 0) {
       batchText = "";
@@ -69,7 +70,7 @@
   async function importBatchFile() {
     const picked = await pickFile(t("queue.importFile"), textFilters());
     if (!picked) return;
-    const opts = { ...downloadsStore.buildCurrentOptions(), custom_format: null };
+    const opts = downloadsStore.buildBatchOptions();
     await queueStore.importFile(picked, opts);
   }
 
@@ -448,6 +449,9 @@
               <option value={action}>{t(`queue.action.${action}`)}</option>
             {/each}
           </select>
+          {#if queueStore.postQueueCountdown.waiting}
+            <span class="badge-yellow rounded-full px-2 py-1">{t("queue.waiting")}</span>
+          {/if}
         </label>
         <p class="text-[11px]" style="color: var(--text-muted)">{t("queue.oneShot")}</p>
         {#if queueStore.postQueueCountdown.active}
@@ -669,6 +673,9 @@
             </div>
           {/if}
 
+          {#if item.status === "done" && (item.failed_count || item.existing_file_count)}
+            <div class="text-xs" style="color: var(--yellow);">{downloadWarnings(item)}</div>
+          {/if}
           {#if item.error_msg}
             <div
               class="rounded-lg border px-3 py-1.5 text-xs"

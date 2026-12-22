@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::process::{ProcessSpec, spawn_detached, spawn_detached_piped};
-use crate::ytdlp::args::validate_media_url;
+use crate::ytdlp::args::{validate_media_url, validate_proxy_url};
 use crate::ytdlp::canonical_http_header;
 use crate::ytdlp::models::{CookieSource, FormatOption, VideoInfo};
 
@@ -92,6 +92,19 @@ pub struct ResolvedFfplayStreams {
     pub video_headers: FfplayHttpHeaders,
     pub audio_url: Option<String>,
     pub audio_headers: FfplayHttpHeaders,
+    /// Seekable alternative to the selected pair when FFmpeg is unavailable.
+    pub muxed_fallback: Option<(String, FfplayHttpHeaders)>,
+}
+
+impl ResolvedFfplayStreams {
+    pub(crate) fn use_muxed_fallback(&mut self) {
+        if let Some((url, headers)) = self.muxed_fallback.take() {
+            self.video_url = Some(url);
+            self.video_headers = headers;
+            self.audio_url = None;
+            self.audio_headers = FfplayHttpHeaders::default();
+        }
+    }
 }
 
 /// Kind of stream resolved for the embedded HTML5 `<video>` / `<audio>` preview player.
@@ -140,7 +153,7 @@ pub struct PlayerPreviewResolution {
     pub preview_stream: Option<SelectedStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffplay_stream_url: Option<String>,
-    /// Paired audio-only stream URL when `ffplay_stream_url` is a split-DASH video-only track.
+    /// Paired audio-only stream URL when `ffplay_stream_url` is a video-only track to remux with FFmpeg.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffplay_audio_url: Option<String>,
     pub recommend_ffplay: bool,
@@ -172,18 +185,25 @@ pub fn resolve_html5_preview(
     info: &VideoInfo,
     cookie_source: &CookieSource,
 ) -> PlayerPreviewResolution {
-    resolve_html5_preview_with_headers(info, cookie_source).0
+    resolve_html5_preview_with_headers(info, cookie_source, None).0
 }
 
 pub fn resolve_html5_preview_with_headers(
     info: &VideoInfo,
     cookie_source: &CookieSource,
+    proxy_url: Option<&str>,
 ) -> (PlayerPreviewResolution, ResolvedFfplayStreams) {
+    // The WebView would also fetch a remote thumbnail outside the proxy.
+    let thumbnail = if proxy_url.is_some() {
+        None
+    } else {
+        info.thumbnail.clone()
+    };
     if info.is_playlist {
         let preview = PlayerPreviewResolution {
             title: info.title.clone(),
             webpage_url: info.webpage_url.clone(),
-            thumbnail: info.thumbnail.clone(),
+            thumbnail,
             duration: info.duration,
             html5_compatible: false,
             preview_stream: None,
@@ -273,10 +293,19 @@ pub fn resolve_html5_preview_with_headers(
     }
 
     let streams = select_best_ffplay_streams_with_headers(info);
+    if proxy_url.is_some() {
+        preview_stream = None;
+    }
     let uses_cookies = !matches!(cookie_source, CookieSource::None);
 
     let (html5_compatible, recommend_ffplay, warning_code, warning_message) =
         match &preview_stream {
+            None if proxy_url.is_some() && any_playable_format => (
+                false,
+                proxy_url.and_then(http_proxy_address).is_some() && streams.video_url.is_some(),
+                Some("PROXY_PREVIEW_DISABLED".into()),
+                Some("Embedded preview is off while a proxy is set, because it would connect without the proxy. ffplay works with http:// proxies.".into()),
+            ),
             Some(_) if uses_cookies => (
                 true,
                 true,
@@ -332,7 +361,7 @@ pub fn resolve_html5_preview_with_headers(
     let preview = PlayerPreviewResolution {
         title: info.title.clone(),
         webpage_url: info.webpage_url.clone(),
-        thumbnail: info.thumbnail.clone(),
+        thumbnail,
         duration: info.duration,
         html5_compatible,
         preview_stream,
@@ -346,26 +375,26 @@ pub fn resolve_html5_preview_with_headers(
 }
 
 /// Selects the highest quality stream URL(s) suitable for external `ffplay` playback.
-/// Returns `(primary_stream_url, optional_paired_audio_url)`.
-/// - When a muxed video+audio stream is available, returns `(Some(muxed), None)` so `ffplay`
-///   can seek directly without remuxing.
-/// - When only split-DASH video-only and audio-only streams exist (standard on modern YouTube),
-///   returns `(Some(best_video), Some(best_audio))` so `ffmpeg` can remux both tracks live into
-///   `ffplay` without losing audio.
+/// Prefer a seekable muxed stream unless a playable video and separate audio
+/// provide at least 25% more vertical resolution. If muxed height is unknown,
+/// keep the muxed stream. Without one, use the best available tracks.
 pub fn select_best_ffplay_streams(info: &VideoInfo) -> (Option<String>, Option<String>) {
     let streams = select_best_ffplay_streams_with_headers(info);
     (streams.video_url, streams.audio_url)
 }
 
+/// Rank video by playability, height, direct HTTP over HLS, then bitrate.
+/// Preserve each input's own headers, including the optional muxed fallback.
 pub fn select_best_ffplay_streams_with_headers(info: &VideoInfo) -> ResolvedFfplayStreams {
     if info.is_playlist {
         return ResolvedFfplayStreams::default();
     }
 
-    let mut best_muxed: Option<(u64, String, &FormatOption)> = None;
-    let mut best_video_only: Option<(u64, String, &FormatOption)> = None;
+    type VideoRank = (bool, u64, bool, u64);
+    let mut best_muxed: Option<(VideoRank, String, &FormatOption)> = None;
+    let mut best_video_only: Option<(VideoRank, String, &FormatOption)> = None;
     let mut best_audio_only: Option<(u64, String, &FormatOption)> = None;
-    let mut best_any: Option<(u64, String, &FormatOption)> = None;
+    let mut best_any: Option<(VideoRank, String, &FormatOption)> = None;
 
     for fmt in &info.formats {
         if is_non_media_format(fmt) {
@@ -387,10 +416,8 @@ pub fn select_best_ffplay_streams_with_headers(info: &VideoInfo) -> ResolvedFfpl
         };
         let height = u64::from(fmt.height.unwrap_or(0));
         let tbr = fmt.tbr.unwrap_or(0.0).max(0.0).round() as u64;
-        let score = proto_tier
-            .saturating_mul(1_000_000_000_000)
-            .saturating_add(height.saturating_mul(1_000_000))
-            .saturating_add(tbr);
+        let direct = proto_tier == 2 && !is_hls_format(fmt.protocol.as_deref(), &url);
+        let score = (proto_tier > 0, height, direct, tbr);
 
         let has_video = format_has_video(fmt);
         let has_audio = format_has_audio(fmt);
@@ -438,10 +465,18 @@ pub fn select_best_ffplay_streams_with_headers(info: &VideoInfo) -> ResolvedFfpl
     let effective =
         |fmt: &FormatOption| base.merged(&FfplayHttpHeaders::from_map_sanitized(&fmt.http_headers));
     let mut streams = ResolvedFfplayStreams::default();
-    if let Some((_, url, fmt)) = best_muxed {
-        streams.video_url = Some(url);
-        streams.video_headers = effective(fmt);
-    } else if let Some((_, url, fmt)) = best_video_only {
+    if let Some(((_, muxed_height, ..), url, fmt)) = best_muxed {
+        let prefer_pair = muxed_height > 0
+            && best_audio_only.is_some()
+            && matches!(&best_video_only, Some(((true, height, ..), ..)) if height * 4 >= muxed_height * 5);
+        if !prefer_pair {
+            streams.video_url = Some(url);
+            streams.video_headers = effective(fmt);
+            return streams;
+        }
+        streams.muxed_fallback = Some((url, effective(fmt)));
+    }
+    if let Some((_, url, fmt)) = best_video_only {
         streams.video_url = Some(url);
         streams.video_headers = effective(fmt);
         if let Some((_, audio, audio_fmt)) = best_audio_only {
@@ -451,7 +486,10 @@ pub fn select_best_ffplay_streams_with_headers(info: &VideoInfo) -> ResolvedFfpl
     } else if let Some(url) = valid_format_url(info.stream_url.as_deref()) {
         streams.video_url = Some(url);
         streams.video_headers = base;
-    } else if let Some((_, url, fmt)) = best_audio_only.or(best_any) {
+    } else if let Some((url, fmt)) = best_audio_only
+        .map(|(_, url, fmt)| (url, fmt))
+        .or_else(|| best_any.map(|(_, url, fmt)| (url, fmt)))
+    {
         streams.video_url = Some(url);
         streams.video_headers = effective(fmt);
     }
@@ -463,7 +501,7 @@ pub fn select_best_ffplay_stream_url(info: &VideoInfo) -> Option<String> {
     select_best_ffplay_streams(info).0
 }
 
-fn is_http_target(target: &str) -> bool {
+pub(crate) fn is_http_target(target: &str) -> bool {
     let lower = target.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
 }
@@ -506,14 +544,36 @@ pub(crate) fn validate_start_seconds(start: Option<f64>) -> AppResult<()> {
     Ok(())
 }
 
+fn http_proxy_address(proxy: &str) -> Option<&str> {
+    let (scheme, address) = proxy.split_once("://")?;
+    scheme.eq_ignore_ascii_case("http").then_some(address)
+}
+
+pub(crate) fn validate_ffplay_proxy(proxy_url: Option<&str>) -> AppResult<Option<String>> {
+    let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(address) = http_proxy_address(proxy) else {
+        return Err(AppError::Validation(
+            "ffplay supports only http:// proxies for remote playback".into(),
+        ));
+    };
+    // FFmpeg expects a lowercase scheme. Preserve the authority and credentials verbatim.
+    validate_proxy_url(Some(&format!("http://{address}")))
+}
+
 fn push_input_args(
     args: &mut Vec<String>,
     target: String,
     headers: Option<&FfplayHttpHeaders>,
     start_seconds: Option<f64>,
+    proxy_url: Option<&str>,
 ) -> AppResult<()> {
     let validated = headers.map(FfplayHttpHeaders::validate).transpose()?;
     if is_http_target(&target) {
+        if let Some(proxy) = validate_ffplay_proxy(proxy_url)? {
+            args.extend(["-http_proxy".into(), proxy]);
+        }
         push_http_reconnect_args(args);
         if let Some(headers) = validated {
             push_http_header_args(args, &headers);
@@ -534,7 +594,9 @@ fn push_input_args(
 fn redact_sensitive_ffplay_args(args: &[String]) -> Vec<String> {
     let mut redacted = args.to_vec();
     for (flag, value) in args.iter().zip(redacted.iter_mut().skip(1)) {
-        if flag == "-headers" {
+        if flag == "-http_proxy" {
+            *value = "<redacted>".into();
+        } else if flag == "-headers" {
             *value = value
                 .split("\r\n")
                 .map(|line| {
@@ -562,6 +624,7 @@ pub fn build_ffplay_spec(
     window_title: Option<&str>,
     http_headers: Option<&FfplayHttpHeaders>,
     start_seconds: Option<f64>,
+    proxy_url: Option<&str>,
 ) -> AppResult<ProcessSpec> {
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
@@ -573,7 +636,13 @@ pub fn build_ffplay_spec(
         "-loglevel".to_string(),
         "warning".to_string(),
     ];
-    push_input_args(&mut args, validated_target, http_headers, start_seconds)?;
+    push_input_args(
+        &mut args,
+        validated_target,
+        http_headers,
+        start_seconds,
+        proxy_url,
+    )?;
 
     Ok(ProcessSpec::new(ffplay_path).args(args).no_window(true))
 }
@@ -591,6 +660,7 @@ pub fn build_ffplay_split_specs(
     video_headers: Option<&FfplayHttpHeaders>,
     audio_headers: Option<&FfplayHttpHeaders>,
     start_seconds: Option<f64>,
+    proxy_url: Option<&str>,
 ) -> AppResult<(ProcessSpec, ProcessSpec)> {
     let validated_video = validate_ffplay_target(video_target)?;
     let validated_audio = validate_ffplay_target(audio_target)?;
@@ -602,12 +672,14 @@ pub fn build_ffplay_split_specs(
         validated_video,
         video_headers,
         start_seconds,
+        proxy_url,
     )?;
     push_input_args(
         &mut ffmpeg_args,
         validated_audio,
         audio_headers,
         start_seconds,
+        proxy_url,
     )?;
 
     ffmpeg_args.extend([
@@ -649,6 +721,7 @@ pub fn launch_ffplay(
     window_title: Option<&str>,
     http_headers: Option<&FfplayHttpHeaders>,
     start_seconds: Option<f64>,
+    proxy_url: Option<&str>,
 ) -> AppResult<FfplayLaunchResult> {
     let validated_target = validate_ffplay_target(target)?;
     let sanitized_title = sanitize_window_title(window_title);
@@ -658,6 +731,7 @@ pub fn launch_ffplay(
         Some(&sanitized_title),
         http_headers,
         start_seconds,
+        proxy_url,
     )?;
     let pid = spawn_detached(&spec)?;
 
@@ -684,6 +758,7 @@ pub fn launch_ffplay_split(
     video_headers: Option<&FfplayHttpHeaders>,
     audio_headers: Option<&FfplayHttpHeaders>,
     start_seconds: Option<f64>,
+    proxy_url: Option<&str>,
 ) -> AppResult<FfplayLaunchResult> {
     let validated_video = validate_ffplay_target(video_target)?;
     let validated_audio = validate_ffplay_target(audio_target)?;
@@ -697,13 +772,14 @@ pub fn launch_ffplay_split(
         video_headers,
         audio_headers,
         start_seconds,
+        proxy_url,
     )?;
     let pid = spawn_detached_piped(&ffmpeg_spec, &ffplay_spec)?;
 
     Ok(FfplayLaunchResult {
         pid,
         program: ffplay_spec.program.to_string_lossy().into_owned(),
-        args: ffplay_spec.args,
+        args: redact_sensitive_ffplay_args(&ffplay_spec.args),
         target: validated_video,
         audio_target: Some(validated_audio),
         split_muxed: true,
@@ -1400,6 +1476,37 @@ mod tests {
     }
 
     #[test]
+    fn proxy_blocks_embedded_playback_and_preserves_non_playable_warnings() {
+        let mut info = base_video(vec![]);
+        let resolve = |info: &VideoInfo, proxy| {
+            resolve_html5_preview_with_headers(info, &CookieSource::None, Some(proxy)).0
+        };
+        let http = "http://localhost:8080";
+        assert_eq!(
+            resolve(&info, http).warning_code.as_deref(),
+            Some("NO_PLAYABLE_STREAM")
+        );
+        info.stream_url = Some("https://example.org/media.mp4".into());
+        assert!(resolve_html5_preview(&info, &CookieSource::None).html5_compatible);
+        for proxy in [http, "socks5://localhost:1080", "https://localhost:8080"] {
+            let preview = resolve(&info, proxy);
+            assert_eq!(
+                preview.warning_code.as_deref(),
+                Some("PROXY_PREVIEW_DISABLED")
+            );
+            assert!(preview.warning_message.is_some());
+            assert!(!preview.html5_compatible);
+            assert!(preview.preview_stream.is_none() && preview.thumbnail.is_none());
+            assert_eq!(preview.recommend_ffplay, proxy == http);
+        }
+        info.is_playlist = true;
+        assert_eq!(
+            resolve(&info, http).warning_code.as_deref(),
+            Some("PLAYLIST_NOT_PLAYABLE")
+        );
+    }
+
+    #[test]
     fn top_level_stream_url_fallback_supports_mp4_and_hls_when_formats_empty() {
         let mut mp4_info = base_video(vec![]);
         mp4_info.ext = Some("mp4".into());
@@ -1451,14 +1558,14 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                build_ffplay_spec(path, url, None, Some(&bad), None)
+                build_ffplay_spec(path, url, None, Some(&bad), None, None)
                     .unwrap_err()
                     .code(),
                 "VALIDATION_ERROR"
             );
             for (video, audio) in [(Some(&bad), None), (None, Some(&bad))] {
                 assert_eq!(
-                    build_ffplay_split_specs(path, path, url, url, None, video, audio, None)
+                    build_ffplay_split_specs(path, path, url, url, None, video, audio, None, None)
                         .unwrap_err()
                         .code(),
                     "VALIDATION_ERROR"
@@ -1479,7 +1586,7 @@ mod tests {
         .unwrap();
         let path = Path::new("ffplay.exe");
         let url = "https://cdn.example/video";
-        let spec = build_ffplay_spec(path, url, None, Some(&headers), None).unwrap();
+        let spec = build_ffplay_spec(path, url, None, Some(&headers), None, None).unwrap();
         let redacted = redact_sensitive_ffplay_args(&spec.args);
         assert_eq!(
             &spec.args[spec.args.len() - 6..],
@@ -1502,10 +1609,10 @@ mod tests {
 
         let file = tempfile::NamedTempFile::new().unwrap();
         let local = file.path().to_string_lossy();
-        let spec = build_ffplay_spec(path, &local, None, Some(&headers), None).unwrap();
+        let spec = build_ffplay_spec(path, &local, None, Some(&headers), None, None).unwrap();
         assert_eq!(
             spec.args,
-            build_ffplay_spec(path, &local, None, None, None)
+            build_ffplay_spec(path, &local, None, None, None, None)
                 .unwrap()
                 .args
         );
@@ -1517,6 +1624,7 @@ mod tests {
             None,
             Some(&headers),
             Some(&headers),
+            None,
             None,
         )
         .unwrap();
@@ -1543,12 +1651,48 @@ mod tests {
     }
 
     #[test]
+    fn remote_player_inputs_reject_non_http_proxies_and_local_files_ignore_them() {
+        let dir = tempdir().unwrap();
+        let local = dir.path().join("local.mp4");
+        fs::write(&local, b"clip").unwrap();
+        let local = local.to_str().unwrap();
+        let path = Path::new("ffplay.exe");
+        let url = "https://cdn.example/video";
+        for proxy in ["socks5://localhost:1080", "https://localhost:8080"] {
+            let err = build_ffplay_spec(path, url, None, None, None, Some(proxy)).unwrap_err();
+            assert!(matches!(err, AppError::Validation(msg) if msg.contains("only http://")));
+            assert!(matches!(
+                build_ffplay_split_specs(
+                    path,
+                    path,
+                    local,
+                    url,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(proxy)
+                ),
+                Err(AppError::Validation(_))
+            ));
+            let spec = build_ffplay_spec(path, local, None, None, None, Some(proxy)).unwrap();
+            assert_eq!(
+                spec.args,
+                build_ffplay_spec(path, local, None, None, None, None)
+                    .unwrap()
+                    .args
+            );
+        }
+    }
+
+    #[test]
     fn seek_is_validated_and_applied_to_each_input_once() {
         let path = Path::new("stub");
         let video = "https://example.com/v.mp4";
         let audio = "https://example.com/a.m4a";
-        let single = |s| build_ffplay_spec(path, video, None, None, s);
-        let pair = |s| build_ffplay_split_specs(path, path, video, audio, None, None, None, s);
+        let single = |s| build_ffplay_spec(path, video, None, None, s, None);
+        let pair =
+            |s| build_ffplay_split_specs(path, path, video, audio, None, None, None, s, None);
         for s in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 604800.001] {
             assert!(matches!(single(Some(s)), Err(AppError::Validation(_))));
             assert!(matches!(pair(Some(s)), Err(AppError::Validation(_))));
@@ -1596,6 +1740,7 @@ mod tests {
             Some("My\nVideo\tTitle"),
             None,
             None,
+            None,
         )
         .expect("valid spec");
 
@@ -1631,6 +1776,7 @@ mod tests {
             Some("Local"),
             None,
             None,
+            None,
         )
         .expect("valid local spec");
         assert!(
@@ -1646,7 +1792,7 @@ mod tests {
             "https://cdn.example/a\nb",
             "ftp://x/a.mp4",
         ] {
-            let err = build_ffplay_spec(&ffplay, bad, None, None, None)
+            let err = build_ffplay_spec(&ffplay, bad, None, None, None, None)
                 .expect_err(&format!("must reject '{bad}'"));
             assert_eq!(err.code(), "VALIDATION_ERROR");
         }
@@ -1665,6 +1811,7 @@ mod tests {
             &stub,
             &media.to_string_lossy(),
             Some("Clip Title"),
+            None,
             None,
             None,
         )
@@ -1768,6 +1915,81 @@ mod tests {
     }
 
     #[test]
+    fn ffplay_selects_pairs_only_for_a_playable_resolution_gain() {
+        let mut muxed = make_fmt(
+            "m",
+            "mp4",
+            Some(360),
+            Some("avc1"),
+            Some("aac"),
+            Some("https"),
+            "https://cdn.example/m",
+        );
+        let mut video = make_fmt(
+            "v",
+            "mp4",
+            Some(1080),
+            Some("avc1"),
+            Some("none"),
+            Some("m3u8_native"),
+            "https://cdn.example/v",
+        );
+        let mut audio = make_fmt(
+            "a",
+            "m4a",
+            None,
+            Some("none"),
+            Some("aac"),
+            Some("https"),
+            "https://cdn.example/a",
+        );
+        for fmt in [&mut muxed, &mut video, &mut audio] {
+            fmt.http_headers
+                .insert("Cookie".into(), fmt.format_id.clone());
+        }
+        let mut info = base_video(vec![muxed, video, audio]);
+        for height in [Some(360), Some(720), Some(864), Some(865), Some(1080), None] {
+            info.formats[0].height = height;
+            let (preview, mut streams) =
+                resolve_html5_preview_with_headers(&info, &CookieSource::None, None);
+            assert_eq!(preview.ffplay_stream_url, streams.video_url);
+            assert_eq!(preview.ffplay_audio_url, streams.audio_url);
+            if height.is_some_and(|h| h <= 864) {
+                assert_eq!(streams.video_url, info.formats[1].url);
+                assert_eq!(streams.audio_url, info.formats[2].url);
+                assert_eq!(streams.video_headers.cookie.as_deref(), Some("v"));
+                assert_eq!(streams.audio_headers.cookie.as_deref(), Some("a"));
+                streams.use_muxed_fallback();
+            }
+            assert_eq!(streams.video_url, info.formats[0].url);
+            assert_eq!(streams.video_headers.cookie.as_deref(), Some("m"));
+            assert!(streams.audio_url.is_none() && streams.audio_headers.is_empty());
+        }
+        info.formats[0].height = Some(360);
+        info.formats[1].protocol = Some("http_dash_segments".into());
+        assert_eq!(
+            select_best_ffplay_streams(&info),
+            (info.formats[0].url.clone(), None)
+        );
+        info.formats[1].protocol = Some("m3u8".into());
+        info.formats.pop();
+        assert_eq!(
+            select_best_ffplay_streams(&info),
+            (info.formats[0].url.clone(), None)
+        );
+        info.formats[1].acodec = Some("aac".into());
+        assert_eq!(
+            select_best_ffplay_streams(&info),
+            (info.formats[1].url.clone(), None)
+        );
+        info.formats[0].height = Some(1080);
+        assert_eq!(
+            select_best_ffplay_streams(&info),
+            (info.formats[0].url.clone(), None)
+        );
+    }
+
+    #[test]
     fn split_dash_selector_prefers_non_drc_audio_and_builds_matroska_copy_specs() {
         let mut drc_audio = make_fmt(
             "140-drc",
@@ -1833,6 +2055,7 @@ mod tests {
             Some(&streams.video_headers),
             Some(&streams.audio_headers),
             None,
+            None,
         )
         .expect("build split specs");
 
@@ -1890,6 +2113,7 @@ mod tests {
             &PathBuf::from("ffmpeg.exe"),
             "https://cdn.example/v.mp4",
             "-malicious",
+            None,
             None,
             None,
             None,

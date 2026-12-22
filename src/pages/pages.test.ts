@@ -9,7 +9,6 @@ import {
   setApiTransport,
   setNativeBridge,
   type EventChannelLike,
-  type NativeDropEvent,
 } from "../lib/api";
 import { setLanguage } from "../lib/i18n/index.svelte";
 import {
@@ -34,6 +33,20 @@ import PlayerPage from "./PlayerPage.svelte";
 import QueuePage from "./QueuePage.svelte";
 import SearchPage from "./SearchPage.svelte";
 import TranscriptPage from "./TranscriptPage.svelte";
+
+function drag(type: string, target: EventTarget = window, files: File[] = [], plain = "", uri = "") {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  const types = [files.length && "Files", plain && "text/plain", uri && "text/uri-list"].filter(Boolean);
+  Object.defineProperty(event, "dataTransfer", { value: {
+    files, types, getData: (mime: string) => mime === "text/uri-list" ? uri : plain,
+  } });
+  target.dispatchEvent(event);
+  return event;
+}
+
+function dropPaths(paths: string[]) {
+  return drag("drop", window, paths.map((path) => new File([], path)));
+}
 
 function resetAll() {
   clipboardStore.reset();
@@ -149,6 +162,23 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain("Starts at 01:23"));
     expect(invoke).toHaveBeenCalledWith("resolve_player_preview", expect.objectContaining({ url: row.url }));
     await unmount(app);
+  });
+
+  it("shows the localized proxy warning without creating a media element or suggesting unsupported playback", async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      title: "Demo", webpage_url: row.url, html5_compatible: false, preview_stream: null,
+      ffplay_stream_url: "https://cdn.example/demo.mp4", recommend_ffplay: false,
+      warning_code: "PROXY_PREVIEW_DISABLED", warning_message: "fallback",
+    });
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    uiStore.sendToPlayer(row.url, true, 10);
+    const page = mount(PlayerPage, { target: document.body });
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent)
+      .toContain("Embedded preview is off while a proxy is set"));
+    expect(document.querySelector("video,audio")).toBeNull();
+    expect(document.querySelector('[role="alert"] button')).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    await unmount(page);
   });
 
   it.each(["progressive", "audio_only"])("seeks %s from the reader and passes the offset to ffplay", async kind => {
@@ -499,8 +529,9 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
   });
 
   it("routes native media drops on Studio directly to probing without a queue import", async () => {
-    let drop!: (event: NativeDropEvent) => void;
-    setNativeBridge({ listenNativeFileDrop: async (handler) => { drop = handler; return () => {}; } });
+    setNativeBridge({ createFileDropBridge: () => ({
+      resolve: async (files) => files.map((file) => file.name), dispose: vi.fn(),
+    }) });
     const invoke = vi.fn().mockImplementation(async (cmd) => {
       if (cmd === "get_settings") return createDefaultSettings();
       if (cmd === "get_tools_status") return { managed_bin_dir: "", all_available: true, tools: [] };
@@ -514,17 +545,17 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
     uiStore.navigate("studio");
     const comp = mount(App, { target: document.body });
-    await vi.waitFor(() => expect(drop).toBeTypeOf("function"));
-    drop({ type: "drop", paths: [media.path] });
+    flushSync();
+    dropPaths([media.path]);
     await vi.waitFor(() => expect(studioStore.probeInfo?.path).toBe(media.path));
     await vi.waitFor(() => expect(document.querySelector("main h1")?.textContent).toContain("FFmpeg Studio"));
     expect(invoke).toHaveBeenCalledWith("probe_media_file", { path: media.path });
-    drop({ type: "drop", paths: ["a.mp4", "b.mkv"] });
+    dropPaths(["a.mp4", "b.mkv"]);
     await vi.waitFor(() => expect(studioStore.mergeClips).toHaveLength(2));
     expect(studioStore.activeTab).toBe("merge");
-    drop({ type: "drop", paths: ["c.mov"] });
+    dropPaths(["c.mov"]);
     await vi.waitFor(() => expect(studioStore.mergeClips).toHaveLength(3));
-    drop({ type: "drop", paths: ["tr.ASS"] });
+    dropPaths(["tr.ASS"]);
     await vi.waitFor(() => expect(studioStore.activeTab).toBe("subtitles"));
     expect(studioStore.subtitlePath).toBe("tr.ASS");
     expect(invoke.mock.calls.some(([cmd]) => cmd === "import_queue_drop")).toBe(false);
@@ -886,13 +917,72 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     const comp = mount(App, { target: document.body });
     flushSync();
     uiStore.openSettings("general");
-    queueStore.postQueueCountdown = { active: true, action: "quit_app", remaining_seconds: 22, total_seconds: 30 };
+    queueStore.postQueueCountdown = { active: true, waiting: false, action: "quit_app", remaining_seconds: 22, total_seconds: 30 };
     flushSync();
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Quit App");
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     await vi.waitFor(() => expect(queueStore.postQueueCountdown.active).toBe(false));
     expect(invoke).toHaveBeenCalledWith("cancel_post_queue_action", undefined);
     expect(uiStore.settingsOpen).toBe(true);
+    await unmount(comp);
+  });
+
+  it("DownloadPage combines warnings with archived counts and keeps the result list", async () => {
+    downloadsStore.lastResult = {
+      download_id: "mixed", history_entries: [], skipped_archive_count: 3, existing_file_count: 1, failed_count: 2,
+      items: [{ title: "Already here", ext: "mp4", size_mb: 1, url: "https://example.org", output_dir: "D:/media" }],
+    };
+    const comp = mount(DownloadPage, { target: document.body });
+    flushSync();
+    expect(document.body.textContent).toContain("Downloaded: 0. Already archived: 3. Some items failed: 2. File already existed, not downloaded again: 1.");
+    expect(document.body.textContent).toContain("Already here");
+    const original = { ...downloadsStore.lastResult.items[0], file_path: "D:/media/one.mp4" };
+    downloadsStore.lastResult = { ...downloadsStore.lastResult, items: [original, original] };
+    flushSync();
+    expect(document.body.textContent).toContain("Downloaded: 1.");
+    expect(document.body.textContent?.match(/Already here/g)).toHaveLength(1);
+    downloadsStore.lastResult = { ...downloadsStore.lastResult, items: [], existing_file_count: 0 };
+    flushSync();
+    expect(document.body.textContent).toContain("Downloaded: 0. Already archived: 3. Some items failed: 2.");
+    await unmount(comp);
+  });
+
+  it("QueuePage shows Done warnings from status events and clears them on requeue", async () => {
+    setLanguage("tr");
+    queueStore.items = [{
+      id: "q", title: "Video", url: "https://example.org", options: createDefaultDownloadOptions(),
+      status: "downloading", progress_pct: 10, sort_order: 0, created_at: "", updated_at: "",
+    }];
+    const comp = mount(QueuePage, { target: document.body });
+    queueStore.handleEvent({
+      event: "item_status_changed", item_id: "q", status: "done", progress_pct: 100,
+      failed_count: 2, existing_file_count: 1, overall_progress_pct: 100,
+    });
+    flushSync();
+    expect(document.body.textContent).toContain("İndirilemeyen öğe: 2. Dosya zaten vardı, yeniden indirilmedi: 1.");
+    queueStore.handleEvent({
+      event: "item_status_changed", item_id: "q", status: "queued", progress_pct: 0,
+      failed_count: 0, existing_file_count: 0, overall_progress_pct: 0,
+    });
+    flushSync();
+    expect(document.body.textContent).not.toContain("İndirilemeyen öğe");
+    expect(queueStore.items[0]).toMatchObject({ failed_count: 0, existing_file_count: 0 });
+    await unmount(comp);
+  });
+
+  it("QueuePage keeps the waiting action selected and editable across snapshots and events", async () => {
+    const countdown = { active: false, waiting: true, action: "sleep_system" as const, remaining_seconds: 0, total_seconds: 0 };
+    queueStore.applySnapshot({ summary: queueStore.summary, items: [], schedule: { active: false },
+      post_queue_action: "sleep_system", post_queue_countdown: countdown });
+    const comp = mount(QueuePage, { target: document.body });
+    flushSync();
+    const select = document.querySelector('option[value="sleep_system"]')!.closest("select")!;
+    expect(select.value).toBe("sleep_system");
+    expect(select.disabled).toBe(false);
+    expect(document.body.textContent).toContain("Waiting for other tasks to finish");
+    queueStore.handleEvent({ event: "post_queue_countdown", countdown: { ...countdown, action: "quit_app" } });
+    flushSync();
+    expect(select.value).toBe("quit_app");
     await unmount(comp);
   });
 
@@ -907,7 +997,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     select.dispatchEvent(new Event("change", { bubbles: true }));
     await vi.waitFor(() => expect(queueStore.postQueueAction).toBe("sleep_system"));
     expect(invoke).toHaveBeenCalledWith("set_post_queue_action", { action: "sleep_system" });
-    queueStore.postQueueCountdown = { active: true, action: "sleep_system", remaining_seconds: 23, total_seconds: 30 };
+    queueStore.postQueueCountdown = { active: true, waiting: false, action: "sleep_system", remaining_seconds: 23, total_seconds: 30 };
     flushSync();
     expect(document.body.textContent).toContain("23s");
     expect(select.disabled).toBe(true);
@@ -1201,15 +1291,75 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     unmount(lComp);
   });
 
+  it("prioritizes browser URLs over virtual files and leaves editable text alone", async () => {
+    const resolve = vi.fn();
+    setNativeBridge({ createFileDropBridge: () => ({ resolve, dispose: vi.fn() }) });
+    const comp = mount(App, { target: document.body });
+    flushSync();
+    const input = document.body.appendChild(document.createElement("input"));
+    expect(drag("dragover", input, [], "hello").defaultPrevented).toBe(false);
+    expect(drag("drop", input, [], "hello").defaultPrevented).toBe(false);
+    const files = [new File([], "image.png")];
+    for (const [plain, uri] of [["Title", "# comment\nhttps://example.com/a"], ["https://example.com/b", "file:///image.png"]]) {
+      expect(drag("drop", input, files, plain, uri).defaultPrevented).toBe(true);
+      expect(downloadsStore.options.url).toBe(plain.startsWith("https") ? plain : "https://example.com/a");
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    await unmount(comp);
+  });
+
+  it("ignores internal drags and resets the overlay across children, removal, leave and blur", async () => {
+    const comp = mount(App, { target: document.body });
+    flushSync();
+    const input = document.body.appendChild(document.createElement("input"));
+    const source = document.body.appendChild(document.createElement("a"));
+    const url = "https://example.org/external";
+    drag("dragstart", source);
+    drag("dragenter", input, [], url);
+    expect(uiStore.dragActive).toBe(false);
+    expect(drag("drop", input, [], url).defaultPrevented).toBe(false);
+    expect(downloadsStore.options.url).not.toBe(url);
+    drag("dragstart", source);
+    source.remove();
+    drag("dragenter", document.body, [], url);
+    expect(uiStore.dragActive).toBe(true);
+    drag("dragenter", input, [], "", url);
+    drag("dragleave", document.body);
+    expect(uiStore.dragActive).toBe(true);
+    drag("dragleave", input);
+    expect(uiStore.dragActive).toBe(false);
+    drag("dragenter", window, [], url);
+    window.dispatchEvent(new Event("blur"));
+    expect(uiStore.dragActive).toBe(false);
+    drag("dragenter", window, [], url);
+    drag("drop", window, [], url);
+    expect(uiStore.dragActive).toBe(false);
+    expect(downloadsStore.options.url).toBe(url);
+    await unmount(comp);
+  });
+
+  it("falls back to bounded .txt reads and reports inaccessible media without WebView2", async () => {
+    const comp = mount(App, { target: document.body });
+    flushSync();
+    const imported = vi.spyOn(queueStore, "importText").mockResolvedValue(null);
+    const text = vi.fn().mockResolvedValue("https://example.org/a\nhttps://example.org/b");
+    const small = Object.assign(new File([], "urls.TXT"), { text });
+    const big = Object.assign(new File([new Uint8Array(2 * 1024 * 1024 + 1)], "big.txt"), { text });
+    expect(drag("drop", document.body, [small, big]).defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(imported).toHaveBeenCalledWith("https://example.org/a\nhttps://example.org/b", expect.anything()));
+    expect(text).toHaveBeenCalledTimes(1);
+    toastStore.clear();
+    expect(dropPaths(["video.mp4"]).defaultPrevented).toBe(true);
+    await vi.waitFor(() => expect(toastStore.items.some((item) => item.variant === "error" && item.message.includes("file picker"))).toBe(true));
+    imported.mockRestore();
+    await unmount(comp);
+  });
+
   it("App window-wide drag & drop handles native .txt file drop and deduplicated browser link drop", async () => {
-    let nativeDropCb: ((event: NativeDropEvent) => void) | null = null;
     const dropCalls: unknown[] = [];
 
     setNativeBridge({
-      listenNativeFileDrop: async (handler) => {
-        nativeDropCb = handler;
-        return () => {};
-      },
+      createFileDropBridge: () => ({ resolve: async () => ["C:/Temp/urls.txt"], dispose: vi.fn() }),
     });
 
     setApiTransport({
@@ -1285,16 +1435,9 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     const comp = mount(App, { target });
     flushSync();
 
-    await vi.waitFor(() => {
-      expect(nativeDropCb).not.toBeNull();
-    });
-
     // 1. Native .txt file drop -> triggers import_queue_drop with paths
     downloadsStore.options.custom_format = "137+140";
-    (nativeDropCb as ((e: NativeDropEvent) => void) | null)?.({
-      type: "drop",
-      paths: ["C:/Temp/urls.txt"],
-    });
+    expect(dropPaths(["urls.txt"]).defaultPrevented).toBe(true);
     await vi.waitFor(() => {
       expect(dropCalls).toHaveLength(1);
     });

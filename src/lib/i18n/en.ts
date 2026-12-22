@@ -112,6 +112,8 @@ export const en = {
   "studio.videoCodec": "Video codecs differ or are unknown.",
   "studio.dimensions": "Video resolutions differ or are unknown.",
   "studio.audioMismatch": "Audio tracks are missing or use different or unknown codecs.",
+  "studio.videoParams": "Video timing, pixel format or rotation differs.",
+  "studio.audioParams": "Audio sample rate, channels or timing differ.",
   "studio.switchEncode": "Switch to Re-encode",
   "studio.runMerge": "Merge Clips",
   "studio.trimming": "Exporting selection",
@@ -263,6 +265,10 @@ export const en = {
   "streams.webmHint": "WebM does not support this codec. Try MKV.",
   "download.skippedArchiveToast": "Already in the download archive. Skipped: {count}.",
   "download.skippedArchiveNotice": "No new files downloaded. Videos already recorded in the download archive: {count}.",
+  "download.downloadedCount": "Downloaded: {downloaded}.",
+  "download.failedCount": "Some items failed: {count}.",
+  "download.existingCount": "File already existed, not downloaded again: {count}.",
+  "download.resultFiles": "Result files",
   "download.completedWithSkippedToast": "Downloaded: {downloaded}. Already archived: {skipped}.",
   "queue.duplicateWarning": "This link is already queued or downloading.",
   "queue.addAnyway": "Add Anyway",
@@ -274,6 +280,7 @@ export const en = {
   "queue.oneShot": "Applies once. You have 30 seconds to cancel quitting or putting the PC to sleep.",
   "queue.actionSet": "When queue finishes: {action}",
   "queue.actionCancelled": "Post-queue action cancelled.",
+  "queue.waiting": "Waiting for other tasks to finish",
   "queue.countdown": "Time remaining",
   "queue.seconds": "{seconds}s",
   "queue.cancelNote": "Starting a download also cancels this action.",
@@ -359,6 +366,7 @@ export const en = {
   "drop.overlaySubtitle": "Release anywhere to import links directly into your download queue",
   "drop.imported": "Imported {added} URL(s) into the queue",
   "drop.importedDetails": "Imported {added} URL(s) ({duplicates} duplicates, {skipped} skipped)",
+  "drop.fileError": "Could not read the dropped file. Use the file picker or drop a .txt file up to 2 MB.",
   "drop.noValidUrls": "No valid http(s) URLs found in dropped content",
   "drop.urlFilled": "URL placed in the active workspace",
 
@@ -663,6 +671,8 @@ export const en = {
     "Only separate video and audio (DASH) streams are available. Use external ffplay for playback.",
   "player.warning.UNSUPPORTED_HTML5_STREAM":
     "No HTML5-compatible codec/protocol was found for embedded preview. Open in external ffplay.",
+  "player.warning.PROXY_PREVIEW_DISABLED":
+    "Embedded preview is off while a proxy is set, because it would connect without the proxy. ffplay works with http:// proxies.",
   "player.warning.PLAYLIST_NOT_PLAYABLE":
     "Playlists cannot be previewed directly. Pick an individual video URL instead.",
   "player.warning.NO_PLAYABLE_STREAM": "No playable media stream URL was found for this item.",

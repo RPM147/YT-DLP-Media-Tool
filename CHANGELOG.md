@@ -4,6 +4,29 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Quitting or putting the PC to sleep after the queue now waits for other tasks and restarts the full countdown when they finish.
+- Browser links can be dropped into the app on Windows again. File drops still work in Studio.
+- ffplay now prefers higher-resolution streams and keeps audio when FFmpeg is missing and a combined stream is available.
+- Trim times and playlist selections no longer carry over to other links or batch imports.
+- Metadata, playlists, search, transcripts and player resolution now use your proxy. Embedded preview stays off while a proxy is set. External playback supports `http://` proxies.
+- Launching the app again brings the existing window forward without requeuing active downloads.
+- Timestamped YouTube auto-captions now show each rolling line once, at its first appearance.
+- Non-Latin transcript titles keep their characters when no ASCII slug is available. Channels previously saved under `untitled` now get their own folders.
+- Resuming a transcript archive now checks video IDs so new uploads and title collisions no longer cause the wrong video to be skipped or overwritten.
+- New files include the video ID in their name by default to keep videos with the same title separate. Existing files are not renamed. Downloads now warn when a file already exists.
+- MP4 downloads now prefer higher resolutions, including 1440p and 2160p, when available.
+- Trimmed clips now include the time range in the default filename and no longer mark the full video as archived.
+- Playlist downloads keep completed files in history and show how many entries failed, including in the queue.
+- FFmpeg Studio keeps portrait phone clips upright in a portrait frame when merging.
+- Lossless merges now flag incompatible video and audio settings that can change playback speed or pitch.
+- Switchable and burned-in subtitles now support UTF-16 and legacy encodings such as Turkish Windows-1254.
+- Opus and Ogg audio with cover art can now be split, trimmed and merged.
+- FLAC files report the correct duration after splitting, trimming or merging.
+- Opus extraction now handles 5.1 (side) audio and high bitrate settings for mono tracks.
+- Snapshots near the end of a video now use the last available frame when needed.
+
 ## [3.5.0] - 2026-12-22
 
 ### Added

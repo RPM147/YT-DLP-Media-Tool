@@ -339,7 +339,7 @@ describe("typed IPC client & single app-wide Channel subscription manager", () =
       items: [],
       schedule: { active: false },
       post_queue_action: "none",
-      post_queue_countdown: { active: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
+      post_queue_countdown: { active: false, waiting: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
     };
 
     const mockTranscriptSnap: TranscriptQueueSnapshot = {

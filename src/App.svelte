@@ -3,7 +3,7 @@
   import {
     getAppInfo,
     isTauriRuntime,
-    listenNativeFileDrop,
+    createFileDropBridge,
     parseAppError,
   } from "./lib/api";
   import ClipboardBanner from "./lib/components/ClipboardBanner.svelte";
@@ -39,24 +39,36 @@
   import QueuePage from "./pages/QueuePage.svelte";
   import SearchPage from "./pages/SearchPage.svelte";
 
-  let domDragDepth = 0;
+  const internalType = "application/x-rpm-internal-drag";
+  let dragSource: Node | null = null;
+  let dragTarget: EventTarget | null = null;
+  let fileBridge: ReturnType<typeof createFileDropBridge> | undefined;
 
   function resetDomDrag() {
-    domDragDepth = 0;
+    dragSource = null;
+    dragTarget = null;
     uiStore.dragActive = false;
   }
 
-  function hasImportableDragData(e: DragEvent): boolean {
-    const types = e.dataTransfer?.types;
-    if (!types || types.length === 0) {
-      return true;
-    }
-    const list = Array.from(types);
-    return (
-      list.includes("Files") ||
-      list.includes("text/uri-list") ||
-      list.includes("text/plain")
-    );
+  function onDragStart(e: DragEvent) {
+    resetDomDrag();
+    dragSource = e.target instanceof Node ? e.target : document;
+    // A removed source may never bubble dragend. The marker survives even
+    // then, but is absent from the next external drag.
+    e.dataTransfer?.setData?.(internalType, "1");
+    queueMicrotask(() => { if (e.defaultPrevented) resetDomDrag(); });
+  }
+
+  function internalDrag(e: DragEvent): boolean {
+    if (dragSource && !dragSource.isConnected) dragSource = null;
+    return !!dragSource || !!e.dataTransfer?.types?.includes(internalType);
+  }
+
+  function editable(e: DragEvent): boolean {
+    const target = e.target;
+    return target instanceof HTMLElement && (target.isContentEditable ||
+      ((target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)
+        && !target.disabled && !target.readOnly && target.type !== "file"));
   }
 
   async function handleDroppedContent(paths: string[], text: string | null) {
@@ -105,7 +117,7 @@
       return;
     }
 
-    const opts = { ...downloadsStore.buildCurrentOptions(), custom_format: null };
+    const opts = downloadsStore.buildBatchOptions();
     if (cleanPaths.length > 0) {
       await queueStore.importDrop(cleanPaths, cleanText, opts);
     } else if (cleanText) {
@@ -113,53 +125,82 @@
     }
   }
 
-  function onWindowDragEnter(e: DragEvent) {
-    if (!hasImportableDragData(e)) return;
-    e.preventDefault();
-    domDragDepth += 1;
-    uiStore.dragActive = true;
-  }
-
-  function onWindowDragOver(e: DragEvent) {
-    if (!hasImportableDragData(e)) return;
-    e.preventDefault();
-    if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = "copy";
+  function onWindowDrag(e: DragEvent) {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const types = Array.from(dt.types ?? []);
+    const files = types.includes("Files") || !!dt.files?.length;
+    if (internalDrag(e)) {
+      if (files) e.preventDefault();
+      return;
     }
+    dragTarget = e.target;
+    const text = types.includes("text/plain");
+    const link = types.includes("text/uri-list");
+    uiStore.dragActive = files || link || (text && !editable(e));
+    if (!uiStore.dragActive) return;
+    e.preventDefault();
+    dt.dropEffect = "copy";
   }
 
   function onWindowDragLeave(e: DragEvent) {
-    if (!uiStore.dragActive) return;
-    e.preventDefault();
-    domDragDepth = Math.max(0, domDragDepth - 1);
-    if (domDragDepth === 0) {
-      uiStore.dragActive = false;
-    }
+    // Chromium enters the next child before leaving the previous one.
+    if (e.relatedTarget || e.target !== dragTarget) return;
+    dragTarget = null;
+    uiStore.dragActive = false;
   }
 
-  async function onWindowDrop(e: DragEvent) {
-    e.preventDefault();
-    domDragDepth = 0;
-    uiStore.dragActive = false;
+  async function handleFiles(files: File[]) {
+    if (!files.length || files.length > 200) {
+      toastStore.error(t("drop.fileError"));
+      return;
+    }
+    const paths = await fileBridge?.resolve(files).catch(() => null);
+    if (!fileBridge) return;
+    if (paths) {
+      await handleDroppedContent(paths, null);
+      return;
+    }
+    const chunks: string[] = [];
+    let failed = false;
+    for (const file of files) {
+      if (!/\.txt$/i.test(file.name) || file.size > 2 * 1024 * 1024) {
+        failed = true;
+        continue;
+      }
+      try {
+        chunks.push(await file.text());
+      } catch {
+        failed = true;
+      }
+    }
+    if (!fileBridge) return;
+    if (failed) toastStore.error(t("drop.fileError"));
+    if (chunks.length) await handleDroppedContent([], chunks.join("\n"));
+  }
 
+  function onWindowDrop(e: DragEvent) {
+    const internal = internalDrag(e);
+    resetDomDrag();
     const dt = e.dataTransfer;
     if (!dt) return;
-
-    // Native file drops inside Tauri are handled by onDragDropEvent (with real FS paths);
-    // here we handle dragged browser links/text (preferring text/uri-list when populated to avoid
-    // duplicating single links across text/uri-list + text/plain).
-    const rawUriList = dt.getData("text/uri-list");
-    const cleanedUriLines = rawUriList
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !line.startsWith("#"));
-    const plainText = dt.getData("text/plain").trim();
-    const combinedText =
-      cleanedUriLines.length > 0 ? cleanedUriLines.join("\n") : plainText;
-
-    if (combinedText) {
-      await handleDroppedContent([], combinedText);
+    const files = Array.from(dt.files ?? []);
+    const hasFiles = files.length > 0 || dt.types?.includes("Files");
+    if (hasFiles) e.preventDefault();
+    if (internal) {
+      if (!editable(e)) e.preventDefault();
+      return;
     }
+    const uri = dt.getData("text/uri-list").split(/\r?\n/)
+      .map((line) => line.trim()).filter((line) => line && !line.startsWith("#")).join("\n");
+    const plain = dt.getData("text/plain").trim();
+    const link = [uri, plain].find((value) => /https?:\/\/\S+/i.test(value));
+    if (!link && !hasFiles && editable(e)) return;
+    e.preventDefault();
+    // Read the data and post the File objects before yielding to the browser.
+    if (link) void handleDroppedContent([], link);
+    else if (hasFiles) void handleFiles(files);
+    else if (uri || plain) void handleDroppedContent([], uri || plain);
   }
 
   function onWindowKeyDown(e: KeyboardEvent) {
@@ -185,7 +226,14 @@
 
   onMount(() => {
     let disposed = false;
-    let unlistenNativeDrop: (() => void) | null = null;
+    fileBridge = createFileDropBridge();
+    // Capture drops before any child can stop propagation or navigate the webview.
+    window.addEventListener("dragstart", onDragStart, true);
+    window.addEventListener("dragenter", onWindowDrag, true);
+    window.addEventListener("dragover", onWindowDrag, true);
+    window.addEventListener("dragleave", onWindowDragLeave, true);
+    window.addEventListener("drop", onWindowDrop, true);
+    window.addEventListener("dragend", resetDomDrag, true);
 
     const bootstrap = async () => {
       uiStore.isTauri = isTauriRuntime();
@@ -213,26 +261,6 @@
           transcriptsStore.init(),
           historyStore.refresh(),
         ]);
-
-        try {
-          const unlisten = await listenNativeFileDrop((event) => {
-            if (event.type === "enter") {
-              uiStore.dragActive = true;
-            } else if (event.type === "leave") {
-              uiStore.dragActive = false;
-            } else if (event.type === "drop") {
-              uiStore.dragActive = false;
-              void handleDroppedContent(event.paths, null);
-            }
-          });
-          if (disposed) {
-            unlisten();
-          } else {
-            unlistenNativeDrop = unlisten;
-          }
-        } catch (err) {
-          logsStore.append("app", "warn", `File drop listener unavailable: ${parseAppError(err).message}`);
-        }
       } else {
         await clipboardStore.init();
         logsStore.append("app", "info", t("app.browserPreviewNotice"));
@@ -243,18 +271,21 @@
 
     return () => {
       disposed = true;
-      unlistenNativeDrop?.();
+      window.removeEventListener("dragstart", onDragStart, true);
+      window.removeEventListener("dragenter", onWindowDrag, true);
+      window.removeEventListener("dragover", onWindowDrag, true);
+      window.removeEventListener("dragleave", onWindowDragLeave, true);
+      window.removeEventListener("drop", onWindowDrop, true);
+      window.removeEventListener("dragend", resetDomDrag, true);
+      resetDomDrag();
+      fileBridge?.dispose();
+      fileBridge = undefined;
     };
   });
 </script>
 
 <svelte:window
-  ondragenter={onWindowDragEnter}
-  ondragover={onWindowDragOver}
-  ondragleave={onWindowDragLeave}
-  ondragend={resetDomDrag}
   onblur={resetDomDrag}
-  ondrop={(e) => void onWindowDrop(e)}
   onkeydown={onWindowKeyDown}
 />
 

@@ -118,7 +118,7 @@ function recomputeSummary(
 }
 
 const EMPTY_COUNTDOWN: PostQueueCountdownStatus = {
-  active: false, action: "none", remaining_seconds: 0, total_seconds: 0,
+  active: false, waiting: false, action: "none", remaining_seconds: 0, total_seconds: 0,
 };
 
 class QueueStore {
@@ -228,6 +228,7 @@ class QueueStore {
 
       case "post_queue_countdown":
         this.postQueueCountdown = event.countdown;
+        if (event.countdown.waiting) this.postQueueAction = event.countdown.action;
         if (!event.countdown.active) this.postQueueCancelError = "";
         break;
 
@@ -316,6 +317,8 @@ class QueueStore {
             ...item,
             status: event.status,
             progress_pct: event.progress_pct,
+            failed_count: event.failed_count ?? 0,
+            existing_file_count: event.existing_file_count ?? 0,
             title: event.title ?? item.title,
             error_msg: event.error_msg ?? null,
           };

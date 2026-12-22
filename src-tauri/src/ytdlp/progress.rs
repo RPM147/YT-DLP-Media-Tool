@@ -50,6 +50,7 @@ pub enum ParsedOutputLine {
     CompletedItem(CompletionRecord),
     SubtitleFile(String),
     Destination(String),
+    ExistingFile(String),
     ArchiveSkipped(String),
     Other,
 }
@@ -114,7 +115,7 @@ pub fn parse_ytdlp_line(raw_line: &str) -> ParsedOutputLine {
     }
 
     if let Some(dest) = parse_destination_line(trimmed) {
-        return ParsedOutputLine::Destination(dest);
+        return dest;
     }
 
     if trimmed
@@ -534,18 +535,18 @@ fn extract_quoted_path(text: &str) -> Option<String> {
     }
 }
 
-fn parse_destination_line(trimmed: &str) -> Option<String> {
+fn parse_destination_line(trimmed: &str) -> Option<ParsedOutputLine> {
     let rest = trimmed.strip_prefix("[download]")?.trim();
     if let Some(path) = rest.strip_prefix("Destination:") {
         let p = path.trim();
         if !p.is_empty() {
-            return Some(p.to_string());
+            return Some(ParsedOutputLine::Destination(p.to_string()));
         }
     }
-    if let Some(path) = rest.strip_suffix("has already been downloaded") {
+    if let Some(path) = rest.strip_suffix(" has already been downloaded") {
         let p = path.trim();
         if !p.is_empty() {
-            return Some(p.to_string());
+            return Some(ParsedOutputLine::ExistingFile(p.to_string()));
         }
     }
     None

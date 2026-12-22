@@ -1,9 +1,9 @@
 // 100% type-compatible mirror of Rust Tauri v2 backend models (`src-tauri/src/`).
 
-export const DEFAULT_OUTPUT_TEMPLATE = "%(title)s.%(ext)s";
+export const DEFAULT_OUTPUT_TEMPLATE = "%(title)s [%(id)s].%(ext)s";
 export const OUTPUT_TEMPLATE_PRESETS = [
   DEFAULT_OUTPUT_TEMPLATE,
-  "%(title)s [%(id)s].%(ext)s",
+  "%(title)s.%(ext)s",
   "%(uploader)s/%(title)s [%(id)s].%(ext)s",
 ] as const;
 
@@ -242,6 +242,7 @@ export interface SettingsBundleImportResult {
 }
 
 export interface AppSettings extends AdvancedDownloadOptions {
+  output_template_revision: number;
   routing_rules: AutoRoutingRule[];
   llm_prompt_recipes: LlmPromptRecipe[];
   download_presets: DownloadPreset[];
@@ -424,6 +425,8 @@ export interface DownloadedFileInfo {
 }
 
 export interface DownloadResult {
+  failed_count?: number;
+  existing_file_count?: number;
   skipped_archive_count: number;
   download_id: string;
   items: DownloadedFileInfo[];
@@ -488,6 +491,8 @@ export interface QueueItem {
   options: DownloadOptions;
   status: QueueItemStatus;
   progress_pct: number;
+  failed_count?: number;
+  existing_file_count?: number;
   error_msg?: string | null;
   sort_order: number;
   created_at: string;
@@ -524,6 +529,7 @@ export interface ScheduleStatus {
 export type PostQueueAction = "none" | "open_folder" | "quit_app" | "sleep_system";
 
 export interface PostQueueCountdownStatus {
+  waiting: boolean;
   active: boolean;
   action: PostQueueAction;
   remaining_seconds: number;
@@ -590,6 +596,8 @@ export type QueueEvent =
       item_id: string;
       status: QueueItemStatus;
       progress_pct: number;
+      failed_count?: number;
+      existing_file_count?: number;
       title?: string | null;
       error_code?: string | null;
       error_msg?: string | null;
@@ -991,6 +999,7 @@ export function normalizeAdvancedOptions(
 
 export function createDefaultSettings(): AppSettings {
   return {
+    output_template_revision: 1,
     routing_rules: [],
     llm_prompt_recipes: [],
     download_presets: [],
@@ -1143,7 +1152,7 @@ export function isToolMissingError(err: unknown): boolean {
 
 export const STUDIO_MEDIA_EXTENSIONS = [
   "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "flv",
-  "mp3", "m4a", "mka", "aac", "flac", "wav", "opus", "ogg",
+  "mp3", "m4a", "mka", "aac", "flac", "wav", "opus", "ogg", "oga",
 ] as const;
 export const MAX_CUSTOM_PROMPT_RECIPES = 30;
 
@@ -1173,6 +1182,13 @@ export interface MediaProbeInfo {
   audio_codec?: string;
   width?: number;
   height?: number;
+  rotation?: 0 | 90 | 180 | 270;
+  video_duration_seconds?: number;
+  video_time_base?: string;
+  pixel_format?: string;
+  audio_time_base?: string;
+  audio_sample_rate?: number;
+  audio_channels?: number;
   audio_bitrate?: number;
   chapters: ChapterInfo[];
 }

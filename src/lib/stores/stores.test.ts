@@ -56,6 +56,47 @@ describe("Svelte 5 Runes stores", () => {
     resetAllStores();
   });
 
+  it("clears the selection when switching URLs, including after undoing a route", () => {
+    settingsStore.data.routing_rules = [
+      { id: "site", name: "Site", enabled: true, host_pattern: "youtu.be", output_dir: "D:/Videos" },
+    ];
+    downloadsStore.setClipHandoff("https://youtu.be/a", 5, 31);
+    downloadsStore.setPlaylistItems("2");
+    expect(downloadsStore.appliedRoutingRule).not.toBeNull();
+    downloadsStore.setUrl("https://example.org/b");
+    expect(downloadsStore.options).toMatchObject({ playlist_items: null, start_time: null, end_time: null });
+  });
+
+  it("preserves the selection for the same URL through whitespace changes and metadata refresh", async () => {
+    const url = "https://example.org/a";
+    setApiTransport({ invoke: vi.fn().mockResolvedValue({ title: "A", webpage_url: url }),
+      createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    downloadsStore.setUrl(url);
+    const selection = { playlist_items: "2", start_time: "00:05", end_time: "00:31" };
+    Object.assign(downloadsStore.options, selection);
+    downloadsStore.setUrl("  " + url + " ");
+    expect(downloadsStore.buildCurrentOptions(url)).toMatchObject(selection);
+    await downloadsStore.fetchInfo(url);
+    expect(downloadsStore.options).toMatchObject(selection);
+  });
+
+  it("isolates overrides and batch imports without changing the current selection", () => {
+    downloadsStore.setClipHandoff("https://example.org/a", 5, 31);
+    downloadsStore.setPlaylistItems("2");
+    const empty = { playlist_items: null, start_time: null, end_time: null };
+    expect(downloadsStore.buildCurrentOptions("https://example.org/b")).toMatchObject(empty);
+    expect(downloadsStore.buildBatchOptions()).toMatchObject(empty);
+    expect(downloadsStore.buildCurrentOptions()).toMatchObject({ playlist_items: "2", start_time: "00:05", end_time: "00:31" });
+  });
+
+  it("applies the clip handoff after switching to its URL", () => {
+    downloadsStore.setUrl("https://example.org/a");
+    downloadsStore.setPlaylistItems("3");
+    const url = "https://example.org/b";
+    downloadsStore.setClipHandoff(url, 10, 30);
+    expect(downloadsStore.buildCurrentOptions()).toMatchObject({ url, start_time: "00:10", end_time: "00:30", playlist_items: null });
+  });
+
   it("routes by host then upgrades on metadata and undoes to the original options", async () => {
     const url = "https://youtu.be/demo";
     const info = { title: "Episode", uploader: "İzmir", duration: 20, webpage_url: "https://youtube.com/demo" };
@@ -253,6 +294,34 @@ describe("Svelte 5 Runes stores", () => {
     expect(s).toMatchObject({ trimMode: "lossless", trimStartTime: null, trimEndTime: null,
       trimOutputName: "", trimSnapshotFormat: "png", audioFormat: "mp3", audioUseTrimRange: false,
       audioNormalizeLoudness: false, audioTargetLufs: -14, subtitlePath: "", subtitleMode: "soft", subtitleLanguage: "" });
+  });
+
+  it("requires matching video and audio parameters for lossless merges", () => {
+    const s = studioStore;
+    const probe = { ...media, video_codec: "h264", audio_codec: "aac", width: 1280, height: 720,
+      rotation: 0 as const, video_time_base: "1/90000", pixel_format: "yuv420p",
+      audio_time_base: "1/48000", audio_sample_rate: 48000, audio_channels: 2 };
+    s.mergeClips = [{ id: "1", probe }, { id: "2", probe: { ...probe } }];
+    expect(s.mergeCompatibility).toBe("safe");
+    for (const [key, value, status] of [
+      ["rotation", 180, "videoParams"], ["video_time_base", "1/1000", "videoParams"],
+      ["pixel_format", "yuv444p", "videoParams"], ["audio_time_base", "1/44100", "audioParams"],
+      ["audio_sample_rate", 44100, "audioParams"], ["audio_channels", 1, "audioParams"],
+    ] as const) {
+      for (const candidate of [value, undefined]) {
+        s.mergeClips[1].probe = { ...probe, [key]: candidate };
+        expect(s.mergeCompatibility, key).toBe(status);
+        expect(s.canConcat).toBe(false);
+        s.mergeMode = "reencode";
+        expect(s.canConcat).toBe(true);
+        s.mergeMode = "lossless";
+      }
+      s.mergeClips[0].probe = { ...probe, [key]: undefined };
+      expect(s.mergeCompatibility, key).toBe("safe");
+      s.mergeClips[0].probe = probe;
+    }
+    s.mergeClips[1].probe = { ...probe, rotation: 90, audio_codec: "opus" };
+    expect(s.mergeCompatibility).toBe("audioMismatch");
   });
 
   it("probes in order, checks stream compatibility, moves and removes clips by identity", async () => {
@@ -606,6 +675,23 @@ describe("Svelte 5 Runes stores", () => {
     expect(toastStore.items[0]).toMatchObject({ variant: "warning", message: t("settings.archivePathCleared") });
   });
 
+  it.each([
+    [2, 1, 3, 2, "Downloaded: 1. Already archived: 3. Some items failed: 2. File already existed, not downloaded again: 1."],
+    [1, 0, 2, 0, "Downloaded: 0. Already archived: 2. Some items failed: 1."],
+    [0, 1, 0, 1, "Downloaded: 0. File already existed, not downloaded again: 1."],
+  ] as const)("warns for %i failures, %i existing files and %i skipped", async (failed, existing, skipped, total, message) => {
+    setLanguage("en");
+    const invoke = vi.fn().mockResolvedValueOnce({
+      items: Array.from({ length: total }, () => ({ title: "Video" })),
+      skipped_archive_count: skipped, failed_count: failed, existing_file_count: existing,
+    }).mockResolvedValue([]);
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    downloadsStore.setUrl("https://example.org/list");
+    await downloadsStore.startDownload();
+    expect(toastStore.items).toMatchObject([{ variant: "warning", message }]);
+    expect(downloadsStore.status).toBe("completed");
+  });
+
   it("distinguishes entirely archived downloads from partial skips in toasts and logs", async () => {
     const invoke = vi.fn().mockResolvedValueOnce({ items: [], skipped_archive_count: 2 })
       .mockResolvedValueOnce({ items: [{ title: "New" }], skipped_archive_count: 1 })
@@ -645,7 +731,7 @@ describe("Svelte 5 Runes stores", () => {
   });
 
   it("hydrates, updates and resets one-shot actions separately from the countdown", async () => {
-    const countdown = { active: true, action: "quit_app" as const, remaining_seconds: 30, total_seconds: 30 };
+    const countdown = { active: true, waiting: false, action: "quit_app" as const, remaining_seconds: 30, total_seconds: 30 };
     queueStore.applySnapshot({
       summary: queueStore.summary, items: [], schedule: { active: false },
       post_queue_action: "open_folder", post_queue_countdown: countdown,
@@ -1020,7 +1106,7 @@ describe("Svelte 5 Runes stores", () => {
 
     const initialSnap: QueueSnapshot = {
       post_queue_action: "none",
-      post_queue_countdown: { active: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
+      post_queue_countdown: { active: false, waiting: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
       summary: {
         running: false,
         max_concurrent: 2,

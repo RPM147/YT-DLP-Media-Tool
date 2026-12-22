@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { downloadNotice } from "../lib/utils/downloadWarnings";
   import { builtinPresets } from "../lib/presets";
   import { readClipboardText } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
@@ -25,6 +26,17 @@
     looksLikePlaylistUrl,
   } from "../lib/utils/format";
 
+  let resultNotice = $derived(downloadNotice(downloadsStore.lastResult));
+  // Multiple playlist entries can resolve to the same file. Show its actions once.
+  let resultFiles = $derived.by(() => {
+    const seen = new Set<string>();
+    return downloadsStore.lastResult?.items.filter(({ file_path }) => {
+      if (!file_path) return true;
+      if (seen.has(file_path)) return false;
+      seen.add(file_path);
+      return true;
+    }) ?? [];
+  });
   let chapters = $derived(downloadsStore.videoInfo?.chapters ?? []);
   let effectiveDuration = $derived(chapters.reduce((max, c) => Math.max(max, c.end_time),
     downloadsStore.videoInfo?.duration || 0));
@@ -402,16 +414,19 @@
 
     <SpeedGraph samples={downloadsStore.speedSamples} active={downloadsStore.status === "downloading"} />
 
-    {#if downloadsStore.lastResult && !downloadsStore.lastResult.items.length && downloadsStore.lastResult.skipped_archive_count > 0}
+    {#if resultNotice}
+      <div class="panel-inset p-3 text-xs" role="status" style="color: var(--yellow);">{resultNotice}</div>
+    {:else if downloadsStore.lastResult && !downloadsStore.lastResult.items.length && downloadsStore.lastResult.skipped_archive_count > 0}
       <div class="panel-inset p-3 text-xs" role="status" style="color: var(--sapphire);">
         {t("download.skippedArchiveNotice", { count: downloadsStore.lastResult.skipped_archive_count })}
       </div>
-    {:else if downloadsStore.lastResult && downloadsStore.lastResult.items.length > 0}
+    {/if}
+    {#if downloadsStore.lastResult && resultFiles.length > 0}
       <div class="panel-inset space-y-2 p-3">
         <div class="text-xs font-semibold" style="color: var(--green);">
-          {t("download.completedFiles")}
+          {t(downloadsStore.lastResult.existing_file_count ? "download.resultFiles" : "download.completedFiles")}
         </div>
-        {#each downloadsStore.lastResult.items as file, i (`${file.file_path ?? file.title}-${i}`)}
+        {#each resultFiles as file, i (`${file.file_path ?? file.title}-${i}`)}
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div class="min-w-0 flex-1">
               <div class="truncate font-medium" style="color: var(--text-primary);">

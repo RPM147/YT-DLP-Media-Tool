@@ -1,10 +1,19 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { createDefaultDownloadOptions, createDefaultSettings, DEFAULT_OUTPUT_TEMPLATE } from "./api/types";
+import { createDefaultDownloadOptions, createDefaultSettings, DEFAULT_OUTPUT_TEMPLATE, OUTPUT_TEMPLATE_PRESETS } from "./api/types";
 import { setLanguage } from "./i18n/index.svelte";
 import { applyPresetToOptions, builtinPresets, createPresetFromOptions, matchesPreset } from "./presets";
 
 describe("download presets", () => {
   afterEach(() => setLanguage("en"));
+
+  it("keeps the plain title available once alongside the new default", () => {
+    expect(createDefaultSettings()).toMatchObject({
+      output_template_revision: 1, output_template: "%(title)s [%(id)s].%(ext)s",
+    });
+    expect(OUTPUT_TEMPLATE_PRESETS[0]).toBe(DEFAULT_OUTPUT_TEMPLATE);
+    expect(OUTPUT_TEMPLATE_PRESETS).toContain("%(title)s.%(ext)s");
+    expect(new Set(OUTPUT_TEMPLATE_PRESETS).size).toBe(OUTPUT_TEMPLATE_PRESETS.length);
+  });
 
   it("localizes the three built-ins without persisting them", () => {
     const [clean, podcast, archive] = builtinPresets();
@@ -17,7 +26,7 @@ describe("download presets", () => {
     });
     expect(podcast).toMatchObject({
       id: "builtin-podcast-mp3", format: "mp3", quality: "Audio Only", audio_quality: "192",
-      output_template: "%(uploader)s/%(title)s.%(ext)s",
+      output_template: "%(uploader)s/%(title)s [%(id)s].%(ext)s",
     });
     expect(archive).toMatchObject({
       id: "builtin-archive-mkv", format: "mkv", use_download_archive: true, subtitles: true,

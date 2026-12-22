@@ -472,26 +472,77 @@ fn parse_plain(content: &str, keep_cues: bool) -> String {
     output
 }
 
+/// Match the current prefix against the previous suffix. KMP keeps even long,
+/// repetitive cues linear. Most subtitles have just one or two lines.
+fn rolling_overlap(previous: &[String], current: &[String]) -> usize {
+    let n = previous.len().min(current.len());
+    if n == 0 {
+        return 0;
+    }
+    let mut prefix = vec![0; n];
+    let mut matched = 0;
+    for i in 1..n {
+        while matched > 0 && current[matched] != current[i] {
+            matched = prefix[matched - 1];
+        }
+        if current[matched] == current[i] {
+            matched += 1;
+        }
+        prefix[i] = matched;
+    }
+    matched = 0;
+    for line in &previous[previous.len() - n..] {
+        while matched > 0 && current[matched] != *line {
+            matched = prefix[matched - 1];
+        }
+        if current[matched] == *line {
+            matched += 1;
+        }
+    }
+    matched
+}
+
 fn parse_timestamped(content: &str, keep_cues: bool) -> String {
     let mut output = String::new();
-    let mut previous = String::new();
-    let mut pending = String::new();
+    let mut previous = Vec::new();
+    let mut previous_text = String::new();
+    let mut pending = Vec::new();
     let mut timestamp = None;
-    let mut flush = |timestamp: Option<&str>, pending: &mut String| {
+    let mut flush = |timestamp: Option<&str>, pending: &mut Vec<&str>| {
         if let Some(ts) = timestamp
             && !pending.is_empty()
+            && let full = clean_transcript_text(&pending.join(" "), keep_cues)
+            && !full.is_empty()
         {
-            let text = clean_transcript_text(pending, keep_cues);
-            if !text.is_empty() && text != previous {
+            // Inline tags can hide a whitespace-only line. Keep the raw and
+            // comparison lists aligned so the overlap cuts at the same line.
+            let mut lines = Vec::with_capacity(pending.len());
+            pending.retain(|line| {
+                let cleaned = clean_transcript_text(line, keep_cues);
+                if cleaned.is_empty() {
+                    return false;
+                }
+                lines.push(cleaned);
+                true
+            });
+            let overlap = rolling_overlap(&previous, &lines);
+            // Compare whole cues too, in case the same sentence was rewrapped.
+            let text = if overlap == 0 {
+                full.as_str()
+            } else {
+                &clean_transcript_text(&pending[overlap..].join(" "), keep_cues)
+            };
+            if !text.is_empty() && full != previous_text {
                 if !output.is_empty() {
                     output.push('\n');
                 }
                 output.push('[');
                 output.push_str(ts);
                 output.push_str("] ");
-                output.push_str(&text);
-                previous = text;
+                output.push_str(text);
             }
+            previous = lines;
+            previous_text = full;
         }
         pending.clear();
     };
@@ -501,10 +552,7 @@ fn parse_timestamped(content: &str, keep_cues: bool) -> String {
             flush(timestamp.as_deref(), &mut pending);
             timestamp = Some(ts);
         } else if timestamp.is_some() && !is_metadata_line(line) {
-            if !pending.is_empty() {
-                pending.push(' ');
-            }
-            pending.push_str(line);
+            pending.push(line);
         }
     }
     flush(timestamp.as_deref(), &mut pending);
@@ -702,6 +750,46 @@ mod tests {
         // Numeric overflow decodes to Unicode replacement char (matching Python html.unescape)
         assert_eq!(unescape_html("&#999999999999;"), "\u{FFFD}");
         assert_eq!(unescape_html("&#xFFFFFFFFFFFF;"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn rolling_vtt_keeps_first_appearance_and_full_previous_cue() {
+        let vtt = "WEBVTT\nKind: captions\nLanguage: en\n\n\
+            00:00:00.080 --> 00:00:01.000 align:start position:0%\n \t \nFirst<00:00:00.480><c> line</c>\n\n\
+            00:00:01.000 --> 00:00:01.010 align:start position:0%\nFirst line\n \n\
+            00:00:01.010 --> 00:00:03.000 align:start position:0%\nFirst line\nNext<00:00:02.480><c> line</c>\n\n\
+            00:00:03.000 --> 00:00:03.010\nNext line\n   \n\
+            00:00:03.010 --> 00:00:05.000\nNext line\nLast<00:00:04.480><c> line</c>\n\n\
+            00:00:05.000 --> 00:00:06.000\nLast line\n";
+        assert_eq!(
+            parse_timestamped(vtt, false),
+            "[00:00:00] First line\n[00:00:01] Next line\n[00:00:03] Last line"
+        );
+    }
+
+    #[test]
+    fn rolling_overlap_uses_longest_suffix_and_ignores_tag_only_lines() {
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nStart\nA\nB\nA\n<c> </c>\n\n\
+            00:00:02.000 --> 00:00:03.000\nA\nB\nA\nB\nC\n\n\
+            00:00:03.000 --> 00:00:04.000\n<c> </c>\nA\nB\nC\n[applause and\ncheering]\nEnd\n";
+        assert_eq!(
+            parse_timestamped(vtt, false),
+            "[00:00:01] Start A B A\n[00:00:02] B C\n[00:00:03] End"
+        );
+    }
+
+    #[test]
+    fn manual_srt_keeps_multiline_cues_and_ignores_empty_and_identical_cues() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nA\nB\n\n\
+            2\n00:00:02,000 --> 00:00:03,000\nC\nD\n\n\
+            3\n00:00:03,000 --> 00:00:04,000\nC\nD\n\n\
+            4\n00:00:04,000 --> 00:00:05,000\n[applause and\ncheering]\n\n\
+            5\n00:00:05,000 --> 00:00:06,000\nC\nD\nE\n";
+        assert_eq!(
+            parse_timestamped(srt, false),
+            "[00:00:01] A B\n[00:00:02] C D\n[00:00:05] E"
+        );
+        assert!(parse_timestamped(srt, true).contains("[00:00:04] [applause and cheering]"));
     }
 
     #[test]

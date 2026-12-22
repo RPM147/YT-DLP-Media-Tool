@@ -647,7 +647,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const comp = mount(PostQueueCountdownModal, { target: document.body });
     flushSync();
     expect(document.querySelector("dialog")).toBeNull();
-    queueStore.postQueueCountdown = { active: true, action: "sleep_system", remaining_seconds: 30, total_seconds: 30 };
+    queueStore.postQueueCountdown = { active: true, waiting: false, action: "sleep_system", remaining_seconds: 30, total_seconds: 30 };
     flushSync();
     const dialog = document.querySelector('[role="alertdialog"]')!;
     expect(dialog.textContent).toContain("Put PC to Sleep");
@@ -1421,9 +1421,6 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const defaults = createDefaultSettings();
     defaults.cookie_source = { kind: "browser", browser: "edge", profile: "Work" };
     const saved = vi.fn();
-    setNativeBridge({
-      listenNativeFileDrop: async () => () => {},
-    });
     setApiTransport({
       async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
         switch (cmd) {

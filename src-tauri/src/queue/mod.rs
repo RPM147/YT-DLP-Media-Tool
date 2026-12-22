@@ -19,8 +19,8 @@ use crate::queue::batch::{
     BatchExtractResult, extract_urls_from_drop, extract_urls_from_file, extract_urls_from_text,
 };
 use crate::queue::scheduler::{QueueScheduler, ScheduleStatus};
-use crate::storage::AppSettings;
 use crate::storage::db::{Database, QueueItemRecord};
+use crate::storage::{AppLanguage, AppSettings};
 use crate::tools::ToolSearchConfig;
 use crate::tray::{
     OsIntegrationSink, TaskbarProgressUpdate, compute_taskbar_progress,
@@ -76,6 +76,10 @@ pub struct QueueItem {
     pub options: DownloadOptions,
     pub status: QueueItemStatus,
     pub progress_pct: f64,
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub existing_file_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_msg: Option<String>,
     pub sort_order: i64,
@@ -119,6 +123,8 @@ pub enum PostQueueAction {
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PostQueueCountdownStatus {
+    #[serde(default)]
+    pub waiting: bool,
     pub active: bool,
     pub action: PostQueueAction,
     pub remaining_seconds: u64,
@@ -203,6 +209,10 @@ pub enum QueueEvent {
         item_id: String,
         status: QueueItemStatus,
         progress_pct: f64,
+        #[serde(default)]
+        failed_count: usize,
+        #[serde(default)]
+        existing_file_count: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,9 +419,18 @@ impl QueueManager {
             .post_queue
             .lock()
             .map_err(|_| AppError::Internal("Post-queue lock poisoned".into()))?;
-        self.clear_countdown(&mut post);
-        post.action = action;
-        self.emit(QueueEvent::PostQueueActionUpdated { action });
+        if post.countdown.waiting
+            && matches!(
+                action,
+                PostQueueAction::QuitApp | PostQueueAction::SleepSystem
+            )
+        {
+            self.wait_for_other_work(&mut post, action);
+        } else {
+            self.clear_countdown(&mut post);
+            post.action = action;
+            self.emit(QueueEvent::PostQueueActionUpdated { action });
+        }
         Ok(action)
     }
 
@@ -429,7 +448,49 @@ impl QueueManager {
 
     pub(crate) fn cancel_countdown(&self) {
         let mut post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
-        self.clear_countdown(&mut post);
+        if post.countdown.active {
+            let action = post.countdown.action;
+            self.wait_for_other_work(&mut post, action);
+        }
+    }
+
+    fn wait_for_other_work(&self, post: &mut PostQueueState, action: PostQueueAction) {
+        post.action = action;
+        post.countdown = PostQueueCountdownStatus {
+            waiting: true,
+            action,
+            ..Default::default()
+        };
+        self.emit(QueueEvent::PostQueueActionUpdated { action });
+        self.emit(QueueEvent::PostQueueCountdown {
+            countdown: post.countdown,
+        });
+    }
+
+    fn begin_countdown(&self, post: &mut PostQueueState) {
+        let action = std::mem::take(&mut post.action);
+        post.countdown = PostQueueCountdownStatus {
+            active: true,
+            waiting: false,
+            action,
+            remaining_seconds: self.countdown_seconds,
+            total_seconds: self.countdown_seconds,
+        };
+        self.emit(QueueEvent::PostQueueActionUpdated {
+            action: post.action,
+        });
+        self.emit(QueueEvent::PostQueueCountdown {
+            countdown: post.countdown,
+        });
+    }
+
+    fn notify_countdown(&self, language: AppLanguage, action: PostQueueAction) {
+        let (title, body) = crate::tray::format_post_queue_countdown_notification(
+            language,
+            action,
+            self.countdown_seconds,
+        );
+        self.sink().notify(&title, &body);
     }
 
     fn clear_countdown(&self, post: &mut PostQueueState) -> bool {
@@ -450,41 +511,32 @@ impl QueueManager {
 
     fn on_queue_finished(self: &Arc<Self>, settings: &AppSettings, last_dir: Option<PathBuf>) {
         let mut post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
-        let action = std::mem::take(&mut post.action);
-        if action == PostQueueAction::None {
+        let action = post.action;
+        if action == PostQueueAction::None || post.cancel.is_some() {
             return;
         }
-        self.emit(QueueEvent::PostQueueActionUpdated {
-            action: PostQueueAction::None,
-        });
         if action == PostQueueAction::OpenFolder {
+            post.action = PostQueueAction::None;
+            self.emit(QueueEvent::PostQueueActionUpdated {
+                action: post.action,
+            });
             drop(post);
             let target = last_dir.unwrap_or_else(|| PathBuf::from(&settings.download_path));
             self.sink().open_output_folder(&target);
             return;
         }
+        // One token owns both phases, including any number of interruptions.
         let cancel = CancellationToken::new();
         post.cancel = Some(cancel.clone());
-        post.countdown = PostQueueCountdownStatus {
-            active: true,
-            action,
-            remaining_seconds: self.countdown_seconds,
-            total_seconds: self.countdown_seconds,
-        };
-        self.emit(QueueEvent::PostQueueCountdown {
-            countdown: post.countdown,
-        });
+        let language = settings.language;
         if self.has_other_active_work() {
-            self.clear_countdown(&mut post);
-            return;
+            self.wait_for_other_work(&mut post, action);
+            drop(post);
+        } else {
+            self.begin_countdown(&mut post);
+            drop(post);
+            self.notify_countdown(language, action);
         }
-        drop(post);
-        let (title, body) = crate::tray::format_post_queue_countdown_notification(
-            settings.language,
-            action,
-            self.countdown_seconds,
-        );
-        self.sink().notify(&title, &body);
 
         let weak = Arc::downgrade(self);
         let tick = self.countdown_tick;
@@ -512,9 +564,24 @@ impl QueueManager {
                 if cancel.is_cancelled() {
                     return;
                 }
-                if queue.is_running() || queue.has_other_active_work() {
+                let action = post.countdown.action;
+                if queue.is_running() {
+                    post.action = action;
+                    queue.emit(QueueEvent::PostQueueActionUpdated { action });
                     queue.clear_countdown(&mut post);
                     return;
+                }
+                if queue.has_other_active_work() {
+                    if post.countdown.active {
+                        queue.wait_for_other_work(&mut post, action);
+                    }
+                    continue;
+                }
+                if post.countdown.waiting {
+                    queue.begin_countdown(&mut post);
+                    drop(post);
+                    queue.notify_countdown(language, action);
+                    continue;
                 }
                 post.countdown.remaining_seconds =
                     post.countdown.remaining_seconds.saturating_sub(1);
@@ -524,19 +591,22 @@ impl QueueManager {
                     });
                     continue;
                 }
+                // Keep ownership until the final check. start() also takes this lock.
+                if queue.has_other_active_work() {
+                    queue.wait_for_other_work(&mut post, action);
+                    continue;
+                }
                 queue.clear_countdown(&mut post);
                 drop(post);
                 // Never invoke the sink under the lock: quit re-enters cancellation.
-                if !queue.is_running() && !queue.has_other_active_work() {
-                    match action {
-                        PostQueueAction::QuitApp => queue.sink().request_quit(),
-                        PostQueueAction::SleepSystem => {
-                            if let Err(error) = queue.sink().request_system_sleep() {
-                                eprintln!("System sleep failed: {error}");
-                            }
+                match action {
+                    PostQueueAction::QuitApp => queue.sink().request_quit(),
+                    PostQueueAction::SleepSystem => {
+                        if let Err(error) = queue.sink().request_system_sleep() {
+                            eprintln!("System sleep failed: {error}");
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
                 return;
             }
@@ -943,6 +1013,8 @@ impl QueueManager {
             item_id: item.id.clone(),
             status: QueueItemStatus::Queued,
             progress_pct: 0.0,
+            failed_count: 0,
+            existing_file_count: 0,
             title: Some(item.title.clone()),
             error_code: None,
             error_msg: None,
@@ -988,6 +1060,8 @@ impl QueueManager {
                 item_id: rec.id.clone(),
                 status: QueueItemStatus::Queued,
                 progress_pct: 0.0,
+                failed_count: 0,
+                existing_file_count: 0,
                 title: Some(rec.title.clone()),
                 error_code: None,
                 error_msg: None,
@@ -1050,6 +1124,8 @@ impl QueueManager {
                 item_id: trimmed.to_string(),
                 status: QueueItemStatus::Cancelled,
                 progress_pct: 0.0,
+                failed_count: 0,
+                existing_file_count: 0,
                 title: None,
                 error_code: None,
                 error_msg: None,
@@ -1111,7 +1187,6 @@ impl QueueManager {
             self.wait_until_idle().await;
         }
 
-        self.cancel_countdown();
         let all_items = self.db.list_queue_items()?;
         let queued_items: Vec<&QueueItemRecord> = all_items
             .iter()
@@ -1130,10 +1205,18 @@ impl QueueManager {
         let run_cancel = CancellationToken::new();
 
         let (run_id, initial_taskbar) = {
+            let mut post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
             let mut state = self
                 .runtime
                 .lock()
                 .map_err(|_| AppError::Internal("Queue runtime lock poisoned".to_string()))?;
+            if post.countdown.active {
+                post.action = post.countdown.action;
+                self.emit(QueueEvent::PostQueueActionUpdated {
+                    action: post.action,
+                });
+            }
+            self.clear_countdown(&mut post);
             state.current_run_id = state.current_run_id.wrapping_add(1).max(1);
             state.running = true;
             state.accepting_work = true;
@@ -1455,6 +1538,8 @@ impl QueueManager {
                         item_id: claimed.id.clone(),
                         status: QueueItemStatus::Cancelled,
                         progress_pct: 0.0,
+                        failed_count: 0,
+                        existing_file_count: 0,
                         title: None,
                         error_code: None,
                         error_msg: None,
@@ -1470,6 +1555,8 @@ impl QueueManager {
                 item_id: claimed.id.clone(),
                 status: QueueItemStatus::Downloading,
                 progress_pct: 0.0,
+                failed_count: 0,
+                existing_file_count: 0,
                 title: Some(claimed.title.clone()),
                 error_code: None,
                 error_msg: None,
@@ -1754,11 +1841,10 @@ impl QueueManager {
                     let _ = self.db.update_queue_item_title(&item_id, new_title);
                 }
 
-                let _ = self.db.update_queue_item_status(
+                let _ = self.db.complete_queue_item(
                     &item_id,
-                    QueueItemStatus::Done.as_str(),
-                    100.0,
-                    None,
+                    result.failed_count,
+                    result.existing_file_count,
                 );
 
                 let (overall, bar_update) = {
@@ -1781,6 +1867,8 @@ impl QueueManager {
                     item_id,
                     status: QueueItemStatus::Done,
                     progress_pct: 100.0,
+                    failed_count: result.failed_count,
+                    existing_file_count: result.existing_file_count,
                     title: resolved_title.or(Some(record.title)),
                     error_code: None,
                     error_msg: None,
@@ -1814,6 +1902,8 @@ impl QueueManager {
                         item_id,
                         status: QueueItemStatus::Cancelled,
                         progress_pct: final_pct,
+                        failed_count: 0,
+                        existing_file_count: 0,
                         title: None,
                         error_code: None,
                         error_msg: None,
@@ -1838,6 +1928,8 @@ impl QueueManager {
                         item_id,
                         status: QueueItemStatus::Queued,
                         progress_pct: 0.0,
+                        failed_count: 0,
+                        existing_file_count: 0,
                         title: None,
                         error_code: None,
                         error_msg: None,
@@ -1877,6 +1969,8 @@ impl QueueManager {
             item_id: item_id.to_string(),
             status: QueueItemStatus::Error,
             progress_pct: final_pct,
+            failed_count: 0,
+            existing_file_count: 0,
             title: None,
             error_code: Some(err_code),
             error_msg: Some(err_msg),
@@ -2153,6 +2247,8 @@ fn hydrate_queue_item(record: QueueItemRecord) -> QueueItem {
         options,
         status: QueueItemStatus::from_db_str(&record.status),
         progress_pct: record.progress_pct,
+        failed_count: record.failed_count,
+        existing_file_count: record.existing_file_count,
         error_msg: record.error_msg,
         sort_order: record.sort_order,
         created_at: record.created_at,
@@ -2164,7 +2260,6 @@ fn hydrate_queue_item(record: QueueItemRecord) -> QueueItem {
 mod tests {
     use super::*;
     use crate::process::job_object::is_process_alive;
-    use crate::storage::AppLanguage;
     use crate::tools::ToolKind;
     use crate::tray::TaskbarProgressMode;
     use std::fs;
@@ -2444,16 +2539,198 @@ mod tests {
                 }
                 3 => {
                     queue.start().await.unwrap();
+                    assert!(queue.snapshot().unwrap().post_queue_countdown.active);
+                    queue.cancel_countdown();
                 }
                 4 => queue.cancel_all_nonblocking(),
                 5 => download = Some(queue.active_downloads.register("single".into()).unwrap()),
                 _ => busy.store(true, Ordering::Release),
             }
             assert_eq!(countdown_events(&mut rx).await, [2, 0]);
+            let snapshot = queue.snapshot().unwrap();
+            assert_eq!(
+                snapshot.post_queue_countdown.waiting,
+                matches!(case, 3 | 5 | 6)
+            );
+            if snapshot.post_queue_countdown.waiting {
+                assert_eq!(snapshot.post_queue_action, PostQueueAction::SleepSystem);
+                queue.cancel_post_queue_action();
+                rx = queue.subscribe_broadcast();
+            }
             drop(download);
-            assert!(!queue.snapshot().unwrap().post_queue_countdown.active);
+            assert!(!snapshot.post_queue_countdown.active);
         }
         assert!(sink.actions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn waiting_restarts_full_countdown_after_each_interruption() {
+        use PostQueueAction::{QuitApp, SleepSystem};
+        let work = tempdir().unwrap();
+        let (mut queue, sink, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            Path::new("stub"),
+            1,
+            false,
+            AppLanguage::En,
+        );
+        Arc::get_mut(&mut queue)
+            .unwrap()
+            .configure_countdown(3, Duration::from_millis(3));
+        let mut rx = queue.subscribe_broadcast();
+        let download = queue.active_downloads.register("single".into()).unwrap();
+        queue.set_post_queue_action(SleepSystem).unwrap();
+        queue.on_queue_finished(&AppSettings::default(), None);
+        queue.start().await.unwrap();
+        assert!(queue.snapshot().unwrap().post_queue_countdown.waiting);
+        assert!(sink.notifications.lock().unwrap().is_empty());
+        queue.set_post_queue_action(QuitApp).unwrap();
+        let snap = queue.snapshot().unwrap();
+        assert_eq!(snap.post_queue_action, QuitApp);
+        assert_eq!(snap.post_queue_countdown.action, QuitApp);
+        assert!(snap.post_queue_countdown.waiting && !snap.post_queue_countdown.active);
+        assert_eq!(countdown_events(&mut rx).await, [0]);
+        assert_eq!(countdown_events(&mut rx).await, [0]);
+        drop(download);
+        for interrupt_directly in [false, true] {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let QueueEvent::PostQueueCountdown { countdown } = rx.recv().await.unwrap()
+                        && countdown.remaining_seconds == 2
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let download = queue.active_downloads.register("single".into()).unwrap();
+            if interrupt_directly {
+                queue.cancel_countdown();
+            }
+            assert_eq!(countdown_events(&mut rx).await, [0]);
+            assert!(queue.snapshot().unwrap().post_queue_countdown.waiting);
+            drop(download);
+        }
+        assert_eq!(countdown_events(&mut rx).await, [3, 2, 1, 0]);
+        assert_eq!(*sink.actions.lock().unwrap(), [QuitApp]);
+        assert_eq!(sink.notifications.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn work_detected_only_at_final_check_restarts_countdown() {
+        let work = tempdir().unwrap();
+        let (mut queue, sink, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            Path::new("stub"),
+            1,
+            false,
+            AppLanguage::En,
+        );
+        let mgr = Arc::get_mut(&mut queue).unwrap();
+        mgr.configure_countdown(1, Duration::from_millis(2));
+        // Initially idle, idle at the tick, then busy at the final check only.
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        mgr.has_other_active_work = Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) == 2);
+        let mut rx = queue.subscribe_broadcast();
+        queue
+            .set_post_queue_action(PostQueueAction::QuitApp)
+            .unwrap();
+        queue.on_queue_finished(&AppSettings::default(), None);
+        assert_eq!(countdown_events(&mut rx).await, [1, 0]);
+        assert!(queue.snapshot().unwrap().post_queue_countdown.waiting);
+        assert!(sink.actions.lock().unwrap().is_empty());
+        assert_eq!(countdown_events(&mut rx).await, [1, 0]);
+        assert_eq!(*sink.actions.lock().unwrap(), [PostQueueAction::QuitApp]);
+    }
+
+    #[tokio::test]
+    async fn waiting_cancellation_replacement_and_real_restart() {
+        let work = tempdir().unwrap();
+        let stub = crate::process::fixtures::media_stub(work.path(), "empty", &[]);
+        let (mut queue, sink, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            &stub,
+            1,
+            false,
+            AppLanguage::En,
+        );
+        Arc::get_mut(&mut queue)
+            .unwrap()
+            .configure_countdown(2, Duration::from_millis(2));
+        let download = queue.active_downloads.register("single".into()).unwrap();
+        for case in 0..5 {
+            queue
+                .set_post_queue_action(PostQueueAction::SleepSystem)
+                .unwrap();
+            queue.on_queue_finished(&AppSettings::default(), None);
+            assert!(queue.snapshot().unwrap().post_queue_countdown.waiting);
+            match case {
+                0 => assert!(queue.cancel_post_queue_action()),
+                1 => {
+                    queue.set_post_queue_action(PostQueueAction::None).unwrap();
+                }
+                2 => queue.cancel_all_nonblocking(),
+                3 => {
+                    queue
+                        .set_post_queue_action(PostQueueAction::OpenFolder)
+                        .unwrap();
+                }
+                _ => {
+                    queue
+                        .import_batch_text("https://example.org/video", None)
+                        .unwrap();
+                    queue.start().await.unwrap();
+                }
+            }
+            let snap = queue.snapshot().unwrap();
+            assert_eq!(
+                snap.post_queue_countdown,
+                PostQueueCountdownStatus::default()
+            );
+            assert_eq!(
+                snap.post_queue_action,
+                match case {
+                    3 => PostQueueAction::OpenFolder,
+                    4 => PostQueueAction::SleepSystem,
+                    _ => PostQueueAction::None,
+                }
+            );
+        }
+        assert!(sink.folders.lock().unwrap().is_empty());
+        queue.wait_until_idle().await;
+        assert!(queue.snapshot().unwrap().post_queue_countdown.waiting);
+        let mut rx = queue.subscribe_broadcast();
+        drop(download);
+        let event = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let QueueEvent::PostQueueCountdown { countdown } = rx.recv().await.unwrap() {
+                    break countdown;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(event.active);
+        queue
+            .import_batch_text("https://example.org/second", None)
+            .unwrap();
+        queue.start().await.unwrap();
+        assert_eq!(
+            queue.snapshot().unwrap().post_queue_action,
+            PostQueueAction::SleepSystem
+        );
+        assert!(!queue.snapshot().unwrap().post_queue_countdown.active);
+        let mut rx = queue.subscribe_broadcast();
+        queue.wait_until_idle().await;
+        assert_eq!(countdown_events(&mut rx).await, [2, 1, 0]);
+        assert_eq!(
+            *sink.actions.lock().unwrap(),
+            [PostQueueAction::SleepSystem]
+        );
     }
 
     #[test]
@@ -2549,6 +2826,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a", "b", "c", "d", "e?token=end!"].map(|id| format!("https://example.org/{id}"))
         );
+    }
+
+    #[tokio::test]
+    async fn partial_success_is_done_with_warning_counts_in_events_and_snapshots() {
+        let work = tempdir().unwrap();
+        let lines = work.path().join("partial.txt");
+        fs::write(
+            &lines,
+            "[download] old.mp4 has already been downloaded\nRPM_DONE:{\"filepath\":\"old.mp4\"}\n",
+        )
+        .unwrap();
+        let stub = crate::process::fixtures::media_stub(work.path(), "partial", &[&lines]);
+        let (queue, _, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work.path(),
+            &stub,
+            1,
+            false,
+            AppLanguage::En,
+        );
+        let item = queue
+            .add_item(QueueAddRequest {
+                url: "https://example.org/list".into(),
+                title: None,
+                options: None,
+            })
+            .unwrap();
+        let mut events = queue.subscribe_broadcast();
+        queue.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), queue.wait_until_idle())
+            .await
+            .unwrap();
+        let done = &queue.snapshot().unwrap().items[0];
+        assert_eq!(done.status, QueueItemStatus::Done);
+        assert_eq!((done.failed_count, done.existing_file_count), (2, 1));
+        let mut saw_done = false;
+        while let Ok(event) = events.try_recv() {
+            if let QueueEvent::ItemStatusChanged {
+                status: QueueItemStatus::Done,
+                failed_count,
+                existing_file_count,
+                ..
+            } = event
+            {
+                assert_eq!((failed_count, existing_file_count), (2, 1));
+                saw_done = true;
+            }
+        }
+        assert!(saw_done);
+        let reset = queue.retry_item(&item.id).unwrap();
+        assert_eq!((reset.failed_count, reset.existing_file_count), (0, 0));
     }
 
     #[tokio::test]

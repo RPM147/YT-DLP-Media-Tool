@@ -114,6 +114,8 @@ export const tr: Record<TranslationKey, string> = {
   "studio.videoCodec": "Video kodekleri farklı veya belirlenemedi.",
   "studio.dimensions": "Video çözünürlükleri farklı veya belirlenemedi.",
   "studio.audioMismatch": "Bazı kliplerde ses kanalı yok ya da ses kodekleri farklı veya belirlenemedi.",
+  "studio.videoParams": "Videoların zamanlaması, piksel biçimi veya döndürme bilgisi farklı.",
+  "studio.audioParams": "Seslerin örnekleme hızı, kanal sayısı veya zamanlaması farklı.",
   "studio.switchEncode": "Yeniden Kodlamaya Geç",
   "studio.runMerge": "Klipleri Birleştir",
   "studio.trimming": "Seçim dışa aktarılıyor",
@@ -265,6 +267,10 @@ export const tr: Record<TranslationKey, string> = {
   "streams.webmHint": "WebM bu kodeği desteklemiyor. MKV’yi deneyin.",
   "download.skippedArchiveToast": "İndirme arşivinde kayıtlı olduğu için atlanan video sayısı: {count}.",
   "download.skippedArchiveNotice": "Yeni dosya indirilmedi. İndirme arşivinde zaten kayıtlı olan {count} video atlandı.",
+  "download.downloadedCount": "İndirilen: {downloaded}.",
+  "download.failedCount": "İndirilemeyen öğe: {count}.",
+  "download.existingCount": "Dosya zaten vardı, yeniden indirilmedi: {count}.",
+  "download.resultFiles": "Sonuç dosyaları",
   "download.completedWithSkippedToast": "İndirilen: {downloaded}. Arşivde olduğu için atlanan: {skipped}.",
   "queue.duplicateWarning": "Bu bağlantı zaten kuyrukta veya indiriliyor.",
   "queue.addAnyway": "Yine de ekle",
@@ -276,6 +282,7 @@ export const tr: Record<TranslationKey, string> = {
   "queue.oneShot": "Yalnızca bir kez uygulanır. Çıkış veya uyku işlemini 30 saniye içinde iptal edebilirsiniz.",
   "queue.actionSet": "Kuyruk tamamlandığında: {action}",
   "queue.actionCancelled": "Kuyruk sonundaki işlem iptal edildi.",
+  "queue.waiting": "Diğer işlerin bitmesi bekleniyor",
   "queue.countdown": "Kalan süre",
   "queue.seconds": "{seconds} sn",
   "queue.cancelNote": "Yeni bir indirme başlatırsanız bu işlem iptal edilir.",
@@ -361,6 +368,7 @@ export const tr: Record<TranslationKey, string> = {
   "drop.overlaySubtitle": "Bağlantıları doğrudan indirme kuyruğuna aktarmak için bırakın",
   "drop.imported": "{added} URL kuyruğa eklendi",
   "drop.importedDetails": "{added} URL eklendi ({duplicates} tekrar, {skipped} atlandı)",
+  "drop.fileError": "Bırakılan dosya okunamadı. Dosya seçiciyi kullanın veya en fazla 2 MB boyutunda bir .txt dosyası bırakın.",
   "drop.noValidUrls": "Bırakılan içerikte geçerli http(s) URL bulunamadı",
   "drop.urlFilled": "URL aktif çalışma alanına yerleştirildi",
 
@@ -667,6 +675,8 @@ export const tr: Record<TranslationKey, string> = {
     "Yalnızca ayrı video ve ses (DASH) akışları mevcut. Oynatmak için harici ffplay kullanın.",
   "player.warning.UNSUPPORTED_HTML5_STREAM":
     "Gömülü önizleme için HTML5 uyumlu codec/protokol bulunamadı. Harici ffplay'de açın.",
+  "player.warning.PROXY_PREVIEW_DISABLED":
+    "Proxy ayarlıyken gömülü önizleme kapalıdır, çünkü proxy'yi kullanmadan bağlanırdı. ffplay, http:// proxy'leriyle çalışır.",
   "player.warning.PLAYLIST_NOT_PLAYABLE":
     "Oynatma listeleri doğrudan önizlenemez. Tekil bir video URL'si seçin.",
   "player.warning.NO_PLAYABLE_STREAM": "Bu öğe için oynatılabilir medya akışı bulunamadı.",

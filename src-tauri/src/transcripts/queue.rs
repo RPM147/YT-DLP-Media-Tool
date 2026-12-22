@@ -92,12 +92,13 @@ impl TranscriptQueueManager {
     ) -> Arc<Self> {
         let settings_for_factory = Arc::clone(&settings);
         let factory: AdapterFactoryFn = Arc::new(move || {
-            let custom_paths = settings_for_factory
+            let (custom_paths, proxy_url) = settings_for_factory
                 .read()
-                .map(|s| s.custom_tool_path_map())
-                .unwrap_or_default();
+                .map(|s| (s.custom_tool_path_map(), s.proxy_url.clone()))
+                .map_err(|_| AppError::Internal("Settings lock poisoned".into()))?;
             let config = ToolSearchConfig::from_runtime(managed_bin_dir.clone(), custom_paths);
-            let runtime = ResolvedYtDlpRuntime::discover(&config)?;
+            let mut runtime = ResolvedYtDlpRuntime::discover(&config)?;
+            runtime.paths.proxy_url = proxy_url;
             Ok(Arc::new(CliYtDlpTranscriptAdapter::new(runtime)))
         });
 

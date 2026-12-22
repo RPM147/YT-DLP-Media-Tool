@@ -28,6 +28,7 @@ pub const FFMPEG_SECTION_RECONNECT_ARGS: &str = "ffmpeg_i:-reconnect 1 -reconnec
 /// Optional companion binary locations injected into `yt-dlp` CLI arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct YtDlpRuntimePaths {
+    pub proxy_url: Option<String>,
     pub ffmpeg_location: Option<PathBuf>,
     pub deno_path: Option<PathBuf>,
     pub download_archive_path: Option<PathBuf>,
@@ -174,6 +175,13 @@ pub fn validate_proxy_url(raw: Option<&str>) -> AppResult<Option<String>> {
         return Err(invalid());
     }
     Ok(Some(trimmed.to_string()))
+}
+
+pub(crate) fn append_proxy_args(args: &mut Vec<String>, proxy_url: Option<&str>) -> AppResult<()> {
+    if let Some(proxy) = validate_proxy_url(proxy_url)? {
+        push_flag_value(args, "--proxy", proxy);
+    }
+    Ok(())
 }
 
 pub fn validate_sponsorblock_categories(raw: &[String]) -> AppResult<Vec<String>> {
@@ -437,7 +445,7 @@ pub fn effective_output_format(quality: &str, format: &str) -> String {
     }
 }
 
-/// Computes the exact `-f` format selector matching `legacy-python/downloader.py`.
+/// Builds the default video or audio selector for the requested quality.
 pub fn build_format_selector(quality: &str, format: &str) -> String {
     let q_norm = quality.trim().to_ascii_lowercase();
     let fmt_norm = format.trim().to_ascii_lowercase();
@@ -446,28 +454,19 @@ pub fn build_format_selector(quality: &str, format: &str) -> String {
         return "bestaudio/best".to_string();
     }
 
-    let (vext, aext): (Option<&str>, Option<&str>) = match fmt_norm.as_str() {
-        "webm" => (Some("webm"), Some("webm")),
-        "mkv" => (None, None),
-        _ => (Some("mp4"), Some("m4a")),
-    };
-
     let build_video_fmt = |height: Option<u32>| -> String {
         let h = height
             .map(|px| format!("[height<={px}]"))
             .unwrap_or_default();
-        match (vext, aext) {
-            (Some(v), Some(a)) => {
-                let fallback = match height {
-                    Some(px) => format!("/best[height<={px}]"),
-                    None => "/best".to_string(),
-                };
-                format!("bestvideo{h}[ext={v}]+bestaudio[ext={a}]/bestvideo{h}+bestaudio{fallback}")
+        let fallback = format!("bestvideo{h}+bestaudio/best{h}");
+        match fmt_norm.as_str() {
+            "webm" => format!("bestvideo{h}[ext=webm]+bestaudio[ext=webm]/{fallback}"),
+            "mkv" => fallback,
+            _ => {
+                // Prefer resolution over container, excluding VP8 but retaining unknown codecs.
+                let video = format!("bestvideo{h}[vcodec!^=?vp8]");
+                format!("{video}+bestaudio[ext=m4a]/{video}+bestaudio/{fallback}")
             }
-            _ => match height {
-                Some(_) => format!("bestvideo{h}+bestaudio/best{h}"),
-                None => "bestvideo+bestaudio/best".to_string(),
-            },
         }
     };
 
@@ -637,6 +636,7 @@ pub fn build_info_args(
         "never".to_string(),
     ];
     append_runtime_args(&mut args, runtime);
+    append_proxy_args(&mut args, runtime.proxy_url.as_deref())?;
     append_cookie_args(&mut args, cookie_source)?;
     args.push("--".to_string());
     args.push(valid_url);
@@ -659,6 +659,7 @@ pub fn build_playlist_args(
         "never".to_string(),
     ];
     append_runtime_args(&mut args, runtime);
+    append_proxy_args(&mut args, runtime.proxy_url.as_deref())?;
     append_cookie_args(&mut args, cookie_source)?;
     args.push("--".to_string());
     args.push(valid_url);
@@ -682,6 +683,7 @@ pub fn build_search_args(
         "never".to_string(),
     ];
     append_runtime_args(&mut args, runtime);
+    append_proxy_args(&mut args, runtime.proxy_url.as_deref())?;
     append_cookie_args(&mut args, cookie_source)?;
     args.push("--".to_string());
     args.push(format!("ytsearch{clamped_limit}:{valid_query}"));
@@ -696,7 +698,22 @@ pub fn build_download_args(
 ) -> AppResult<Vec<String>> {
     let valid_url = validate_media_url(&options.url)?;
 
-    let output_template = validate_output_template(&options.output_template)?;
+    let mut output_template = validate_output_template(&options.output_template)?;
+    let section = if options.subtitle_only {
+        None
+    } else {
+        build_download_section(options.start_time.as_deref(), options.end_time.as_deref())?
+    };
+    if let Some(range) = &section
+        && !output_template.contains("%(section_")
+        && let Some(stem) = output_template.strip_suffix(".%(ext)s")
+    {
+        let stamp = range
+            .trim_start_matches('*')
+            .replace(':', ".")
+            .replace("inf", "end");
+        output_template = format!("{stem} [{stamp}].%(ext)s");
+    }
     let output_dir = options.output_dir.trim();
     if output_dir.is_empty() {
         return Err(AppError::Validation(
@@ -725,7 +742,13 @@ pub fn build_download_args(
                     ));
                 }
                 Some(selector) => selector,
-                None => build_format_selector(&options.quality, &effective_fmt),
+                None => {
+                    let selector = build_format_selector(&options.quality, &effective_fmt);
+                    if effective_fmt == "mp4" && selector != "best" {
+                        push_flag_value(&mut args, "-S", "res,ext:mp4:m4a".into());
+                    }
+                    selector
+                }
             };
         push_flag_value(&mut args, "-f", format_selector);
     }
@@ -764,7 +787,8 @@ pub fn build_download_args(
 
     append_runtime_args(&mut args, runtime);
 
-    if options.use_download_archive
+    if section.is_none()
+        && options.use_download_archive
         && let Some(path) = &runtime.download_archive_path
     {
         let path = path
@@ -776,9 +800,7 @@ pub fn build_download_args(
     if let Some(limit) = validate_rate_limit(options.rate_limit.as_deref())? {
         push_flag_value(&mut args, "--limit-rate", limit);
     }
-    if let Some(proxy) = validate_proxy_url(options.proxy_url.as_deref())? {
-        push_flag_value(&mut args, "--proxy", proxy);
-    }
+    append_proxy_args(&mut args, options.proxy_url.as_deref())?;
     if !options.subtitle_only && options.embed_chapters {
         args.push("--embed-chapters".into());
     }
@@ -868,10 +890,7 @@ pub fn build_download_args(
         args.push("--write-description".to_string());
     }
 
-    if !options.subtitle_only
-        && let Some(section) =
-            build_download_section(options.start_time.as_deref(), options.end_time.as_deref())?
-    {
+    if let Some(section) = section {
         args.push("--download-sections".to_string());
         args.push(section);
         args.push("--force-keyframes-at-cuts".to_string());
@@ -1160,6 +1179,40 @@ mod tests {
     }
 
     #[test]
+    fn metadata_builders_validate_runtime_proxy_and_download_uses_only_its_options() {
+        let proxy = "http://localhost:8080";
+        let mut opts = base_download_options();
+        let mut runtime = YtDlpRuntimePaths::default();
+        for value in [None, Some(proxy), Some("invalid")] {
+            runtime.proxy_url = value.map(String::from);
+            for result in [
+                build_info_args(&opts.url, &CookieSource::None, &runtime),
+                build_playlist_args(&opts.url, &CookieSource::None, &runtime),
+                build_search_args("demo", 5, &CookieSource::None, &runtime),
+            ] {
+                if value == Some("invalid") {
+                    assert!(matches!(result, Err(AppError::Validation(_))));
+                    continue;
+                }
+                let args = result.unwrap();
+                assert_eq!(
+                    args.iter().filter(|s| *s == "--proxy").count(),
+                    usize::from(value.is_some())
+                );
+                assert_eq!(has_pair(&args, "--proxy", proxy), value.is_some());
+            }
+        }
+
+        runtime.proxy_url = Some(proxy.into());
+        let args = build_download_args(&opts, &runtime).unwrap();
+        assert!(!args.iter().any(|s| s == "--proxy"));
+        opts.proxy_url = Some("socks5://localhost:1080".into());
+        let args = build_download_args(&opts, &runtime).unwrap();
+        assert_eq!(args.iter().filter(|s| *s == "--proxy").count(), 1);
+        assert!(has_pair(&args, "--proxy", "socks5://localhost:1080"));
+    }
+
+    #[test]
     fn advanced_flags_are_opt_in_and_checked_before_execution() {
         let mut options = base_download_options();
         let build =
@@ -1198,11 +1251,11 @@ mod tests {
     fn format_selector_matches_legacy_downloader_for_all_qualities_and_containers() {
         assert_eq!(
             build_format_selector("Best Quality", "mp4"),
-            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+            "bestvideo[vcodec!^=?vp8]+bestaudio[ext=m4a]/bestvideo[vcodec!^=?vp8]+bestaudio/bestvideo+bestaudio/best"
         );
         assert_eq!(
             build_format_selector("1080p", "mp4"),
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+            "bestvideo[height<=1080][vcodec!^=?vp8]+bestaudio[ext=m4a]/bestvideo[height<=1080][vcodec!^=?vp8]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]"
         );
         assert_eq!(
             build_format_selector("720p", "webm"),
@@ -1239,6 +1292,7 @@ mod tests {
         };
 
         let runtime = YtDlpRuntimePaths {
+            proxy_url: None,
             download_archive_path: None,
             ffmpeg_location: Some(PathBuf::from(r"C:\tools\ffmpeg.exe")),
             deno_path: Some(PathBuf::from(r"C:\tools\deno.exe")),
@@ -1249,10 +1303,14 @@ mod tests {
         assert!(has_pair(
             &args,
             "-f",
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+            "bestvideo[height<=1080][vcodec!^=?vp8]+bestaudio[ext=m4a]/bestvideo[height<=1080][vcodec!^=?vp8]+bestaudio/bestvideo[height<=1080]+bestaudio/best[height<=1080]"
         ));
         assert!(has_pair(&args, "--paths", "home:C:/Downloads"));
-        assert!(has_pair(&args, "-o", "%(title)s.%(ext)s"));
+        assert!(has_pair(
+            &args,
+            "-o",
+            "%(title)s [%(id)s] [00.00.10-00.01.25].%(ext)s"
+        ));
         assert!(has_pair(&args, "--merge-output-format", "mp4"));
         assert!(has_pair(&args, "--concurrent-fragments", "8"));
         assert!(has_pair(&args, "--playlist-items", "1,3-5"));
@@ -1347,6 +1405,93 @@ mod tests {
     }
 
     #[test]
+    fn only_builtin_mp4_stream_selection_sorts_resolution_first() {
+        let runtime = YtDlpRuntimePaths::default();
+        for quality in ["Best Quality", "2160p", "1440p", "720p"] {
+            let mut opts = base_download_options();
+            opts.quality = quality.into();
+            let args = build_download_args(&opts, &runtime).unwrap();
+            assert!(has_pair(&args, "-S", "res,ext:mp4:m4a"));
+            let h = quality
+                .strip_suffix('p')
+                .map(|px| format!("[height<={px}]"))
+                .unwrap_or_default();
+            let v = format!("bestvideo{h}[vcodec!^=?vp8]");
+            assert!(has_pair(
+                &args,
+                "-f",
+                &format!("{v}+bestaudio[ext=m4a]/{v}+bestaudio/bestvideo{h}+bestaudio/best{h}")
+            ));
+        }
+        for (quality, format, custom, subs) in [
+            ("Best Quality", "mp4", Some("137+140"), false),
+            ("Best Quality", "mp4", None, true),
+            ("Audio Only", "mp4", None, false),
+            ("unknown", "mp4", None, false),
+            ("2160p", "webm", None, false),
+            ("1440p", "mkv", None, false),
+        ] {
+            let opts = DownloadOptions {
+                quality: quality.into(),
+                format: format.into(),
+                custom_format: custom.map(str::to_owned),
+                subtitle_only: subs,
+                ..base_download_options()
+            };
+            assert!(
+                !build_download_args(&opts, &runtime)
+                    .unwrap()
+                    .iter()
+                    .any(|arg| arg == "-S")
+            );
+        }
+    }
+
+    #[test]
+    fn clip_names_and_archive_flags_follow_the_effective_section() {
+        let runtime = YtDlpRuntimePaths {
+            download_archive_path: Some("archive.txt".into()),
+            ..Default::default()
+        };
+        let mut opts = base_download_options();
+        opts.use_download_archive = true;
+        for (start, end, expected) in [
+            (Some("10.5"), None, "00.00.10.500-end"),
+            (None, Some("1:25"), "00.00.00-00.01.25"),
+            (Some("10"), Some("85"), "00.00.10-00.01.25"),
+        ] {
+            opts.start_time = start.map(str::to_owned);
+            opts.end_time = end.map(str::to_owned);
+            let args = build_download_args(&opts, &runtime).unwrap();
+            assert!(!args.iter().any(|arg| arg == "--download-archive"));
+            assert!(has_pair(
+                &args,
+                "-o",
+                &format!("%(title)s [%(id)s] [{expected}].%(ext)s")
+            ));
+        }
+        for template in ["%(title)s.mp4", "%(section_title)s.%(ext)s"] {
+            opts.output_template = template.into();
+            let args = build_download_args(&opts, &runtime).unwrap();
+            assert!(has_pair(&args, "-o", template));
+            assert!(!args.iter().any(|arg| arg == "--download-archive"));
+        }
+        opts.output_template = "../bad.%(ext)s".into();
+        assert!(build_download_args(&opts, &runtime).is_err());
+        opts.output_template = DEFAULT_OUTPUT_TEMPLATE.into();
+        for subtitle_only in [true, false] {
+            opts.subtitle_only = subtitle_only;
+            if !subtitle_only {
+                opts.start_time = None;
+                opts.end_time = None;
+            }
+            let args = build_download_args(&opts, &runtime).unwrap();
+            assert!(has_pair(&args, "--download-archive", "archive.txt"));
+            assert!(has_pair(&args, "-o", DEFAULT_OUTPUT_TEMPLATE));
+        }
+    }
+
+    #[test]
     fn handles_trim_section_edge_cases_and_rejects_invalid_ranges() {
         assert_eq!(build_download_section(None, None).unwrap(), None);
         assert_eq!(build_download_section(Some(""), Some("  ")).unwrap(), None);
@@ -1407,6 +1552,7 @@ mod tests {
     #[test]
     fn builds_info_playlist_and_search_args_safely() {
         let runtime = YtDlpRuntimePaths {
+            proxy_url: None,
             download_archive_path: None,
             ffmpeg_location: Some(PathBuf::from("/usr/bin/ffmpeg")),
             deno_path: Some(PathBuf::from("/usr/bin/deno")),
@@ -1440,6 +1586,7 @@ mod tests {
     #[test]
     fn hardens_paths_templates_timestamps_urls_and_leading_dash_values() {
         let runtime = YtDlpRuntimePaths {
+            proxy_url: None,
             download_archive_path: None,
             ffmpeg_location: Some(PathBuf::from("-ffmpeg/ffmpeg.exe")),
             deno_path: None,
@@ -1455,7 +1602,7 @@ mod tests {
 
         let args = build_download_args(&opts, &runtime).expect("build hardened args");
         assert!(has_pair(&args, "--paths", r"home:C:\Downloads\%(id)s"));
-        assert!(has_pair(&args, "-o", "%(title)s.%(ext)s"));
+        assert!(has_pair(&args, "-o", "%(title)s [%(id)s].%(ext)s"));
         assert!(args.contains(&"--ffmpeg-location=-ffmpeg/ffmpeg.exe".to_string()));
         assert!(args.contains(&"--cookies=-cookies.txt".to_string()));
         assert!(args.contains(&"--playlist-items=-1".to_string()));

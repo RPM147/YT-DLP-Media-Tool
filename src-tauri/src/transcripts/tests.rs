@@ -485,9 +485,87 @@ async fn phase4_language_selection_manual_only_and_auto_fallback() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
+fn transcript_builders_validate_runtime_proxy() {
+    let dir = tempdir().unwrap();
+    let proxy = "socks5://localhost:1080";
+    let url = "https://example.org/media";
+    let cookies = &CookieSource::None;
+    for value in [None, Some(proxy), Some("invalid")] {
+        let runtime = YtDlpRuntimePaths {
+            proxy_url: value.map(String::from),
+            ..Default::default()
+        };
+        for result in [
+            build_transcript_list_args(url, cookies, &runtime),
+            build_transcript_metadata_args(url, cookies, &runtime),
+            build_transcript_download_subtitle_args(
+                url,
+                "tr",
+                SubtitleType::Auto,
+                dir.path(),
+                cookies,
+                &runtime,
+            ),
+        ] {
+            if value == Some("invalid") {
+                assert!(matches!(result, Err(AppError::Validation(_))));
+                continue;
+            }
+            let args = result.unwrap();
+            assert_eq!(
+                args.iter().filter(|s| *s == "--proxy").count(),
+                usize::from(value.is_some())
+            );
+            assert_eq!(
+                args.windows(2).any(|w| w == ["--proxy", proxy]),
+                value.is_some()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn proxy_credentials_are_redacted_from_transcript_errors() {
+    let dir = tempdir().unwrap();
+    let adapter = CliYtDlpTranscriptAdapter::new(ResolvedYtDlpRuntime {
+        ytdlp_path: crate::process::fixtures::media_stub(dir.path(), "proxy", &[]),
+        paths: YtDlpRuntimePaths {
+            proxy_url: Some("http://alice:secret@localhost:8000".into()),
+            ..Default::default()
+        },
+    });
+    let url = "https://example.org/media";
+    let cookies = &CookieSource::None;
+    for err in [
+        adapter.list_videos(url, cookies, None).await.unwrap_err(),
+        adapter
+            .fetch_metadata(url, cookies, None)
+            .await
+            .unwrap_err(),
+        adapter
+            .download_subtitle(
+                url,
+                "id",
+                "tr",
+                SubtitleType::Auto,
+                dir.path(),
+                cookies,
+                None,
+            )
+            .await
+            .unwrap_err(),
+    ] {
+        let message = err.to_string();
+        assert!(message.contains("[redacted]@localhost"));
+        assert!(!message.contains("alice") && !message.contains("secret"));
+    }
+}
+
+#[test]
 fn phase5_cli_adapter_args_cookies_and_json_parsing() {
     let dir = tempdir().expect("tempdir");
     let runtime = YtDlpRuntimePaths {
+        proxy_url: None,
         download_archive_path: None,
         ffmpeg_location: None,
         deno_path: Some(PathBuf::from("C:/tools/deno.exe")),
@@ -994,6 +1072,324 @@ async fn phase7_and_phase13_cancellation_before_start_and_during_retry_delay() {
 // ═══════════════════════════════════════════════════════════════════════════
 //  PHASE 8 PARITY TESTS (Output Formats, Format-Aware Resume, Timestamps, Index)
 // ═══════════════════════════════════════════════════════════════════════════
+
+fn archive_service(videos: &[(&str, &str)], revision: &'static str) -> TranscriptService {
+    let mut adapter = MockAdapter::simple(
+        "Archive",
+        videos
+            .iter()
+            .map(|(id, title)| sample_video(id, title, None))
+            .collect(),
+        vec!["en"],
+        "",
+    );
+    Arc::get_mut(&mut adapter).unwrap().sub_fn = Arc::new(move |_, id, _, _, dir, _| {
+        let path = dir.join("subtitle.vtt");
+        fs::write(
+            &path,
+            format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{revision} {id}\n"),
+        )?;
+        Ok(Some(path))
+    });
+    TranscriptService::new(adapter).with_sleeper(instant_sleeper())
+}
+
+fn archive_json(base: &Path, file: &str) -> Value {
+    serde_json::from_slice(&fs::read(base.join(file)).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn txt_resume_after_new_upload_uses_ids_even_with_force() {
+    for force in [false, true] {
+        let dir = tempdir().unwrap();
+        let mut req = make_request(dir.path());
+        req.output_format = TranscriptOutputFormat::Txt;
+        let hooks = TranscriptServiceHooks::default();
+        archive_service(&[("first", "Intro"), ("second", "Next")], "old")
+            .process(&req, &hooks)
+            .await
+            .unwrap();
+        let base = dir.path().join("archive");
+        req.force = force;
+        // New upload collides with the first file. The second position now
+        // proposes the second file's name for the renamed first video too.
+        let report = archive_service(
+            &[("new", "Intro"), ("first", "Next"), ("second", "Last")],
+            "updated",
+        )
+        .process(&req, &hooks)
+        .await
+        .unwrap();
+        assert_eq!(report.processed_count, Some(if force { 3 } else { 1 }));
+        assert_eq!(report.existing_count, Some(if force { 0 } else { 2 }));
+        let revision = if force { "updated" } else { "old" };
+        let manifest = archive_json(&base, "txt_index.json");
+        assert_eq!(manifest["version"], 1);
+        for (id, name, expected) in [
+            ("new", "001_intro_new", "updated"),
+            ("first", "001_intro", revision),
+            ("second", "002_next", revision),
+        ] {
+            assert_eq!(manifest["videos"][id], name);
+            assert_eq!(
+                fs::read_to_string(base.join(format!("txt/{name}.txt")))
+                    .unwrap()
+                    .trim(),
+                format!("{expected} {id}")
+            );
+        }
+        let cumulative = archive_json(&base, "cumulative_report.json");
+        assert_eq!(cumulative["completed_count"], 3);
+        for item in cumulative["completed"].as_array().unwrap() {
+            assert_eq!(
+                manifest["videos"][item["id"].as_str().unwrap()],
+                item["basename"]
+            );
+        }
+        assert!(
+            !fs::read_to_string(base.join("index.md"))
+                .unwrap()
+                .contains("txt_index.json")
+        );
+        assert_eq!(list_transcript_files(&base).unwrap().len(), 3);
+        let search =
+            super::search_transcripts_in_dir(&base, "001_intro_new", false, None, None).unwrap();
+        assert_eq!((search.files_scanned, search.total_matches), (3, 0));
+    }
+}
+
+#[tokio::test]
+async fn txt_legacy_claims_unique_slug_and_matching_id_suffix_only_after_dry_run() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("archive");
+    fs::create_dir_all(base.join("txt")).unwrap();
+    for name in ["008_intro", "009_other_abc_-X"] {
+        fs::write(base.join(format!("txt/{name}.txt")), "legacy").unwrap();
+    }
+    let mut req = make_request(dir.path());
+    req.output_format = TranscriptOutputFormat::Txt;
+    let service = archive_service(
+        &[("vid", "Intro"), ("abc_-X", "Other"), ("more", "Intro")],
+        "new",
+    );
+    let hooks = TranscriptServiceHooks::default();
+    req.dry_run = true;
+    let dry = service.process(&req, &hooks).await.unwrap();
+    assert_eq!(dry.would_skip_existing_count, Some(2));
+    assert_eq!(dry.would_process_count, Some(1));
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(base.join("txt")).unwrap().count(), 2);
+    req.dry_run = false;
+    let report = service.process(&req, &hooks).await.unwrap();
+    assert_eq!(report.existing_count, Some(2));
+    let manifest = archive_json(&base, "txt_index.json");
+    assert_eq!(manifest["videos"]["vid"], "008_intro");
+    assert_eq!(manifest["videos"]["abc_-X"], "009_other_abc_-X");
+    assert_eq!(manifest["videos"]["more"], "003_intro");
+    assert_eq!(
+        fs::read_to_string(base.join("txt/008_intro.txt")).unwrap(),
+        "legacy"
+    );
+}
+
+#[tokio::test]
+async fn txt_legacy_does_not_guess_ambiguous_or_untitled_files_at_proposed_paths() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("archive");
+    fs::create_dir_all(base.join("txt")).unwrap();
+    let names = ["001_intro", "005_intro", "002_untitled"];
+    for name in names {
+        fs::write(base.join(format!("txt/{name}.txt")), "legacy").unwrap();
+    }
+    let mut req = make_request(dir.path());
+    req.output_format = TranscriptOutputFormat::Txt;
+    let report = archive_service(&[("vid", "Intro"), ("other", "!!!")], "new")
+        .process(&req, &TranscriptServiceHooks::default())
+        .await
+        .unwrap();
+    assert_eq!(report.processed_count, Some(2));
+    for name in names {
+        assert_eq!(
+            fs::read_to_string(base.join(format!("txt/{name}.txt"))).unwrap(),
+            "legacy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn known_owners_protect_complete_and_partial_pairs_across_formats() {
+    use TranscriptOutputFormat::{Both, Md, Txt};
+    for (format, force, has_txt) in [
+        (Both, false, true),
+        (Both, false, false),
+        (Both, true, true),
+        (Md, false, true),
+        (Txt, true, true),
+    ] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("archive");
+        write_existing_pair(&base, "Archive", "001_intro", "old", "Intro", has_txt, true);
+        let mut req = make_request(dir.path());
+        req.output_format = format;
+        req.force = force;
+        let report = archive_service(&[("new", "Intro")], "updated")
+            .process(&req, &TranscriptServiceHooks::default())
+            .await
+            .unwrap();
+        let processed = report.processed.unwrap();
+        assert_eq!(processed[0].basename, "001_intro_new");
+        assert!(!processed[0].partial_repaired);
+        assert!(
+            fs::read_to_string(base.join("md/001_intro.md"))
+                .unwrap()
+                .contains("video_id: \"old\"")
+        );
+        assert_eq!(base.join("txt/001_intro.txt").exists(), has_txt);
+        if has_txt {
+            assert_eq!(
+                fs::read_to_string(base.join("txt/001_intro.txt"))
+                    .unwrap()
+                    .trim(),
+                "Existing transcript"
+            );
+        }
+        if format.includes_md() {
+            assert!(
+                fs::read_to_string(base.join("md/001_intro_new.md"))
+                    .unwrap()
+                    .contains("video_id: \"new\"")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn known_owners_reserve_even_the_sanitized_suffix_but_unknown_md_still_resumes() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("archive");
+    for (name, id) in [("001_intro", "old"), ("001_intro_new", "another")] {
+        write_existing_pair(&base, "Archive", name, id, "Intro", true, true);
+    }
+    fs::write(base.join("md/002_next.md"), "No frontmatter").unwrap();
+    let mut req = make_request(dir.path());
+    req.output_format = TranscriptOutputFormat::Md;
+    let report = archive_service(&[("new", "Intro"), ("next", "Next")], "updated")
+        .process(&req, &TranscriptServiceHooks::default())
+        .await
+        .unwrap();
+    assert_eq!(report.processed.unwrap()[0].basename, "001_intro_new_2");
+    assert_eq!(report.skipped.unwrap()[0].video_id, "next");
+    assert!(
+        fs::read_to_string(base.join("md/001_intro_new.md"))
+            .unwrap()
+            .contains("video_id: \"another\"")
+    );
+}
+
+#[tokio::test]
+async fn manifest_protects_txt_when_switching_to_both_and_resuming_partial_pair() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("archive");
+    let mut req = make_request(dir.path());
+    let hooks = TranscriptServiceHooks::default();
+    req.output_format = TranscriptOutputFormat::Txt;
+    archive_service(&[("old", "Intro")], "initial")
+        .process(&req, &hooks)
+        .await
+        .unwrap();
+    req.output_format = TranscriptOutputFormat::Both;
+    let report = archive_service(&[("new", "Intro"), ("old", "Changed")], "updated")
+        .process(&req, &hooks)
+        .await
+        .unwrap();
+    let processed = report.processed.unwrap();
+    assert_eq!(processed[0].basename, "001_intro_new");
+    assert!(!processed[0].partial_repaired);
+    assert_eq!(processed[1].basename, "001_intro");
+    assert!(processed[1].partial_repaired);
+    assert_eq!(
+        fs::read_to_string(base.join("txt/001_intro.txt"))
+            .unwrap()
+            .trim(),
+        "updated old"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_and_unsafe_txt_manifests_do_not_select_paths() {
+    let malicious = serde_json::json!({"version": 1, "videos": {
+        "vid": "../outside", "backslash": r"..\outside", "folder": "dir/file",
+        "drive": "C:outside", "stream": "name:fork", "dots": "foo..bar",
+        "device": "AUX", "empty": "", "trailing": "name.", "ok": "042_good"
+    }})
+    .to_string();
+    for raw in [
+        "{broken",
+        r#"{"version":2,"videos":{"vid":"001_wrong"}}"#,
+        malicious.as_str(),
+    ] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("archive");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("outside.txt"), "safe").unwrap();
+        fs::write(base.join("txt_index.json"), raw).unwrap();
+        let mut req = make_request(dir.path());
+        req.output_format = TranscriptOutputFormat::Txt;
+        req.force = true;
+        let report = archive_service(&[("vid", "Intro")], "new")
+            .process(&req, &TranscriptServiceHooks::default())
+            .await
+            .unwrap();
+        assert_eq!(report.processed.unwrap()[0].basename, "001_intro");
+        assert_eq!(
+            fs::read_to_string(base.join("outside.txt")).unwrap(),
+            "safe"
+        );
+        let manifest = archive_json(&base, "txt_index.json");
+        assert_eq!(manifest["videos"]["vid"], "001_intro");
+        if raw == malicious {
+            assert_eq!(manifest["videos"]["ok"], "042_good");
+            assert_eq!(manifest["videos"].as_object().unwrap().len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn txt_cancel_after_first_save_resumes_from_manifest_without_final_report() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().join("archive");
+    let mut req = make_request(dir.path());
+    req.output_format = TranscriptOutputFormat::Txt;
+    let token = CancellationToken::new();
+    let mut hooks = TranscriptServiceHooks::with_cancel(token.clone());
+    hooks.on_progress = Some(Arc::new(move |event| {
+        if event.action == "saved" {
+            token.cancel();
+        }
+    }));
+    let result = archive_service(&[("first", "Intro"), ("second", "Next")], "initial")
+        .process(&req, &hooks)
+        .await;
+    assert!(matches!(result, Err(AppError::Cancelled)));
+    assert!(!base.join("report.json").exists());
+    let manifest = archive_json(&base, "txt_index.json");
+    assert_eq!(
+        manifest["videos"],
+        serde_json::json!({"first": "001_intro"})
+    );
+    let report = archive_service(&[("second", "Next"), ("first", "Renamed")], "resumed")
+        .process(&req, &TranscriptServiceHooks::default())
+        .await
+        .unwrap();
+    assert_eq!(report.processed.unwrap()[0].video_id, "second");
+    assert_eq!(report.skipped.unwrap()[0].video_id, "first");
+    assert_eq!(
+        fs::read_to_string(base.join("txt/001_intro.txt"))
+            .unwrap()
+            .trim(),
+        "initial first"
+    );
+}
 
 #[tokio::test]
 async fn phase8_output_formats_format_aware_resume_timestamps_and_index_links() {

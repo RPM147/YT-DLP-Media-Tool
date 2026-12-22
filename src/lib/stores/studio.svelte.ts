@@ -293,7 +293,8 @@ class StudioStore {
     this.mergeClips = [];
   }
 
-  mergeCompatibility = $derived.by((): "tooFew" | "mixed" | "videoCodec" | "dimensions" | "audioMismatch" | "safe" => {
+  mergeCompatibility = $derived.by((): "tooFew" | "mixed" | "videoCodec" | "dimensions" | "audioMismatch" |
+      "videoParams" | "audioParams" | "safe" => {
     const clips = this.mergeClips;
     if (clips.length < 2) return "tooFew";
     const first = clips[0].probe;
@@ -305,6 +306,10 @@ class StudioStore {
     }
     if (clips.some(({ probe }) => probe.has_audio !== first.has_audio ||
         (first.has_audio && (!first.audio_codec || probe.audio_codec !== first.audio_codec)))) return "audioMismatch";
+    if (first.has_video && clips.some(({ probe }) => probe.rotation !== first.rotation ||
+        probe.video_time_base !== first.video_time_base || probe.pixel_format !== first.pixel_format)) return "videoParams";
+    if (first.has_audio && clips.some(({ probe }) => probe.audio_time_base !== first.audio_time_base ||
+        probe.audio_sample_rate !== first.audio_sample_rate || probe.audio_channels !== first.audio_channels)) return "audioParams";
     return "safe";
   });
 

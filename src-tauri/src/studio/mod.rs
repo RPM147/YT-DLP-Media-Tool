@@ -51,6 +51,20 @@ pub struct MediaProbeInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_duration_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_time_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixel_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_time_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_channels: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_bitrate: Option<u64>,
     #[serde(default)]
     pub chapters: Vec<ChapterInfo>,
@@ -527,6 +541,7 @@ struct Job<'a> {
     hardware_fallback_suggested: &'a mut bool,
 }
 
+#[derive(Clone, Copy)]
 enum Stage<'a> {
     Chapter {
         index: usize,
@@ -537,8 +552,28 @@ enum Stage<'a> {
     Pass2,
     Hardware,
     Single(&'static str),
+    Snapshot(f64),
     LoudnormPass1,
     LoudnormPass2,
+}
+
+fn subtitle_utf8<'a>(bytes: &'a [u8], language: Option<&str>) -> std::borrow::Cow<'a, str> {
+    use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+    if let Some((encoding, len)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode_without_bom_handling(&bytes[len..]).0;
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    let tld = language
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("tr") || lang.eq_ignore_ascii_case("tur"))
+        .then_some(b"tr".as_slice());
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
+    detector.feed(bytes, true);
+    detector
+        .guess(tld, Utf8Detection::Deny)
+        .decode_without_bom_handling(bytes)
+        .0
 }
 
 impl Job<'_> {
@@ -629,6 +664,7 @@ impl Job<'_> {
                 Stage::Pass1 => ("compress_pass1", p * 0.45, None, None, None),
                 Stage::Pass2 => ("compress_pass2", 45. + p * 0.55, None, None, None),
                 Stage::Single(name) => (name, p, None, None, None),
+                Stage::Snapshot(_) => ("trim_clip", p, None, None, None),
                 Stage::LoudnormPass1 => ("loudnorm_pass1", p * 0.45, None, None, None),
                 Stage::LoudnormPass2 => ("loudnorm_pass2", 45. + p * 0.55, None, None, None),
                 Stage::Hardware => ("compress_hw", p, None, None, None),
@@ -722,6 +758,14 @@ impl Job<'_> {
             spec = spec.cwd(&tmp.0);
         }
         self.execute_spec(spec, plan.duration, plan.stage).await?;
+        // A successful seek past the last frame can leave the reserved part empty.
+        if let Stage::Snapshot(seek) = plan.stage
+            && (!part.path.try_exists()? || part.path.metadata()?.len() == 0)
+        {
+            let mut retry = snapshot_args(&first.path, ext, seek, true);
+            retry.push(part.path.display().to_string());
+            self.execute(retry, plan.duration, plan.stage).await?;
+        }
         let file = part.finish_excluding(&canonical_inputs, &stem, ext, None)?;
         result.total_output_bytes = file.size_bytes;
         result.outputs.push(file);
@@ -736,26 +780,31 @@ impl Job<'_> {
     ) -> AppResult<StudioJobResult> {
         let subtitle = validate_subtitle_input_path(&r.subtitle_path)?;
         let lang = r.language.as_deref();
-        let (plan, temp) = match r.mode {
-            SubtitleApplyMode::Soft => (build_subtitle_soft_args(&probe, &subtitle, lang)?, None),
-            SubtitleApplyMode::Hard => {
-                let ext = subtitle
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase();
-                let plan = build_subtitle_hard_args(&probe, &ext, lang)?;
-                let tmp = TempDirGuard::new(data_dir, self.id)?;
-                std::fs::copy(subtitle, tmp.0.join(format!("sub.{ext}")))?;
-                (plan, Some(tmp))
-            }
+        let ext = subtitle
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let temp = TempDirGuard::new(data_dir, self.id)?;
+        let copy = dunce::canonicalize(&temp.0)?.join(format!("sub.{ext}"));
+        let plan = match r.mode {
+            SubtitleApplyMode::Soft => build_subtitle_soft_args(&probe, &copy, lang)?,
+            SubtitleApplyMode::Hard => build_subtitle_hard_args(&probe, &ext, lang)?,
         };
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(subtitle)?;
+            let text = subtitle_utf8(&bytes, r.language.as_deref());
+            std::fs::write(copy, text.as_bytes())
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+        self.check_cancelled()?;
         self.render(
             &[probe],
             StudioJobKind::SubtitleApply,
             (r.output_dir, r.output_name),
             plan,
-            temp,
+            Some(temp),
             None,
         )
         .await
@@ -825,7 +874,7 @@ impl Job<'_> {
             );
             let part = PartFileGuard::new(&dir, &stem, &probe.extension)?;
             let args =
-                build_chapter_split_args(input, chapter, i + 1, probe.chapters.len(), &part.path);
+                build_chapter_split_args(&probe, chapter, i + 1, probe.chapters.len(), &part.path);
             self.execute(
                 args,
                 chapter.end_time - chapter.start_time,

@@ -37,7 +37,7 @@ export function builtinPresets(): readonly DownloadPreset[] {
       name: t("presets.podcast"),
       quality: "Audio Only",
       format: "mp3",
-      output_template: "%(uploader)s/%(title)s.%(ext)s",
+      output_template: "%(uploader)s/%(title)s [%(id)s].%(ext)s",
     },
     {
       ...defaults,

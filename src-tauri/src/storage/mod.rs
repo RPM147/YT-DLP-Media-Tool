@@ -470,6 +470,8 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_archive_path: Option<String>,
     pub prevent_sleep_while_active: bool,
+    #[serde(default)]
+    pub output_template_revision: u32,
     pub output_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit: Option<String>,
@@ -526,6 +528,7 @@ impl Default for AppSettings {
             transcript_progress_interval: 10,
             transcript_delay: 0.5,
             cookie_source: CookieSource::None,
+            output_template_revision: 1,
             output_template: DEFAULT_OUTPUT_TEMPLATE.to_string(),
             rate_limit: None,
             proxy_url: None,
@@ -1181,6 +1184,23 @@ pub fn load_or_init_settings(
 
         match parsed_res {
             Some(mut parsed) => {
+                if parsed.output_template_revision < 1 {
+                    for template in std::iter::once(&mut parsed.output_template).chain(
+                        parsed
+                            .download_presets
+                            .iter_mut()
+                            .map(|p| &mut p.output_template),
+                    ) {
+                        if template == "%(title)s.%(ext)s" {
+                            *template = DEFAULT_OUTPUT_TEMPLATE.to_owned();
+                        }
+                    }
+                    parsed.output_template_revision = 1;
+                    parsed.sanitize();
+                    // An unwritable file must not block startup. The next load simply retries.
+                    let _ = save_settings_to_path(&settings_path, &parsed);
+                    return Ok(parsed);
+                }
                 parsed.sanitize();
                 return Ok(parsed);
             }
@@ -1652,6 +1672,49 @@ mod tests {
         assert_eq!(clear_download_archive(&path).unwrap(), 2);
         assert!(!path.exists());
         assert_eq!(clear_download_archive(&path).unwrap(), 0);
+    }
+
+    #[test]
+    fn old_template_migrates_once_in_settings_and_presets_only() {
+        let plain = "%(title)s.%(ext)s";
+        let custom = "%(id)s.%(ext)s";
+        for template in [plain, custom] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join(SETTINGS_FILENAME);
+            let mut settings = preferences(&["first", "second"]);
+            settings.output_template = template.into();
+            settings.download_presets[0].output_template = plain.into();
+            settings.download_presets[1].output_template = custom.into();
+            let mut old = serde_json::to_value(settings).unwrap();
+            old.as_object_mut()
+                .unwrap()
+                .remove("output_template_revision");
+            fs::write(&path, old.to_string()).unwrap();
+            let mut loaded = load_or_init_settings(dir.path(), None).unwrap();
+            assert_eq!(loaded.output_template_revision, 1);
+            assert_eq!(
+                loaded.output_template,
+                if template == plain {
+                    DEFAULT_OUTPUT_TEMPLATE
+                } else {
+                    custom
+                }
+            );
+            assert_eq!(
+                loaded.download_presets[0].output_template,
+                DEFAULT_OUTPUT_TEMPLATE
+            );
+            assert_eq!(loaded.download_presets[1].output_template, custom);
+            let persisted: AppSettings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(persisted, loaded);
+            let portable = serde_json::to_value(PortableSettings::from(loaded.clone())).unwrap();
+            assert!(portable.get("output_template_revision").is_none());
+
+            loaded.output_template = plain.into();
+            loaded.download_presets[0].output_template = plain.into();
+            save_settings_to_path(&path, &loaded).unwrap();
+            assert_eq!(load_or_init_settings(dir.path(), None).unwrap(), loaded);
+        }
     }
 
     #[test]

@@ -26,6 +26,7 @@
   let errorMsg = $state<string | null>(null);
   let html5PlaybackFailed = $state<boolean>(false);
 
+  let ffplayBlocked = $derived(resolution?.warning_code === "PROXY_PREVIEW_DISABLED" && !resolution.recommend_ffplay);
   let mediaEl = $state<HTMLMediaElement>();
   let resolvingUrl = "";
   let request = 0;
@@ -234,7 +235,7 @@
 
       <button
         type="button"
-        disabled={launchingFfplay || (!url.trim() && !resolution?.ffplay_stream_url)}
+        disabled={launchingFfplay || (ffplayBlocked && resolutionMatchesInput()) || (!url.trim() && !resolution?.ffplay_stream_url)}
         onclick={() => void openExternalFfplay()}
         class="btn-secondary flex items-center gap-1.5 px-3.5 py-2 text-xs"
       >
@@ -292,7 +293,7 @@
               {html5PlaybackFailed ? t("player.html5PlaybackError") : warnText}
             </p>
           </div>
-          {#if resolution.ffplay_stream_url || resolution.recommend_ffplay || html5PlaybackFailed}
+          {#if !ffplayBlocked && (resolution.ffplay_stream_url || resolution.recommend_ffplay || html5PlaybackFailed)}
             <button
               type="button"
               disabled={launchingFfplay}
@@ -359,7 +360,7 @@
           <h3 class="text-sm font-semibold" style="color: var(--text-primary);">
             {t("player.html5UnavailableTitle")}
           </h3>
-          {#if resolution.ffplay_stream_url}
+          {#if !ffplayBlocked && resolution.ffplay_stream_url}
             <button
               type="button"
               disabled={launchingFfplay}

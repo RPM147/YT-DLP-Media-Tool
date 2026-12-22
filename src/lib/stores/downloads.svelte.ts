@@ -18,6 +18,7 @@ import {
   type VideoInfo,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { downloadNotice } from "../utils/downloadWarnings";
 import { applyRoutingRuleToOptions, matchRoutingRule, type RoutingContext } from "../utils/routing";
 import { applyPresetToOptions, builtinPresets } from "../presets";
 import { formatSecondsTimestamp, supportsThumbnailEmbed } from "../utils/format";
@@ -161,6 +162,9 @@ class DownloadsStore {
     const changed = url.trim() !== this.options.url.trim();
     if (changed) {
       this.undoAppliedRoutingRule();
+      this.options.playlist_items = null;
+      this.options.start_time = null;
+      this.options.end_time = null;
       this.routingDismissedForUrl = null;
       this.infoRequest++;
       this.fetchingInfo = false;
@@ -217,11 +221,16 @@ class DownloadsStore {
       embed_thumbnail:
         base.embed_thumbnail && supportsThumbnailEmbed(base.format),
       cookie_source: uiStore.cookieSource,
-      playlist_items: this.options.playlist_items?.trim() || null,
-      start_time: this.options.start_time?.trim() || null,
-      end_time: this.options.end_time?.trim() || null,
+      playlist_items: sameUrl ? base.playlist_items?.trim() || null : null,
+      start_time: sameUrl ? base.start_time?.trim() || null : null,
+      end_time: sameUrl ? base.end_time?.trim() || null : null,
       download_id: null,
     };
+  }
+
+  buildBatchOptions(): DownloadOptions {
+    // The importer supplies each URL, so the form's selection never applies.
+    return { ...this.buildCurrentOptions(), custom_format: null, playlist_items: null, start_time: null, end_time: null };
   }
 
   async fetchInfo(urlOverride?: string): Promise<VideoInfo | null> {
@@ -375,6 +384,13 @@ class DownloadsStore {
       this.cancelling = false;
       this.pendingCancelRequested = false;
 
+      const warning = downloadNotice(result);
+      if (warning) {
+        toastStore.warning(warning);
+        logsStore.append("download", "warn", warning);
+        if (result.items.length) void historyStore.refresh();
+        return result;
+      }
       const skipped = result.skipped_archive_count;
       if (skipped > 0 && !result.items.length) {
         const message = t("download.skippedArchiveToast", { count: skipped });

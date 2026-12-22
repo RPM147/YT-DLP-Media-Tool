@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "m4v", "avi", "ts", "m2ts", "flv", "mp3", "m4a", "mka", "aac",
-    "flac", "wav", "opus", "ogg",
+    "flac", "wav", "opus", "ogg", "oga",
 ];
 
 fn checked_path(raw: &str) -> AppResult<&Path> {

@@ -3,7 +3,7 @@ pub mod cookies;
 pub mod models;
 pub mod progress;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,51 @@ pub struct ResolvedYtDlpRuntime {
     pub paths: YtDlpRuntimePaths,
 }
 
+// yt-dlp can echo the proxy on either stream, including in errors saved by the queue.
+struct ProxyRedactor(Option<String>);
+
+impl ProxyRedactor {
+    fn new(proxy_url: Option<&str>) -> Self {
+        Self(
+            proxy_url
+                .and_then(|url| url.split_once("://"))
+                .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+                .and_then(|authority| authority.rsplit_once('@'))
+                .filter(|(auth, _)| !auth.is_empty())
+                .map(|(auth, _)| format!("{auth}@")),
+        )
+    }
+
+    fn redact(&self, line: &mut String) {
+        if let Some(auth) = &self.0
+            && line.contains(auth)
+        {
+            *line = line.replace(auth, "[redacted]@");
+        }
+    }
+
+    fn redact_output(&self, output: &mut ProcessOutput) {
+        if self.0.is_some() {
+            for line in output.stderr.iter_mut().chain(&mut output.stdout) {
+                self.redact(line);
+            }
+        }
+    }
+}
+
 impl ResolvedYtDlpRuntime {
+    pub(crate) async fn capture(
+        &self,
+        spec: &ProcessSpec,
+        cancel: Option<CancellationToken>,
+    ) -> AppResult<ProcessOutput> {
+        let mut output = run_command_capture(spec, cancel).await?;
+        if !output.success {
+            ProxyRedactor::new(self.paths.proxy_url.as_deref()).redact_output(&mut output);
+        }
+        Ok(output)
+    }
+
     /// Resolves `yt-dlp` (required) plus `ffmpeg` and `deno` (optional) using Phase 1 tool discovery.
     pub fn discover(config: &ToolSearchConfig) -> AppResult<Self> {
         let ytdlp_path = require_tool(ToolKind::YtDlp, config)?;
@@ -52,6 +96,7 @@ impl ResolvedYtDlpRuntime {
         Ok(Self {
             ytdlp_path,
             paths: YtDlpRuntimePaths {
+                proxy_url: None,
                 download_archive_path: None,
                 ffmpeg_location,
                 deno_path,
@@ -659,7 +704,7 @@ pub async fn get_info(
     let args = build_info_args(url, cookie_source, &runtime.paths)?;
     let spec = build_ytdlp_process_spec(runtime, args).timeout(INFO_TIMEOUT);
 
-    let output = run_command_capture(&spec, cancel).await?;
+    let output = runtime.capture(&spec, cancel).await?;
     if !output.success {
         return Err(map_ytdlp_failure(&output, cookie_source));
     }
@@ -678,7 +723,7 @@ pub async fn get_playlist_entries(
     let args = build_playlist_args(url, cookie_source, &runtime.paths)?;
     let spec = build_ytdlp_process_spec(runtime, args).timeout(PLAYLIST_TIMEOUT);
 
-    let output = run_command_capture(&spec, cancel).await?;
+    let output = runtime.capture(&spec, cancel).await?;
     if !output.success {
         return Err(map_ytdlp_failure(&output, cookie_source));
     }
@@ -698,7 +743,7 @@ pub async fn search_youtube(
     let args = build_search_args(query, limit, cookie_source, &runtime.paths)?;
     let spec = build_ytdlp_process_spec(runtime, args).timeout(SEARCH_TIMEOUT);
 
-    let output = run_command_capture(&spec, cancel).await?;
+    let output = runtime.capture(&spec, cancel).await?;
     if !output.success {
         return Err(map_ytdlp_failure(&output, cookie_source));
     }
@@ -810,16 +855,35 @@ fn is_transient_ffmpeg_network_failure(output: &ProcessOutput) -> bool {
                 || stderr.contains("timed out")))
 }
 
-fn push_unique_completion_record(records: &mut Vec<CompletionRecord>, rec: CompletionRecord) {
-    if let Some(fp) = rec.filepath.as_deref().filter(|s| !s.trim().is_empty())
-        && let Some(existing) = records
-            .iter_mut()
-            .find(|r| r.filepath.as_deref() == Some(fp))
-    {
-        *existing = rec;
-        return;
+#[derive(Default)]
+struct Completions {
+    records: Vec<CompletionRecord>,
+    by_path: HashMap<String, usize>,
+    existing: HashSet<usize>,
+    collisions: Vec<usize>,
+}
+
+impl Completions {
+    fn push(&mut self, record: CompletionRecord, existing: bool, previous_completions: usize) {
+        let index = self.records.len();
+        if let Some(path) = &record.filepath {
+            if let Some(&first) = self.by_path.get(path) {
+                if !existing {
+                    self.records[first] = record;
+                    self.existing.remove(&first);
+                } else if first >= previous_completions {
+                    // Count a second request for this file, but never a replay on retry.
+                    self.collisions.push(first);
+                }
+                return;
+            }
+            self.by_path.insert(path.clone(), index);
+            if existing {
+                self.existing.insert(index);
+            }
+        }
+        self.records.push(record);
     }
-    records.push(rec);
 }
 
 /// Runs a download bound to an externally managed `CancellationToken` (e.g., per-item child
@@ -838,7 +902,9 @@ where
 {
     validate_cookie_source_runtime(&options.cookie_source)?;
     let cli_args = build_download_args(options, &runtime.paths)?;
+    let has_trim_section = cli_args.iter().any(|arg| arg == "--download-sections");
     if options.use_download_archive
+        && !has_trim_section
         && let Some(parent) = runtime
             .paths
             .download_archive_path
@@ -848,7 +914,6 @@ where
     {
         fs::create_dir_all(parent)?;
     }
-    let has_trim_section = cli_args.iter().any(|arg| arg == "--download-sections");
 
     let output_dir = options.output_dir.trim();
     fs::create_dir_all(output_dir)?;
@@ -869,22 +934,7 @@ where
         url: options.url.trim().to_string(),
     });
 
-    // yt-dlp may echo proxy credentials in logs and in the final error persisted by the queue.
-    let proxy_auth = options
-        .proxy_url
-        .as_deref()
-        .and_then(|url| url.split_once("://"))
-        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
-        .and_then(|authority| authority.rsplit_once('@'))
-        .filter(|(auth, _)| !auth.is_empty())
-        .map(|(auth, _)| format!("{auth}@"));
-    let redact = |line: &mut String| {
-        if let Some(auth) = &proxy_auth
-            && line.contains(auth)
-        {
-            *line = line.replace(auth, "[redacted]@");
-        }
-    };
+    let redactor = ProxyRedactor::new(options.proxy_url.as_deref());
     let spec = build_ytdlp_process_spec(runtime, cli_args).max_captured_lines(512);
     let max_attempts = if has_trim_section {
         MAX_TRIM_FFMPEG_NETWORK_ATTEMPTS
@@ -893,25 +943,38 @@ where
     };
 
     let mut skipped_archive_count = 0;
-    let mut subtitle_paths = Vec::new();
-    let mut completed_records: Vec<CompletionRecord> = Vec::new();
+    let mut failed_count = 0;
+    let mut completed = Completions::default();
     let mut last_destination: Option<String> = None;
 
     for attempt in 1..=max_attempts {
         // Preserve already-completed playlist records across retry attempts (deduplicated by
         // filepath) so an item finished on attempt 1 is never lost if attempt 2 skips it.
         skipped_archive_count = 0;
+        let mut errors = 0;
+        let mut cookie_lock = None;
+        let mut pending_existing = HashSet::new();
+        let previous_completions = completed.records.len();
+        let mut subtitle_paths = Vec::new();
         last_destination = None;
         let mut seen_structured_progress = false;
         let mut seen_structured_postprocess = false;
 
         let run_res = run_command_streaming(&spec, Some(cancel_token.clone()), |mut item| {
-            redact(&mut item.line);
+            redactor.redact(&mut item.line);
             let stream_name = match item.stream {
                 OutputStream::Stdout => "stdout",
                 OutputStream::Stderr => "stderr",
             };
             let cleaned = strip_ansi(&item.line);
+            if item.stream == OutputStream::Stderr {
+                if cleaned.starts_with("ERROR:") {
+                    errors += 1;
+                }
+                if cookie_lock.is_none() {
+                    cookie_lock = detect_cookie_db_locked(&cleaned, &options.cookie_source);
+                }
+            }
             let cleaned_trimmed = cleaned.trim();
             let is_internal_template = cleaned_trimmed.starts_with(PROGRESS_DL_PREFIX)
                 || cleaned_trimmed.starts_with(PROGRESS_PP_PREFIX)
@@ -983,7 +1046,12 @@ where
                     if let Some(fp) = &rec.filepath {
                         last_destination = Some(fp.clone());
                     }
-                    push_unique_completion_record(&mut completed_records, rec);
+                    let existing = rec
+                        .filepath
+                        .as_ref()
+                        .is_some_and(|fp| pending_existing.contains(fp));
+                    pending_existing.clear();
+                    completed.push(rec, existing, previous_completions);
                 }
                 ParsedOutputLine::SubtitleFile(path) => {
                     if options.subtitle_only && !subtitle_paths.contains(&path) {
@@ -992,6 +1060,15 @@ where
                     on_event(DownloadProgressEvent::Log {
                         download_id: download_id.clone(),
                         stream: stream_name.to_owned(),
+                        line: item.line,
+                    });
+                }
+                ParsedOutputLine::ExistingFile(path) => {
+                    pending_existing.insert(path.clone());
+                    last_destination = Some(path);
+                    on_event(DownloadProgressEvent::Log {
+                        download_id: download_id.clone(),
+                        stream: stream_name.to_string(),
                         line: item.line,
                     });
                 }
@@ -1052,18 +1129,41 @@ where
             }
         };
 
+        if options.subtitle_only && completed.records.is_empty() {
+            // A generic Destination can also be a temporary download or description.
+            last_destination = None;
+            let format = args::validate_subtitle_format(options.subtitle_format.as_deref())?;
+            for path in subtitle_paths {
+                let original = PathBuf::from(path);
+                let resolved = format
+                    .as_ref()
+                    .map(|fmt| original.with_extension(fmt))
+                    .filter(|path| path.is_file())
+                    .unwrap_or(original);
+                if resolved.is_file() {
+                    completed.push(
+                        CompletionRecord {
+                            filepath: Some(resolved.to_string_lossy().into_owned()),
+                            title: None,
+                            ext: None,
+                            webpage_url: None,
+                            original_url: None,
+                            filesize: None,
+                            filesize_approx: None,
+                        },
+                        false,
+                        previous_completions,
+                    );
+                }
+            }
+        }
+
         if output.success {
             break;
         }
 
-        if proxy_auth.is_some() {
-            output
-                .stderr
-                .iter_mut()
-                .chain(&mut output.stdout)
-                .for_each(redact);
-        }
-        let err = map_ytdlp_failure(&output, &options.cookie_source);
+        redactor.redact_output(&mut output);
+        let err = cookie_lock.unwrap_or_else(|| map_ytdlp_failure(&output, &options.cookie_source));
         if attempt < max_attempts
             && !matches!(err, AppError::CookieDbLocked { .. })
             && is_transient_ffmpeg_network_failure(&output)
@@ -1089,6 +1189,17 @@ where
             }
         }
 
+        if output.exit_code == Some(1)
+            && errors > 0
+            && !matches!(err, AppError::CookieDbLocked { .. })
+            && (!completed.records.is_empty() || skipped_archive_count > 0)
+        {
+            failed_count = errors;
+            // A failed entry may have emitted only a partial destination.
+            last_destination = None;
+            break;
+        }
+
         on_event(DownloadProgressEvent::Error {
             download_id: download_id.clone(),
             code: err.code().to_string(),
@@ -1097,36 +1208,9 @@ where
         return Err(err);
     }
 
-    if options.subtitle_only && completed_records.is_empty() {
-        // A generic Destination can also be a temporary download or description.
-        last_destination = None;
-        let format = args::validate_subtitle_format(options.subtitle_format.as_deref())?;
-        for path in subtitle_paths {
-            let original = PathBuf::from(path);
-            let resolved = format
-                .as_ref()
-                .map(|fmt| original.with_extension(fmt))
-                .filter(|path| path.is_file())
-                .unwrap_or(original);
-            if resolved.is_file() {
-                push_unique_completion_record(
-                    &mut completed_records,
-                    CompletionRecord {
-                        filepath: Some(resolved.to_string_lossy().into_owned()),
-                        title: None,
-                        ext: None,
-                        webpage_url: None,
-                        original_url: None,
-                        filesize: None,
-                        filesize_approx: None,
-                    },
-                );
-            }
-        }
-    }
-
-    let items: Vec<DownloadedFileInfo> = if !completed_records.is_empty() {
-        completed_records
+    let mut items: Vec<DownloadedFileInfo> = if !completed.records.is_empty() {
+        completed
+            .records
             .into_iter()
             .map(|rec| build_downloaded_item(rec, options))
             .collect()
@@ -1148,8 +1232,8 @@ where
     };
 
     let mut history_entries = Vec::with_capacity(items.len());
-    for item in &items {
-        let entry = db.add_history_entry(
+    for (index, item) in items.iter().enumerate() {
+        let entry = db.record_download(
             &NewHistoryEntry {
                 title: item.title.clone(),
                 url: item.url.clone(),
@@ -1160,9 +1244,11 @@ where
                 created_at: None,
             },
             Some(max_history),
+            completed.existing.contains(&index),
         );
         match entry {
-            Ok(saved) => history_entries.push(saved),
+            Ok(Some(saved)) => history_entries.push(saved),
+            Ok(None) => {}
             Err(err) => {
                 on_event(DownloadProgressEvent::Error {
                     download_id: download_id.clone(),
@@ -1174,7 +1260,15 @@ where
         }
     }
 
+    // History is per file. Result counts are per item, including collisions that
+    // share the original file's metadata, so items minus existing stays accurate.
+    let existing_file_count = completed.existing.len() + completed.collisions.len();
+    for first in completed.collisions {
+        items.push(items[first].clone());
+    }
     let result = DownloadResult {
+        failed_count,
+        existing_file_count,
         skipped_archive_count,
         download_id: download_id.clone(),
         items,
@@ -1487,6 +1581,186 @@ mod tests {
 
     use crate::process::fixtures::media_stub;
 
+    async fn run_playlist_stub(
+        dir: &Path,
+        db: &Database,
+        mode: &str,
+        output: &str,
+    ) -> AppResult<DownloadResult> {
+        let lines = dir.join("lines.txt");
+        fs::write(&lines, output).unwrap();
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: media_stub(dir, mode, &[&lines]),
+            paths: Default::default(),
+        };
+        let opts = DownloadOptions {
+            url: "https://example.org/list".into(),
+            output_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        run_download(&opts, &runtime, db, 50, &ActiveDownloads::default(), |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn existing_files_match_only_final_paths_between_done_records_and_keep_history() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let output = r#"[download] name.f137.mp4 has already been downloaded
+[download] later.mp4 has already been downloaded
+RPM_DONE:{"filepath":"name.mp4","title":"New"}
+RPM_DONE:{"filepath":"later.mp4","title":"Later"}
+[download] old file.mp4 has already been downloaded
+RPM_DONE:{"filepath":"old file.mp4","title":"Old"}
+"#;
+        let result = run_playlist_stub(dir.path(), &db, "done", output)
+            .await
+            .unwrap();
+        assert_eq!(result.existing_file_count, 1);
+        assert_eq!(result.history_entries.len(), 3);
+        let again = run_playlist_stub(dir.path(), &db, "done",
+            "[download] old file.mp4 has already been downloaded\nRPM_DONE:{\"filepath\":\"old file.mp4\",\"title\":\"Other\"}\n"
+        ).await.unwrap();
+        assert_eq!(again.existing_file_count, 1);
+        assert!(again.history_entries.is_empty());
+        assert_eq!(db.list_history(None, None).unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn same_run_collision_preserves_first_video_and_warns() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let result = run_playlist_stub(
+            dir.path(),
+            &db,
+            "done",
+            r#"RPM_DONE:{"filepath":"x.mp4","title":"First","webpage_url":"https://example.org/1"}
+[download] x.mp4 has already been downloaded
+RPM_DONE:{"filepath":"x.mp4","title":"Second","webpage_url":"https://example.org/2"}
+"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.existing_file_count, 1);
+        assert_eq!(result.items.len() - result.existing_file_count, 1);
+        assert!(result.items.iter().all(|item| item.title == "First"));
+        assert_eq!(result.history_entries.len(), 1);
+        assert_eq!(result.history_entries[0].url, "https://example.org/1");
+    }
+
+    #[tokio::test]
+    async fn retry_replay_is_not_an_existing_file_or_a_second_history_entry() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let marker = dir.path().join("attempt");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let done = "RPM_DONE:{\"filepath\":\"clip.mp4\"}\n";
+        fs::write(&first, done).unwrap();
+        fs::write(
+            &second,
+            format!("[download] clip.mp4 has already been downloaded\n{done}"),
+        )
+        .unwrap();
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: media_stub(dir.path(), "retry", &[&marker, &second, &first]),
+            paths: YtDlpRuntimePaths {
+                download_archive_path: Some(dir.path().join("unused/archive")),
+                ..Default::default()
+            },
+        };
+        let opts = DownloadOptions {
+            url: "https://example.org/list".into(),
+            start_time: Some("2".into()),
+            use_download_archive: true,
+            output_dir: dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let result = run_download(
+            &opts,
+            &runtime,
+            &db,
+            50,
+            &ActiveDownloads::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!((result.items.len(), result.history_entries.len()), (1, 1));
+        assert_eq!((result.existing_file_count, result.failed_count), (0, 0));
+        assert!(!dir.path().join("unused").exists());
+    }
+
+    #[tokio::test]
+    async fn playlist_exit_one_requires_streamed_errors_and_real_completions_or_archive_skips() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let done = "RPM_DONE:{\"filepath\":\"one.mp4\"}\n";
+        for (mode, output) in [
+            ("partial", "[download] Destination: unfinished.mp4\n"),
+            ("exit_two", done),
+            ("no_errors", done),
+        ] {
+            assert!(matches!(
+                run_playlist_stub(dir.path(), &db, mode, output).await,
+                Err(AppError::Process(_))
+            ));
+        }
+        assert!(matches!(
+            run_playlist_stub(dir.path(), &db, "partial_lock", done).await,
+            Err(AppError::CookieDbLocked { .. })
+        ));
+        let skipped = run_playlist_stub(dir.path(), &db, "partial",
+            "[download] old has already been recorded in the archive\n[download] Destination: unfinished.mp4\n"
+        ).await.unwrap();
+        assert_eq!(
+            (skipped.failed_count, skipped.skipped_archive_count),
+            (2, 1)
+        );
+        assert!(skipped.items.is_empty() && db.list_history(None, None).unwrap().is_empty());
+        let completed = run_playlist_stub(dir.path(), &db, "partial_long", done)
+            .await
+            .unwrap();
+        assert_eq!(completed.failed_count, 2);
+        assert_eq!(
+            (completed.items.len(), completed.history_entries.len()),
+            (1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_only_partial_success_requires_a_saved_subtitle() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("one.en.vtt");
+        let lines = dir.path().join("lines");
+        fs::write(
+            &lines,
+            format!("[info] Writing video subtitles to: {}\n", path.display()),
+        )
+        .unwrap();
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: media_stub(dir.path(), "partial", &[&lines]),
+            paths: Default::default(),
+        };
+        let opts = DownloadOptions {
+            url: "https://example.org/list".into(),
+            subtitle_only: true,
+            output_dir: dir.path().display().to_string(),
+            ..Default::default()
+        };
+        let db = Database::open_in_memory().unwrap();
+        let active = ActiveDownloads::default();
+        assert!(
+            run_download(&opts, &runtime, &db, 50, &active, |_| {})
+                .await
+                .is_err()
+        );
+        fs::write(&path, "WEBVTT").unwrap();
+        let result = run_download(&opts, &runtime, &db, 50, &active, |_| {})
+            .await
+            .unwrap();
+        assert_eq!((result.failed_count, result.history_entries.len()), (2, 1));
+    }
+
     #[tokio::test]
     async fn archive_skips_are_logged_without_ghost_history() {
         let dir = tempdir().unwrap();
@@ -1787,6 +2061,33 @@ mod tests {
             events.last(),
             Some(DownloadProgressEvent::Cancelled { download_id }) if download_id == "dl-cancel-1"
         ));
+    }
+
+    #[tokio::test]
+    async fn proxy_credentials_are_redacted_from_metadata_errors() {
+        let dir = tempdir().unwrap();
+        let runtime = ResolvedYtDlpRuntime {
+            ytdlp_path: media_stub(dir.path(), "proxy", &[]),
+            paths: YtDlpRuntimePaths {
+                proxy_url: Some("http://alice:secret@localhost:8000".into()),
+                ..Default::default()
+            },
+        };
+        let url = "https://example.org/media";
+        let cookies = &CookieSource::None;
+        for err in [
+            get_info(url, cookies, &runtime, None).await.unwrap_err(),
+            get_playlist_entries(url, cookies, &runtime, None)
+                .await
+                .unwrap_err(),
+            search_youtube("demo", 5, cookies, &runtime, None)
+                .await
+                .unwrap_err(),
+        ] {
+            let message = err.to_string();
+            assert!(message.contains("[redacted]@localhost"));
+            assert!(!message.contains("alice") && !message.contains("secret"));
+        }
     }
 
     #[tokio::test]

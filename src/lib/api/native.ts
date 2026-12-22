@@ -8,11 +8,68 @@ export interface FileFilter {
   extensions: string[];
 }
 
-export type NativeDropEvent =
-  | { type: "enter"; paths: string[] }
-  | { type: "over" }
-  | { type: "drop"; paths: string[] }
-  | { type: "leave" };
+interface DropReply {
+  id: number;
+  paths: string[];
+}
+
+interface FileDropBridge {
+  resolve(files: File[]): Promise<string[] | null>;
+  dispose(): void;
+}
+
+interface WebViewMessaging {
+  postMessageWithAdditionalObjects(message: string, files: File[]): void;
+}
+
+let nextDropId = 0;
+
+// Subscribe before a drag starts. Waiting for listen() inside drop would
+// outlive the browser's permission to access the drag data store.
+function webviewFileDropBridge(): FileDropBridge {
+  const pending = new Map<number, (paths: string[] | null) => void>();
+  let disposed = false;
+  let unlisten: (() => void) | undefined;
+  const webview = (window as Window & { chrome?: { webview?: WebViewMessaging } }).chrome?.webview;
+  async function subscribe() {
+    if (!isTauriRuntime() || !webview?.postMessageWithAdditionalObjects) return;
+    const stop = await getCurrentWebview().listen<DropReply>("rpm-file-paths", ({ payload }) => {
+      pending.get(payload.id)?.(payload.paths);
+    });
+    if (disposed) stop();
+    else unlisten = stop;
+  }
+  void subscribe().catch(() => { /* resolve() will use the DOM fallback */ });
+  return {
+    resolve(files) {
+      if (!unlisten || !webview || disposed || files.length > 200) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        const id = ++nextDropId;
+        const timer = setTimeout(() => finish(null), 5000);
+        function finish(paths: string[] | null) {
+          clearTimeout(timer);
+          pending.delete(id);
+          const valid = Array.isArray(paths) && paths.length === files.length &&
+            paths.every((path) => typeof path === "string" && path.trim());
+          resolve(valid ? paths : null);
+        }
+        pending.set(id, finish);
+        try {
+          // A string is required: wry's handler rejects objects and WebView2 then skips ours.
+          // Tauri logs one harmless console error because this is not an IPC call.
+          webview.postMessageWithAdditionalObjects(JSON.stringify({ type: "rpm-file-drop", id }), files);
+        } catch {
+          finish(null);
+        }
+      });
+    },
+    dispose() {
+      disposed = true;
+      unlisten?.();
+      for (const finish of pending.values()) finish(null);
+    },
+  };
+}
 
 export interface NativeBridge {
   pickDirectory(title?: string, defaultPath?: string): Promise<string | null>;
@@ -28,7 +85,7 @@ export interface NativeBridge {
   openExternalUrl(url: string): Promise<void>;
   copyToClipboard(text: string): Promise<boolean>;
   readClipboardText(): Promise<string>;
-  listenNativeFileDrop(handler: (event: NativeDropEvent) => void): Promise<() => void>;
+  createFileDropBridge(): FileDropBridge;
 }
 
 const defaultBridge: NativeBridge = {
@@ -117,26 +174,7 @@ const defaultBridge: NativeBridge = {
     }
   },
 
-  async listenNativeFileDrop(
-    handler: (event: NativeDropEvent) => void
-  ): Promise<() => void> {
-    if (!isTauriRuntime()) {
-      return () => {};
-    }
-    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
-      const payload = event.payload;
-      if (payload.type === "enter") {
-        handler({ type: "enter", paths: payload.paths });
-      } else if (payload.type === "drop") {
-        handler({ type: "drop", paths: payload.paths });
-      } else if (payload.type === "over") {
-        handler({ type: "over" });
-      } else {
-        handler({ type: "leave" });
-      }
-    });
-    return unlisten;
-  },
+  createFileDropBridge: webviewFileDropBridge,
 };
 
 let activeBridge: NativeBridge = defaultBridge;
@@ -193,8 +231,6 @@ export function readClipboardText(): Promise<string> {
   return activeBridge.readClipboardText();
 }
 
-export function listenNativeFileDrop(
-  handler: (event: NativeDropEvent) => void
-): Promise<() => void> {
-  return activeBridge.listenNativeFileDrop(handler);
+export function createFileDropBridge(): FileDropBridge {
+  return activeBridge.createFileDropBridge();
 }

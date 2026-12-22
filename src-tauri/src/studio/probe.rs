@@ -38,6 +38,29 @@ fn hms_duration(raw: &str) -> Option<f64> {
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
+fn stream_duration(stream: &Value) -> Option<f64> {
+    number(&stream["duration"])
+        .filter(|n| *n > 0.)
+        .or_else(|| tag_str(&stream["tags"], "duration").and_then(hms_duration))
+}
+
+fn video_rotation(video: &Value) -> Option<u16> {
+    let angle = video["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| number(&entry["rotation"]))
+        .or_else(|| {
+            tag_str(&video["tags"], "rotate")?
+                .trim()
+                .parse::<f64>()
+                .ok()
+        })?
+        .rem_euclid(360.);
+    let nearest = (angle / 90.).round() * 90.;
+    ((angle - nearest).abs() <= 1.).then_some(nearest as u16 % 360)
+}
+
 pub fn parse_ffprobe_json(raw: &str, path: &Path, size_bytes: u64) -> AppResult<MediaProbeInfo> {
     let data: Value = serde_json::from_str(raw)?;
     if !data.is_object() {
@@ -53,16 +76,25 @@ pub fn parse_ffprobe_json(raw: &str, path: &Path, size_bytes: u64) -> AppResult<
     let audio = streams.iter().find(|s| s["codec_type"] == "audio");
     let codec = |s: &Value| s["codec_name"].as_str().map(str::to_owned);
     let dimension = |key: &str| u32::try_from(integer(&video?[key])?).ok();
+    let rotation = video.and_then(video_rotation);
+    // FFmpeg applies the display matrix before the re-encode filters.
+    let (width, height) = if matches!(rotation, Some(90 | 270)) {
+        (dimension("height"), dimension("width"))
+    } else {
+        (dimension("width"), dimension("height"))
+    };
+    let time_base = |s: &Value| s["time_base"].as_str().map(str::to_owned);
+    let audio_param = |key: &str| {
+        u32::try_from(integer(&audio?[key])?)
+            .ok()
+            .filter(|n| *n > 0)
+    };
     let duration_seconds = number(&data["format"]["duration"])
         .filter(|n| *n > 0.)
         .unwrap_or_else(|| {
             streams
                 .iter()
-                .filter_map(|s| {
-                    number(&s["duration"])
-                        .filter(|n| *n > 0.)
-                        .or_else(|| tag_str(&s["tags"], "duration").and_then(hms_duration))
-                })
+                .filter_map(stream_duration)
                 .fold(0.0, f64::max)
         });
     let mut chapters: Vec<_> = data["chapters"]
@@ -99,8 +131,15 @@ pub fn parse_ffprobe_json(raw: &str, path: &Path, size_bytes: u64) -> AppResult<
         has_audio: audio.is_some(),
         video_codec: video.and_then(codec),
         audio_codec: audio.and_then(codec),
-        width: dimension("width"),
-        height: dimension("height"),
+        width,
+        height,
+        rotation,
+        video_duration_seconds: video.and_then(stream_duration),
+        video_time_base: video.and_then(time_base),
+        pixel_format: video.and_then(|s| s["pix_fmt"].as_str().map(str::to_owned)),
+        audio_time_base: audio.and_then(time_base),
+        audio_sample_rate: audio_param("sample_rate"),
+        audio_channels: audio_param("channels"),
         audio_bitrate: audio.and_then(|s| integer(&s["bit_rate"])),
         chapters,
     })

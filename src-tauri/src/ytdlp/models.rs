@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::db::HistoryEntry;
 
-pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s.%(ext)s";
+pub const DEFAULT_OUTPUT_TEMPLATE: &str = "%(title)s [%(id)s].%(ext)s";
 pub const SPONSORBLOCK_CATEGORIES: &[&str] = &[
     "sponsor",
     "intro",
@@ -361,6 +361,10 @@ pub struct DownloadedFileInfo {
 /// Return value of `download_media` after all files complete and are logged to SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DownloadResult {
+    #[serde(default)]
+    pub failed_count: usize,
+    #[serde(default)]
+    pub existing_file_count: usize,
     #[serde(default)]
     pub skipped_archive_count: usize,
     pub download_id: String,

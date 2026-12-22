@@ -1,6 +1,8 @@
 pub mod clipboard;
 pub mod commands;
 pub mod error;
+#[cfg(windows)]
+mod file_drop;
 pub mod player;
 pub mod power;
 pub mod process;
@@ -88,31 +90,100 @@ where
     }
 }
 
+struct CachedStream {
+    url: String,
+    headers: FfplayHttpHeaders,
+    // Paired audio URL and the matching muxed alternative. Credentials
+    // are always looked up by their own URL.
+    fallback: Option<(String, String)>,
+}
+
 #[derive(Default)]
 struct StreamHeaderCache {
-    entries: VecDeque<(String, FfplayHttpHeaders)>,
+    entries: VecDeque<CachedStream>,
 }
 
 impl StreamHeaderCache {
     const CAPACITY: usize = 32;
 
     fn update(&mut self, url: &str, headers: &FfplayHttpHeaders) {
-        self.entries.retain(|(key, _)| key != url);
-        if headers.is_empty() {
+        self.insert(url, headers, None);
+    }
+
+    fn insert(
+        &mut self,
+        url: &str,
+        headers: &FfplayHttpHeaders,
+        fallback: Option<(String, String)>,
+    ) {
+        self.entries.retain(|entry| entry.url != url);
+        if headers.is_empty() && fallback.is_none() {
             return;
         }
         if self.entries.len() == Self::CAPACITY {
             self.entries.pop_front();
         }
-        self.entries.push_back((url.to_owned(), headers.clone()));
+        self.entries.push_back(CachedStream {
+            url: url.to_owned(),
+            headers: headers.clone(),
+            fallback,
+        });
     }
 
     fn get(&self, url: &str) -> Option<FfplayHttpHeaders> {
         self.entries
             .iter()
-            .find(|(key, _)| key == url)
-            .map(|(_, headers)| headers.clone())
+            .find(|entry| entry.url == url)
+            .map(|entry| entry.headers.clone())
     }
+
+    fn remember(&mut self, streams: &ResolvedFfplayStreams) {
+        if let Some(url) = &streams.video_url {
+            let fallback = streams
+                .audio_url
+                .as_ref()
+                .zip(streams.muxed_fallback.as_ref())
+                .map(|(audio, (muxed, _))| (audio.clone(), muxed.clone()));
+            self.insert(url, &streams.video_headers, fallback);
+        }
+        if let Some(url) = &streams.audio_url {
+            self.update(url, &streams.audio_headers);
+        }
+        if let Some((url, headers)) = &streams.muxed_fallback {
+            self.update(url, headers);
+        }
+    }
+
+    fn direct(&self, video: &str, audio: Option<&str>) -> ResolvedFfplayStreams {
+        let muxed_fallback = self
+            .entries
+            .iter()
+            .find(|entry| entry.url == video)
+            .and_then(|entry| entry.fallback.as_ref())
+            .filter(|(paired, _)| Some(paired.as_str()) == audio)
+            .map(|(_, url)| (url.clone(), self.get(url).unwrap_or_default()));
+        ResolvedFfplayStreams {
+            video_url: Some(video.to_owned()),
+            video_headers: self.get(video).unwrap_or_default(),
+            audio_url: audio.map(str::to_owned),
+            audio_headers: audio.and_then(|url| self.get(url)).unwrap_or_default(),
+            muxed_fallback,
+        }
+    }
+}
+
+/// A cached preview can outlive its FFmpeg installation. Recheck before
+/// deciding which URL and headers to pass to ffplay.
+fn ffmpeg_for_playback(
+    streams: &mut ResolvedFfplayStreams,
+    config: &ToolSearchConfig,
+) -> Option<PathBuf> {
+    streams.audio_url.as_ref()?;
+    let ffmpeg = require_tool(ToolKind::Ffmpeg, config).ok();
+    if ffmpeg.is_none() {
+        streams.use_muxed_fallback();
+    }
+    ffmpeg
 }
 
 /// Shared application state managed by Tauri across all IPC commands.
@@ -538,7 +609,12 @@ impl AppState {
     pub fn resolve_ytdlp_runtime(&self) -> AppResult<ResolvedYtDlpRuntime> {
         let config = self.tool_search_config()?;
         let mut runtime = ResolvedYtDlpRuntime::discover(&config)?;
-        runtime.paths.download_archive_path = Some(self.download_archive_path()?);
+        let settings = self.get_settings()?;
+        runtime.paths.download_archive_path = Some(storage::resolve_download_archive_path(
+            &self.data_dir,
+            &settings,
+        ));
+        runtime.paths.proxy_url = settings.proxy_url;
         Ok(runtime)
     }
 
@@ -643,8 +719,9 @@ impl AppState {
         url: &str,
         cookie_source: Option<CookieSource>,
     ) -> AppResult<PlayerPreviewResolution> {
+        let runtime = self.resolve_ytdlp_runtime()?;
         Ok(self
-            .resolve_preview_with_headers(url, cookie_source)
+            .resolve_preview_with_headers(url, cookie_source, &runtime)
             .await?
             .0)
     }
@@ -659,16 +736,17 @@ impl AppState {
         &self,
         url: &str,
         cookie_source: Option<CookieSource>,
+        runtime: &ResolvedYtDlpRuntime,
     ) -> AppResult<(PlayerPreviewResolution, ResolvedFfplayStreams)> {
         let cookies = cookie_source.unwrap_or_default();
-        let info = self.get_info(url, Some(cookies.clone())).await?;
-        let (preview, streams) = resolve_html5_preview_with_headers(&info, &cookies);
-        let mut cache = self.header_cache()?;
-        if let Some(url) = &streams.video_url {
-            cache.update(url, &streams.video_headers);
-        }
-        if let Some(url) = &streams.audio_url {
-            cache.update(url, &streams.audio_headers);
+        let info = ytdlp::get_info(url, &cookies, runtime, None).await?;
+        let (mut preview, mut streams) =
+            resolve_html5_preview_with_headers(&info, &cookies, runtime.paths.proxy_url.as_deref());
+        self.header_cache()?.remember(&streams);
+        if runtime.paths.ffmpeg_location.is_none() {
+            streams.use_muxed_fallback();
+            preview.ffplay_stream_url.clone_from(&streams.video_url);
+            preview.ffplay_audio_url.clone_from(&streams.audio_url);
         }
         Ok((preview, streams))
     }
@@ -684,22 +762,38 @@ impl AppState {
     ) -> AppResult<FfplayLaunchResult> {
         player::validate_start_seconds(start_seconds)?;
         let trimmed = target.trim();
-        let config = self.tool_search_config()?;
-        let ffplay_path = require_tool(ToolKind::Ffplay, &config)?;
         let explicit_audio = audio_url.map(str::trim).filter(|s| !s.is_empty());
         let local = !trimmed.is_empty() && Path::new(trimmed).is_file();
-        let (mut streams, preview) = if local || is_direct_stream {
+        let proxy_url = self.get_settings()?.proxy_url;
+        // Reject unsupported proxies before even starting yt-dlp for a page URL.
+        if !local || explicit_audio.is_some_and(player::is_http_target) {
+            player::validate_ffplay_proxy(proxy_url.as_deref())?;
+        }
+        let config = self.tool_search_config()?;
+        let ffplay_path = require_tool(ToolKind::Ffplay, &config)?;
+        let (mut streams, preview) = if local {
             let streams = ResolvedFfplayStreams {
                 video_url: Some(trimmed.to_owned()),
+                audio_url: explicit_audio.map(str::to_owned),
                 ..Default::default()
             };
             (streams, None)
+        } else if is_direct_stream {
+            (self.header_cache()?.direct(trimmed, explicit_audio), None)
         } else {
-            let (preview, streams) = self
-                .resolve_preview_with_headers(trimmed, cookie_source)
+            // Use the same proxy for page resolution and playback even if settings change.
+            let mut runtime = ResolvedYtDlpRuntime::discover(&config)?;
+            runtime.paths.proxy_url = proxy_url.clone();
+            let (preview, mut streams) = self
+                .resolve_preview_with_headers(trimmed, cookie_source, &runtime)
                 .await?;
+            if let Some(url) = explicit_audio {
+                streams.audio_url = Some(url.to_owned());
+                streams.audio_headers = self.header_cache()?.get(url).unwrap_or_default();
+            }
             (streams, Some(preview))
         };
+        let ffmpeg = ffmpeg_for_playback(&mut streams, &config);
         let stream_url = streams.video_url.as_deref().ok_or_else(|| {
             AppError::Validation(
                 preview
@@ -708,25 +802,11 @@ impl AppState {
                     .unwrap_or_else(|| "No playable stream URL found for ffplay".to_string()),
             )
         })?;
-        if let Some(url) = explicit_audio {
-            streams.audio_url = Some(url.to_owned());
-        }
-        if !local && (is_direct_stream || explicit_audio.is_some()) {
-            let cache = self.header_cache()?;
-            if is_direct_stream {
-                streams.video_headers = cache.get(stream_url).unwrap_or_default();
-            }
-            if let Some(url) = explicit_audio {
-                streams.audio_headers = cache.get(url).unwrap_or_default();
-            }
-        }
         let title = window_title
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| preview.as_ref().map(|p| p.title.as_str()));
-        if let Some(audio) = streams.audio_url.as_deref()
-            && let Ok(ffmpeg) = require_tool(ToolKind::Ffmpeg, &config)
-        {
+        if let (Some(audio), Some(ffmpeg)) = (streams.audio_url.as_deref(), ffmpeg) {
             return player::launch_ffplay_split(
                 &ffplay_path,
                 &ffmpeg,
@@ -736,6 +816,7 @@ impl AppState {
                 Some(&streams.video_headers),
                 Some(&streams.audio_headers),
                 start_seconds,
+                proxy_url.as_deref(),
             );
         }
 
@@ -745,6 +826,7 @@ impl AppState {
             title,
             Some(&streams.video_headers),
             start_seconds,
+            proxy_url.as_deref(),
         )
     }
 }
@@ -752,6 +834,9 @@ impl AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app)
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -759,6 +844,8 @@ pub fn run() {
             let state = AppState::initialize_default()
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
             app.manage(state);
+            #[cfg(windows)]
+            file_drop::register(app.handle());
 
             let tray_handles = match tray::setup_tray(app) {
                 Ok(handles) => Some(handles),
@@ -1146,6 +1233,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_ffmpeg_uses_muxed_preview_and_cached_fallback_with_own_headers() {
+        let work = tempdir().unwrap();
+        let page = "https://example.org/page";
+        let muxed = "https://cdn.example/muxed";
+        let video = "https://cdn.example/video";
+        let audio = "https://cdn.example/audio";
+        let file = work.path().join("info.json");
+        fs::write(&file, serde_json::json!({"title":"Page","webpage_url":page,"formats":[
+            {"format_id":"m","url":muxed,"height":360,"vcodec":"avc1","acodec":"aac","http_headers":{"Cookie":"m"}},
+            {"format_id":"v","url":video,"height":1080,"vcodec":"avc1","acodec":"none","http_headers":{"Cookie":"v"}},
+            {"format_id":"a","url":audio,"vcodec":"none","acodec":"aac","http_headers":{"Cookie":"a"}}
+        ]}).to_string()).unwrap();
+        let stub = process::fixtures::media_stub(work.path(), "info", &[&file]);
+        let config = ToolSearchConfig {
+            custom_paths: [(ToolKind::YtDlp, stub.clone())].into(),
+            app_local_dirs: vec![],
+            managed_bin_dir: work.path().join("bin"),
+            system_path_dirs: vec![],
+        };
+        let state = AppState::initialize(work.path().join("data"), None).unwrap();
+        let mut runtime = ResolvedYtDlpRuntime::discover(&config).unwrap();
+        let (preview, streams) = state
+            .resolve_preview_with_headers(page, None, &runtime)
+            .await
+            .unwrap();
+        assert_eq!(preview.ffplay_stream_url.as_deref(), Some(muxed));
+        assert_eq!(preview.ffplay_stream_url, streams.video_url);
+        assert!(preview.ffplay_audio_url.is_none() && streams.audio_url.is_none());
+        assert_eq!(streams.video_headers.cookie.as_deref(), Some("m"));
+
+        runtime.paths.ffmpeg_location = Some(stub);
+        let (preview, pair) = state
+            .resolve_preview_with_headers(page, None, &runtime)
+            .await
+            .unwrap();
+        assert_eq!(preview.ffplay_stream_url.as_deref(), Some(video));
+        assert_eq!(preview.ffplay_audio_url.as_deref(), Some(audio));
+        let mut cache = state.header_cache().unwrap();
+        let mut reused = cache.direct(video, Some(audio));
+        assert_eq!(reused, pair);
+        assert!(ffmpeg_for_playback(&mut reused, &config).is_none());
+        assert_eq!(reused, streams);
+        assert!(
+            cache
+                .direct(video, Some("https://example.org/other"))
+                .muxed_fallback
+                .is_none()
+        );
+        cache.remember(&ResolvedFfplayStreams {
+            video_url: Some(video.into()),
+            ..Default::default()
+        });
+        assert!(cache.direct(video, Some(audio)).muxed_fallback.is_none());
+    }
+
+    #[tokio::test]
     async fn preview_and_page_launch_forward_private_headers_to_native_player_inputs() {
         // Batch files cannot faithfully receive CRLF-delimited arguments on Windows.
         let work = tempdir().unwrap();
@@ -1203,7 +1346,11 @@ mod tests {
             assert_eq!(preview.ffplay_audio_url.as_deref(), split.then_some(audio));
             assert!(!serde_json::to_string(&preview).unwrap().contains("sid="));
 
+            let proxy = "http://alice:secret@localhost:8000";
             for direct in [true, false] {
+                let mut settings = state.get_settings().unwrap();
+                settings.proxy_url = direct.then(|| proxy.into());
+                state.save_settings(settings).unwrap();
                 let target = if direct { video } else { page };
                 let paired = if direct {
                     preview.ffplay_audio_url.as_deref()
@@ -1215,11 +1362,25 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(launched.split_muxed, split);
-                assert!(!serde_json::to_string(&launched).unwrap().contains("sid="));
+                let returned = serde_json::to_string(&launched).unwrap();
+                assert!(
+                    !returned.contains("sid=")
+                        && !returned.contains("alice")
+                        && !returned.contains("secret")
+                );
+                if direct && !split {
+                    assert!(
+                        launched
+                            .args
+                            .windows(2)
+                            .any(|pair| pair == ["-http_proxy", "<redacted>"])
+                    );
+                }
                 let record = read_record(&stub).await;
                 let inputs = if split {
                     let (consumer, producer) = record.split_once("\0\0").unwrap();
                     assert!(consumer.ends_with("-i\0pipe:0"));
+                    assert!(!consumer.contains("-http_proxy"));
                     assert!(!consumer.contains("Agent") && !consumer.contains("-headers"));
                     assert!(producer.contains(&format!(
                         "-user_agent\0Audio Agent\0-headers\0{audio_block}\0-i\0{audio}"
@@ -1231,6 +1392,18 @@ mod tests {
                     ));
                     &record
                 };
+                let mut remaining = inputs;
+                for _ in 0..if split { 2 } else { 1 } {
+                    let (before_input, rest) = remaining.split_once("-i\0").unwrap();
+                    assert_eq!(
+                        before_input
+                            .matches(&format!("-http_proxy\0{proxy}\0"))
+                            .count(),
+                        usize::from(direct)
+                    );
+                    remaining = rest;
+                }
+                assert!(!remaining.contains("-http_proxy"));
                 assert!(inputs.contains(&format!(
                     "-user_agent\0Base Agent\0-headers\0{video_block}\0-i\0{video}"
                 )));
@@ -1278,6 +1451,45 @@ mod tests {
             .unwrap();
         let record = read_record(&stub).await;
         assert!(!record.contains("-headers") && !record.contains("-user_agent"));
+    }
+
+    #[tokio::test]
+    async fn player_reads_current_proxy_and_rejects_socks_before_page_resolution() {
+        let work = tempdir().unwrap();
+        let state = AppState::initialize(work.path().join("data"), None).unwrap();
+        let mut settings = state.get_settings().unwrap();
+        let page = "https://example.org/page";
+        let file = work.path().join("info.json");
+        fs::write(
+            &file,
+            r#"{"title":"Page","url":"https://cdn.example/media.mp4"}"#,
+        )
+        .unwrap();
+        let stub = process::fixtures::media_stub(work.path(), "info", &[&file]);
+        for tool in [ToolKind::YtDlp, ToolKind::Ffplay, ToolKind::Ffmpeg] {
+            settings
+                .custom_tool_paths
+                .insert(tool, stub.to_string_lossy().into_owned());
+        }
+        settings.proxy_url = Some("socks5://localhost:1080".into());
+        state.save_settings(settings.clone()).unwrap();
+        let err = state
+            .launch_ffplay(page, None, None, false, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Validation(msg) if msg.contains("only http://")));
+
+        for proxy in ["socks5://localhost:1080", "http://localhost:8080"] {
+            settings.proxy_url = Some(proxy.into());
+            state.save_settings(settings.clone()).unwrap();
+            let preview = state.resolve_player_preview(page, None).await.unwrap();
+            assert_eq!(
+                preview.warning_code.as_deref(),
+                Some("PROXY_PREVIEW_DISABLED")
+            );
+            assert_eq!(preview.recommend_ffplay, proxy.starts_with("http://"));
+            assert!(preview.preview_stream.is_none());
+        }
     }
 
     #[tokio::test]

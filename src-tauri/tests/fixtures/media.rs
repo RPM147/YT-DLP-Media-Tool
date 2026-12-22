@@ -46,7 +46,7 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
             }
             println!(
                 "{}",
-                r#"{"format":{"duration":"60"},"streams":[{"codec_type":"video","codec_name":"h264"},{"codec_type":"audio","codec_name":"aac"}],"chapters":[{"start_time":"0","end_time":20,"tags":{"title":"One"}},{"start_time":20,"end_time":"60","tags":{"title":"Two"}}]}"#
+                r#"{"format":{"duration":"60"},"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720},{"codec_type":"audio","codec_name":"aac"}],"chapters":[{"start_time":"0","end_time":20,"tags":{"title":"One"}},{"start_time":20,"end_time":"60","tags":{"title":"Two"}}]}"#
             );
             Ok(())
         }
@@ -82,11 +82,52 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
                     eprintln!("trailing diagnostic");
                 }
             } else if pass != Some("1") {
+                if has("-frames:v")
+                    && let Some(log) = files.first()
+                {
+                    let retry = has("-vf");
+                    let mut calls = fs::OpenOptions::new().append(true).create(true).open(log)?;
+                    writeln!(
+                        calls,
+                        "{} {}",
+                        value("-ss").unwrap(),
+                        value("-vf").unwrap_or("normal")
+                    )?;
+                    let input = Path::new(value("-i").unwrap())
+                        .file_stem()
+                        .unwrap()
+                        .to_str()
+                        .unwrap();
+                    match (input, retry) {
+                        ("fail", false) | ("retry_fail", true) => fail("snapshot error"),
+                        ("missing", false) => return fs::remove_file(url),
+                        ("cancel", false) => {
+                            println!("progress=end");
+                            return Ok(());
+                        }
+                        ("always_empty", _) | ("empty" | "retry_fail", false) => return Ok(()),
+                        _ => return fs::write(url, "frame"),
+                    }
+                }
                 assert!(url.contains(".part.") && Path::new(url).is_file());
                 let mut content = pass.unwrap_or("single").to_string();
                 if let Some(filter) = value("-af") {
-                    assert_eq!(value("-ar"), Some("48000"));
+                    assert_eq!(args.iter().filter(|s| *s == "-af").count(), 1);
+                    if filter.starts_with("loudnorm=") {
+                        assert_eq!(value("-ar"), Some("48000"));
+                    }
                     content = filter.to_string();
+                }
+                if has("-c:s") {
+                    let sub = args.windows(2).filter(|a| a[0] == "-i").nth(1).unwrap();
+                    let path = Path::new(&sub[1]);
+                    assert!(path.is_absolute());
+                    assert!(path.ancestors().nth(2).unwrap().ends_with("studio-tmp"));
+                    assert!(matches!(
+                        path.file_name().unwrap().to_str().unwrap(),
+                        "sub.srt" | "sub.ass" | "sub.vtt"
+                    ));
+                    content = fs::read_to_string(path)?;
                 }
                 if let Some(filter) = value("-vf")
                     && let Some((_, name)) = filter.split_once(",subtitles=")
@@ -119,6 +160,25 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
         }
         "player" => super::write_atomic(files[0], &args.join(" ")),
         "info" | "done" => print_file(files[0]),
+        "partial" | "partial_long" | "exit_two" | "partial_lock" | "no_errors" => {
+            print_file(files[0])?;
+            println!("ERROR: stdout is not stderr");
+            eprintln!("warning: ERROR: embedded");
+            if mode == "no_errors" {
+                process::exit(1);
+            }
+            if mode == "partial_lock" {
+                fail("Could not copy Chrome cookie database.")
+            }
+            eprintln!("\x1b[31mERROR:\x1b[0m unavailable");
+            if mode == "partial_long" {
+                for _ in 0..520 {
+                    eprintln!("diagnostic");
+                }
+            }
+            eprintln!("ERROR: private video");
+            process::exit(if mode == "exit_two" { 2 } else { 1 });
+        }
         "empty" => Ok(()),
         "ipc" if has("--yes-playlist") => print_file(files[1]),
         "ipc" if url.starts_with("ytsearch") => print_file(files[2]),

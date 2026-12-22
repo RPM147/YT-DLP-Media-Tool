@@ -99,11 +99,12 @@
   }
 
   function applyToSingleDownload() {
-    if (selectedIndices.size === 0) {
+    if (!modal || selectedIndices.size === 0) {
       toastStore.warning(t("playlist.noSelection"));
       return;
     }
     const expr = formatPlaylistItemsRange(Array.from(selectedIndices));
+    downloadsStore.setUrl(modal.url);
     downloadsStore.setPlaylistItems(expr);
     uiStore.closePlaylistModal();
   }
@@ -114,15 +115,13 @@
       return;
     }
     const chosen = modal.entries.filter((entry) => selectedIndices.has(entry.index));
-    const baseOpts = downloadsStore.buildCurrentOptions();
     await queueStore.addItems(
       chosen.map((entry) => ({
         url: entry.url,
         title: entry.title,
         options: {
-          ...baseOpts,
+          ...downloadsStore.buildCurrentOptions(entry.url),
           custom_format: null,
-          url: entry.url,
           playlist_items: null,
         },
       }))
