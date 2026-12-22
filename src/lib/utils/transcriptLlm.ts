@@ -1,4 +1,5 @@
-import type { LlmPromptRecipe, TranscriptPreviewResult } from "../api";
+import { isStudioMediaPath } from "./format";
+import type { HistoryEntry, LlmPromptRecipe, TranscriptPreviewResult } from "../api";
 import { t } from "../i18n/index.svelte";
 
 export const BUILTIN_CLEAN_RECIPE_ID = "builtin-clean";
@@ -52,4 +53,50 @@ export function formatTranscriptForLlm(preview: TranscriptPreviewResult, recipe?
     inWord = !space;
   }
   return { text, words, tokens: estimateTokenCount(words, chars) };
+}
+
+export interface ParsedTranscriptTimestamp {
+  label: string;
+  seconds: number;
+  text: string;
+  prefixLength: number;
+}
+
+export function parseTranscriptLineTimestamp(line: string): ParsedTranscriptTimestamp | null {
+  const match = /^[ \t]*(\[(?:(\d{2,3}):)?(\d{2}):(\d{2})\])[ \t]*/.exec(line);
+  if (!match) return null;
+  const [, label, hours, minutes, secs] = match;
+  if (+secs >= 60 || (hours && +minutes >= 60)) return null;
+  const text = line.slice(match[0].length);
+  const seconds = Number(hours ?? 0) * 3600 + +minutes * 60 + +secs;
+  return { label, seconds, text, prefixLength: line.length - text.length };
+}
+
+function mediaSource(raw?: string | null) {
+  if (!raw || !URL.canParse(raw)) return null;
+  const url = new URL(raw);
+  if (!["http:", "https:"].includes(url.protocol)) return null;
+  url.hash = "";
+  url.hostname = url.hostname.replace(/^www\./, "");
+  const [, route, slug] = url.pathname.split("/");
+  const id = url.hostname === "youtu.be" ? route
+    : /(^|\.)youtube(?:-nocookie)?\.com$/.test(url.hostname)
+      ? (["shorts", "embed", "live"].includes(route) ? slug : url.searchParams.get("v"))
+      : null;
+  return { url: url.href, id: id && /^[\w-]{11}$/.test(id) ? id : null };
+}
+
+export function findMatchingLocalMediaForTranscript(
+  history: readonly HistoryEntry[], url?: string | null, videoId?: string | null
+): string | null {
+  const source = mediaSource(url);
+  const id = videoId && /^[\w-]{11}$/.test(videoId) ? videoId : source?.id;
+  let latest: HistoryEntry | undefined;
+  for (const entry of history) {
+    if (!entry.file_path || !isStudioMediaPath(entry.file_path)) continue;
+    const candidate = mediaSource(entry.url);
+    if (!candidate || (candidate.url !== source?.url && !(id && candidate.id === id))) continue;
+    if (!latest || Date.parse(entry.created_at) > Date.parse(latest.created_at)) latest = entry;
+  }
+  return latest?.file_path ?? null;
 }

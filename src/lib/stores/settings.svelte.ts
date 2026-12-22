@@ -155,7 +155,7 @@ class SettingsStore {
     await this.updatePartial({ language: lang }, { silent: true });
   }
 
-  private applyVisuals(settings: AppSettings): void {
+  applyVisuals(settings: AppSettings): void {
     setLanguage(settings.language);
     applyThemeToDocument(settings.theme_mode, settings.theme_accent);
   }

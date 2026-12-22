@@ -7,6 +7,7 @@
     parseAppError,
   } from "./lib/api";
   import ClipboardBanner from "./lib/components/ClipboardBanner.svelte";
+  import CommandPalette from "./lib/components/CommandPalette.svelte";
   import CookieLockedModal from "./lib/components/CookieLockedModal.svelte";
   import CookieModal from "./lib/components/CookieModal.svelte";
   import Icon from "./lib/components/Icon.svelte";
@@ -37,7 +38,6 @@
   import PlayerPage from "./pages/PlayerPage.svelte";
   import QueuePage from "./pages/QueuePage.svelte";
   import SearchPage from "./pages/SearchPage.svelte";
-  import TranscriptPage from "./pages/TranscriptPage.svelte";
 
   let domDragDepth = 0;
 
@@ -163,7 +163,17 @@
   }
 
   function onWindowKeyDown(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (!e.repeat) uiStore.toggleCommandPalette();
+      return;
+    }
     if (e.key === "Escape") {
+      if (uiStore.commandPaletteOpen) {
+        e.preventDefault();
+        uiStore.closeTopmostModal();
+        return;
+      }
       if (queueStore.postQueueCountdown.active) {
         e.preventDefault();
         if (!e.repeat) void queueStore.cancelPostQueueAction();
@@ -277,7 +287,13 @@
       {:else if uiStore.activePage === "search"}
         <SearchPage />
       {:else if uiStore.activePage === "transcripts"}
-        <TranscriptPage />
+        {#await import("./pages/TranscriptPage.svelte")}
+          <p role="status" class="p-5 text-sm">{t("common.loading")}</p>
+        {:then { default: TranscriptPage }}
+          <TranscriptPage />
+        {:catch}
+          <p role="alert" class="badge-red m-5 rounded-lg p-3">{t("transcripts.loadError")}</p>
+        {/await}
       {:else if uiStore.activePage === "studio"}
         {#await import("./pages/StudioPage.svelte")}
           <p role="status" class="p-5 text-sm">{t("common.loading")}</p>
@@ -328,5 +344,6 @@
 <CookieModal />
 <CookieLockedModal />
 <SettingsModal />
+<CommandPalette />
 <ToastHost />
 <PostQueueCountdownModal />

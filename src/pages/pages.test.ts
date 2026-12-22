@@ -114,6 +114,119 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     return button;
   }
 
+  function mountReader() {
+    const body = "[00:10] 🎬 İzmir\n[00:30] Second";
+    transcriptsStore.activeTab = "preview";
+    transcriptsStore.selectedFilePath = "a.txt";
+    transcriptsStore.previewResult = {
+      file: { path: "a.txt", file_name: "a.txt", basename: "a", title: "A", relative_path: "a.txt",
+        format: "txt", timestamps: true, size_bytes: body.length },
+      content: body, body, frontmatter: { url: row.url }, line_count: 2, word_count: 3, truncated: false,
+      query: "İzmir", total_matches: 1, matches: [
+        { line_number: 1, column_start: 10, column_end: 15, line_text: body, snippet: "İzmir" },
+      ],
+    };
+    const page = mount(TranscriptPage, { target: document.body });
+    flushSync();
+    return page;
+  }
+
+  it("opens a loaded transcript from the palette and carries its timestamp across page mounts", async () => {
+    const file = { path: "demo.txt", file_name: "demo.txt", basename: "demo", title: "Demo lecture",
+      relative_path: "demo.txt", format: "txt", timestamps: true, size_bytes: 42, url: row.url };
+    const body = "[01:23] Intro";
+    const invoke = vi.fn().mockResolvedValueOnce({ file, body, content: body, frontmatter: {},
+      matches: [], total_matches: 0, truncated: false, word_count: 1, line_count: 1 })
+      .mockResolvedValueOnce({ title: "Demo", webpage_url: row.url, html5_compatible: false });
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => false });
+    const app = mount(App, { target: document.body });
+    transcriptsStore.previewFiles = [file];
+    uiStore.openCommandPalette();
+    flushSync();
+    action("Demo lecture").click();
+    await vi.waitFor(() => expect(action("[01:23]").disabled).toBe(false));
+    action("[01:23]").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Starts at 01:23"));
+    expect(invoke).toHaveBeenCalledWith("resolve_player_preview", expect.objectContaining({ url: row.url }));
+    await unmount(app);
+  });
+
+  it.each(["progressive", "audio_only"])("seeks %s from the reader and passes the offset to ffplay", async kind => {
+    const reader = mountReader();
+    expect(document.querySelector("mark")?.textContent).toBe("İzmir");
+    action("[00:10]").click();
+    expect(uiStore.activePage).toBe("player");
+    await unmount(reader);
+    const stream = "https://cdn.example/demo.mp4";
+    const invoke = vi.fn().mockResolvedValue({ title: "Demo", webpage_url: row.url, html5_compatible: true,
+      preview_stream: { kind, url: stream }, ffplay_stream_url: stream, window_title: "Demo" });
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    const page = mount(PlayerPage, { target: document.body });
+    await vi.waitFor(() => expect(document.querySelector("video,audio")).toBeTruthy());
+    const el = document.querySelector<HTMLMediaElement>("video,audio")!;
+    Object.defineProperty(el, "duration", { value: 60 });
+    el.dispatchEvent(new Event("loadedmetadata"));
+    expect(el.currentTime).toBe(10);
+    expect(document.body.textContent).toContain("Starts at 00:10");
+    uiStore.sendToPlayer(row.url, true, 70);
+    flushSync();
+    expect(el.currentTime).toBe(60);
+    uiStore.sendToPlayer(row.url, true, 20);
+    flushSync();
+    expect(el.currentTime).toBe(20);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    action("Open in ffplay").click();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("launch_ffplay",
+      expect.objectContaining({ startSeconds: 20, target: stream })));
+    document.querySelector<HTMLButtonElement>('button[aria-label="Clear"]')!.click();
+    flushSync();
+    expect(document.body.textContent).not.toContain("Starts at");
+    expect(el.currentTime).toBe(0);
+    await unmount(page);
+  });
+
+  it("normalizes reversed A/B markers, hands off to Download or Studio and resets on file change", async () => {
+    const page = mountReader();
+    const pickFile = vi.fn().mockResolvedValue("C:/picked.mp4");
+    setNativeBridge({ pickFile });
+    action("[00:30]").parentElement!.querySelectorAll("button")[1].click();
+    action("B").click();
+    flushSync();
+    expect(document.body.textContent).toContain("00:10 → 00:30");
+    action("Download Clip").click();
+    expect(uiStore.activePage).toBe("download");
+    expect(downloadsStore.options).toMatchObject({ url: row.url, start_time: "00:10", end_time: "00:30" });
+    historyStore.entries = [row];
+    action("Cut in Studio").click();
+    expect(pickFile).not.toHaveBeenCalled();
+    expect(uiStore.consumePendingStudioRequest()).toEqual({ path: row.file_path, tab: "trim", startSeconds: 10, endSeconds: 30 });
+    historyStore.entries = [];
+    action("Cut in Studio").click();
+    await vi.waitFor(() => expect(uiStore.pendingStudioRequest?.path).toBe("C:/picked.mp4"));
+    transcriptsStore.selectedFilePath = "b.txt";
+    flushSync();
+    expect(document.body.textContent).not.toContain("Download Clip");
+    await unmount(page);
+  });
+
+  it("shows a routing banner with one-click undo", async () => {
+    settingsStore.data.routing_rules = [{ id: "r", enabled: true, name: "Shows", host_pattern: "example.org",
+      output_dir: "D:/Shows", preset_id: "builtin-podcast-mp3" }];
+    const original = downloadsStore.options.output_dir;
+    downloadsStore.setUrl(row.url);
+    const page = mount(DownloadPage, { target: document.body });
+    flushSync();
+    const banner = action("Undo").parentElement!;
+    expect(banner.textContent).toContain("Shows");
+    expect(banner.textContent).toContain("D:/Shows");
+    expect(banner.textContent).toContain("Podcast MP3");
+    action("Undo").click();
+    flushSync();
+    expect(banner.isConnected).toBe(false);
+    expect(downloadsStore.options.output_dir).toBe(original);
+    await unmount(page);
+  });
+
   function change(selector: string, value: string) {
     const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(selector)!;
     el.value = value;

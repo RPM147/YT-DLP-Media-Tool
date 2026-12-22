@@ -16,7 +16,7 @@ pub use queue::{
 pub use studio::{
     cancel_studio_job, list_studio_encoders, probe_media_file, run_studio_audio_extract,
     run_studio_chapter_split, run_studio_compress, run_studio_concat, run_studio_subtitles,
-    run_studio_trim_clip,
+    run_studio_trim_clip, studio_media_exists,
 };
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,

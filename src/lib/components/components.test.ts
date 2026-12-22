@@ -27,6 +27,7 @@ import {
   transcriptsStore,
   uiStore,
 } from "../stores";
+import CommandPalette from "./CommandPalette.svelte";
 import ClipboardBanner from "./ClipboardBanner.svelte";
 import TimelineTrimmer from "./TimelineTrimmer.svelte";
 import Sidebar from "./Sidebar.svelte";
@@ -72,6 +73,162 @@ describe("Svelte 5 component rendering and user interactions", () => {
 
   afterEach(() => {
     resetAll();
+  });
+
+  it("opens Ctrl+K, moves the selection, filters Turkish text and runs commands", async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    const app = mount(App, { target: document.body });
+    flushSync();
+    const open = () => {
+      const event = new KeyboardEvent("keydown", { key: "K", ctrlKey: true, cancelable: true });
+      window.dispatchEvent(event);
+      flushSync();
+      expect(event.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(document.querySelector("dialog input"));
+    };
+    const key = (key: string) => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+      flushSync();
+    };
+    const search = (value: string) => {
+      const input = document.querySelector<HTMLInputElement>("dialog input")!;
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    open();
+    key("ArrowDown");
+    expect(document.querySelector('dialog [aria-selected="true"]')?.textContent).toBe("Queue");
+    key("ArrowUp");
+    key("ArrowDown");
+    key("Enter");
+    expect(uiStore.activePage).toBe("queue");
+    expect(uiStore.commandPaletteOpen).toBe(false);
+    open();
+    search("podcast");
+    key("Enter");
+    expect(downloadsStore.options.format).toBe("mp3");
+    expect(uiStore.activePage).toBe("download");
+    setLanguage("tr");
+    open();
+    search("KURALLARI");
+    expect(document.querySelectorAll("dialog [role=option]")).toHaveLength(1);
+    key("Enter");
+    expect(uiStore.settingsSection).toBe("routing");
+    expect(document.querySelector("#routing")).toBeTruthy();
+    open();
+    key("Escape");
+    expect(uiStore.settingsOpen).toBe(true);
+    expect(uiStore.commandPaletteOpen).toBe(false);
+    await unmount(app);
+  });
+
+  it("checks recent media before opening Studio, falls back to Download and opens loaded previews", async () => {
+    const entry = { id: "a", title: "My history item", url: "https://example.org/a", ext: "mp4",
+      size_mb: 1, output_dir: "D:/", file_path: "D:/demo.mp4", created_at: "2026-01-01" };
+    historyStore.entries = [entry];
+    transcriptsStore.previewFiles = [{ path: "a.txt", file_name: "a.txt", basename: "a",
+      relative_path: "a.txt", title: "My transcript", format: "txt", timestamps: true, size_bytes: 32 }];
+    const invoke = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValue(null);
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    const palette = mount(CommandPalette, { target: document.body });
+    const run = (label: string) => {
+      uiStore.openCommandPalette();
+      flushSync();
+      findButton(label).click();
+      flushSync();
+    };
+    run(entry.title);
+    await vi.waitFor(() => expect(uiStore.pendingStudioRequest?.path).toBe(entry.file_path));
+    expect(invoke).toHaveBeenCalledWith("studio_media_exists", { path: entry.file_path });
+    run(entry.title);
+    await vi.waitFor(() => expect(downloadsStore.options.url).toBe(entry.url));
+    run("My transcript");
+    expect(uiStore.activePage).toBe("transcripts");
+    expect(transcriptsStore.activeTab).toBe("preview");
+    expect(transcriptsStore.selectedFilePath).toBe("a.txt");
+    await unmount(palette);
+  });
+
+  it("edits, validates, orders and deletes routing rules in an isolated draft", async () => {
+    settingsStore.data.routing_rules = [
+      { id: "1", name: "First", enabled: true, host_pattern: "one.test", output_dir: "D:/One" },
+    ];
+    uiStore.openSettings("advanced");
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    const click = (text: string) => { findButton(text).click(); flushSync(); };
+    const fill = (index: number, value: string) => {
+      const input = document.querySelectorAll<HTMLInputElement>('#routing input:not([type="checkbox"])')[index];
+      input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      flushSync();
+    };
+    click("Add Rule");
+    expect(findButton("Add to List").disabled).toBe(true);
+    fill(0, "News");
+    fill(1, "news.test");
+    fill(3, "20");
+    fill(4, "10");
+    fill(5, "D:/News");
+    expect(findButton("Add to List").disabled).toBe(true);
+    fill(4, "30");
+    click("Add to List");
+    document.querySelectorAll<HTMLButtonElement>('#routing [aria-label="Move Up"]')[1].click();
+    flushSync();
+    click("Edit");
+    fill(0, "Top stories");
+    click("Update Rule");
+    const toggle = document.querySelector<HTMLInputElement>('#routing input[type="checkbox"]')!;
+    toggle.click();
+    flushSync();
+    expect(settingsStore.data.routing_rules).toHaveLength(1);
+    expect(settingsStore.data.routing_rules[0].enabled).toBe(true);
+    Array.from(document.querySelectorAll<HTMLButtonElement>("#routing button")).filter(b => b.textContent === "Delete")[1].click();
+    flushSync();
+    click("Reset Defaults");
+    click("Save");
+    await vi.waitFor(() => expect(settingsStore.data.routing_rules).toMatchObject([
+      { name: "Top stories", enabled: false, min_duration_secs: 20, max_duration_secs: 30, output_dir: "D:/News" },
+    ]));
+    await unmount(comp);
+  });
+
+  it("exports JSON and synchronizes the draft and defaults after merge and replace", async () => {
+    const path = "C:/prefs.json";
+    const saveFile = vi.fn().mockResolvedValue(path);
+    setNativeBridge({ saveFile, pickFile: vi.fn().mockResolvedValue(path) });
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "export_settings_bundle") return { path, preset_count: 2, recipe_count: 3, routing_rule_count: 4 };
+      if (cmd === "import_settings_bundle") return {
+        settings: { ...createDefaultSettings(), theme_mode: "light", download_path: "D:/" + args?.mode,
+          routing_rules: [{ id: "r", name: String(args?.mode), enabled: true, host_pattern: "a.test", output_dir: "D:/News" }] },
+        presets_imported: 0, recipes_imported: 0, routing_rules_imported: 1,
+      };
+      return {};
+    });
+    setApiTransport({ invoke: <T>(cmd: string, args?: Record<string, unknown>) => invoke(cmd, args) as Promise<T>,
+      createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => false });
+    uiStore.openSettings();
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    findButton("Export Backup (.json)").click();
+    await vi.waitFor(() => expect(toastStore.items[0]?.message).toContain("2 presets, 3 prompts and 4 rules"));
+    expect(saveFile).toHaveBeenCalledWith(expect.any(String), [expect.objectContaining({ extensions: ["json"] })],
+      "rpms-media-tool-backup.json");
+    expect(invoke).toHaveBeenCalledWith("export_settings_bundle", { path });
+    for (const mode of ["merge", "replace"]) {
+      findButton(mode === "merge" ? "Import (Merge)" : "Import (Replace)").click();
+      await vi.waitFor(() => expect(downloadsStore.options.output_dir).toBe("D:/" + mode));
+      expect(invoke).toHaveBeenCalledWith("import_settings_bundle", { path, mode });
+      expect(document.documentElement.dataset.theme).toBe("latte");
+      findButton("Advanced").click();
+      flushSync();
+      expect(document.querySelector("#routing")?.textContent).toContain(mode);
+      findButton("General").click();
+      flushSync();
+    }
+    await unmount(comp);
   });
 
   it("selects chapters in either direction, preserves fractional boundaries and clears the full range", async () => {
@@ -1259,7 +1416,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     unmount(comp);
   });
 
-  it("App shell bootstraps, navigates across all 7 pages, and switches EN <-> TR live", async () => {
+  it("App shell bootstraps, navigates across all 8 pages, and switches EN <-> TR live", async () => {
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const defaults = createDefaultSettings();
     defaults.cookie_source = { kind: "browser", browser: "edge", profile: "Work" };
@@ -1348,6 +1505,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
       ["Queue", "Download Queue"],
       ["Search", "YouTube Search"],
       ["Transcripts", "Transcript Archiver"],
+      ["Studio", "FFmpeg Studio"],
       ["Player", "Media Player"],
       ["History", "Download History"],
       ["Logs", "Live Logs"],
@@ -1360,7 +1518,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
       expect(navBtn, `sidebar nav button "${navLabel}"`).toBeDefined();
       navBtn?.click();
       flushSync();
-      expect(target.querySelector("main h1")?.textContent).toContain(heading);
+      await vi.waitFor(() => expect(target.querySelector("main h1")?.textContent).toContain(heading));
     }
 
     // Switch language to TR via Sidebar button and verify Turkish heading renders reactively

@@ -884,6 +884,14 @@ pub fn export_settings_bundle_to_path(
     let path = bundle_path(path)?;
     let mut clean = settings.clone();
     clean.sanitize();
+    // Nested destinations are local too. Keep rule IDs so a same-machine
+    // restore can reconnect folder-only rules before validation.
+    for preset in &mut clean.download_presets {
+        preset.output_dir = None;
+    }
+    for rule in &mut clean.routing_rules {
+        rule.output_dir = None;
+    }
     let bundle = SettingsBundle {
         schema_version: SETTINGS_BUNDLE_SCHEMA_VERSION,
         exported_at: chrono::Utc::now().to_rfc3339(),
@@ -912,12 +920,28 @@ pub fn import_settings_bundle_from_path(
     file.take(MAX_SETTINGS_BUNDLE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     check_bundle_size(bytes.len() as u64)?;
-    let bundle: SettingsBundle =
+    let mut bundle: SettingsBundle =
         serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
     if bundle.schema_version != SETTINGS_BUNDLE_SCHEMA_VERSION {
         return Err(AppError::Validation(
             "Unsupported settings backup version".into(),
         ));
+    }
+
+    // Never trust destinations from another machine, even in edited JSON.
+    for preset in &mut bundle.settings.download_presets {
+        preset.output_dir = current
+            .download_presets
+            .iter()
+            .find(|local| local.id == preset.id.trim())
+            .and_then(|local| local.output_dir.clone());
+    }
+    for rule in &mut bundle.settings.routing_rules {
+        rule.output_dir = current
+            .routing_rules
+            .iter()
+            .find(|local| local.id == rule.id.trim())
+            .and_then(|local| local.output_dir.clone());
     }
 
     // Sanitize existing entries first. AppSettings keeps the first valid occurrence
@@ -1298,6 +1322,45 @@ mod tests {
             routing_rules: ids.iter().map(|id| rule(id)).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn portable_destinations_stay_local_even_for_folder_only_rules() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backup.json");
+        let folder = Some(
+            dir.path()
+                .join("private-folder")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut current = preferences(&["a"]);
+        current.download_presets[0].output_dir = folder.clone();
+        current.routing_rules[0].output_dir = folder.clone();
+        current.routing_rules[0].preset_id = None;
+        export_settings_bundle_to_path(&path, &current).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("private-folder"));
+        let mut bundle: Value = serde_json::from_str(&text).unwrap();
+        for key in ["routing_rules", "download_presets"] {
+            bundle["settings"][key][0]["output_dir"] = serde_json::json!(dir.path());
+        }
+        fs::write(&path, bundle.to_string()).unwrap();
+        let restored =
+            import_settings_bundle_from_path(&path, &current, SettingsImportMode::Replace)
+                .unwrap()
+                .settings;
+        assert_eq!(restored.download_presets[0].output_dir, folder);
+        assert_eq!(restored.routing_rules[0].output_dir, folder);
+        let fresh = import_settings_bundle_from_path(
+            &path,
+            &AppSettings::default(),
+            SettingsImportMode::Merge,
+        )
+        .unwrap()
+        .settings;
+        assert!(fresh.download_presets[0].output_dir.is_none());
+        assert!(fresh.routing_rules.is_empty());
     }
 
     #[test]

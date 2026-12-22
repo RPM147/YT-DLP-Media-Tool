@@ -56,6 +56,69 @@ describe("Svelte 5 Runes stores", () => {
     resetAllStores();
   });
 
+  it("routes by host then upgrades on metadata and undoes to the original options", async () => {
+    const url = "https://youtu.be/demo";
+    const info = { title: "Episode", uploader: "İzmir", duration: 20, webpage_url: "https://youtube.com/demo" };
+    setApiTransport({ invoke: vi.fn().mockResolvedValue(info), createChannel: onmessage => ({ onmessage }),
+      isRuntimeAvailable: () => true });
+    settingsStore.data.routing_rules = [
+      { id: "meta", name: "Metadata", enabled: true, host_pattern: "youtube.com", channel_contains: "izmir",
+        min_duration_secs: 20, output_dir: "D:/Meta" },
+      { id: "url", name: "Site", enabled: true, host_pattern: "youtu.be", preset_id: "builtin-podcast-mp3" },
+    ];
+    const before = { ...downloadsStore.options, url };
+    downloadsStore.setClipHandoff(url, 5, 31);
+    expect(downloadsStore.options.format).toBe("mp3");
+    downloadsStore.setPlaylistItems("2");
+    await downloadsStore.fetchInfo();
+    expect(downloadsStore.appliedRoutingRule?.rule.id).toBe("meta");
+    expect(downloadsStore.options).toMatchObject({ format: before.format, output_dir: "D:/Meta", url,
+      start_time: "00:05", end_time: "00:31", playlist_items: "2" });
+    downloadsStore.undoAppliedRoutingRule();
+    await downloadsStore.fetchInfo();
+    expect(downloadsStore.appliedRoutingRule).toBeNull();
+    expect(downloadsStore.options).toEqual({ ...before, start_time: "00:05", end_time: "00:31", playlist_items: "2" });
+    downloadsStore.setUrl(url + "2");
+    expect(downloadsStore.appliedRoutingRule?.rule.id).toBe("url");
+    downloadsStore.setUrl("https://example.com");
+    expect(downloadsStore.appliedRoutingRule).toBeNull();
+    expect(downloadsStore.options.format).toBe(before.format);
+    downloadsStore.options.custom_format = "17";
+    expect(downloadsStore.buildRoutedOptionsForUrl(url)).toMatchObject({ format: "mp3", custom_format: null });
+    expect(downloadsStore.options.custom_format).toBe("17");
+    downloadsStore.status = "downloading";
+    downloadsStore.setUrl(url);
+    expect(downloadsStore.appliedRoutingRule).toBeNull();
+  });
+
+  it("keeps URL-only queue routes independent of the current automatic preset", () => {
+    settingsStore.data.routing_rules = [
+      { id: "one", name: "Podcast", host_pattern: "one.test", enabled: true,
+        preset_id: "builtin-podcast-mp3", output_dir: "D:/One" },
+      { id: "two", name: "Shows", host_pattern: "two.test", enabled: true, output_dir: "D:/Two" },
+    ];
+    const original = downloadsStore.buildCurrentOptions();
+    downloadsStore.setUrl("https://one.test");
+    expect(downloadsStore.buildRoutedOptionsForUrl("https://two.test"))
+      .toMatchObject({ output_dir: "D:/Two", format: original.format });
+    expect(downloadsStore.buildRoutedOptionsForUrl("https://three.test"))
+      .toMatchObject({ output_dir: original.output_dir, format: original.format });
+    expect(downloadsStore.options).toMatchObject({ output_dir: "D:/One", format: "mp3" });
+    downloadsStore.reset();
+    expect(downloadsStore.appliedRoutingRule).toBeNull();
+  });
+
+  it("closes the palette first on Escape and resets it", () => {
+    uiStore.openSettings();
+    uiStore.toggleCommandPalette();
+    expect(uiStore.closeTopmostModal()).toBe(true);
+    expect(uiStore.commandPaletteOpen).toBe(false);
+    expect(uiStore.settingsOpen).toBe(true);
+    uiStore.openCommandPalette();
+    uiStore.reset();
+    expect(uiStore.commandPaletteOpen).toBe(false);
+  });
+
   it("indexes current queue items and re-sums only active speeds synchronously", () => {
     const item: QueueItem = {
       id: "a", status: "queued", url: "https://example.org", title: "A", options: createDefaultDownloadOptions(),

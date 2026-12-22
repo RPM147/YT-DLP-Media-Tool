@@ -12,7 +12,7 @@
   function enqueue(url: string) {
     void queueStore.addItem({
       url,
-      options: { ...downloadsStore.buildCurrentOptions(url), custom_format: null },
+      options: downloadsStore.buildRoutedOptionsForUrl(url),
     });
     clipboardStore.dismiss();
   }

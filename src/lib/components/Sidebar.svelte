@@ -87,6 +87,13 @@
     </div>
   </div>
 
+  <button class="btn-secondary mx-3 mt-3 flex items-center gap-2 px-2 py-2 text-xs"
+    onclick={() => uiStore.openCommandPalette()} aria-haspopup="dialog">
+    <Icon name="search" size={14} />
+    {t("palette.title")}
+    <kbd class="ml-auto text-[10px] opacity-75">{t("palette.shortcut")}</kbd>
+  </button>
+
   <!-- Primary Navigation -->
   <nav class="flex-1 space-y-1 overflow-y-auto px-2.5 py-3" aria-label="Primary">
     {#each navItems as item (item.id)}

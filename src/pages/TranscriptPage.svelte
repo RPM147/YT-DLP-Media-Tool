@@ -5,6 +5,8 @@
     copyToClipboard,
     parseAppError,
     pickDirectory,
+    pickFile,
+    STUDIO_MEDIA_EXTENSIONS,
     saveFile,
     type TranscriptPreviewResult,
     type TranscriptQueueStatus,
@@ -13,14 +15,16 @@
   import Icon, { type IconName } from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
+    downloadsStore,
+    historyStore,
     settingsStore,
     toastStore,
     transcriptsStore,
     uiStore,
     type TranscriptSubTab,
   } from "../lib/stores";
-  import { formatBytes, formatIsoTimestamp } from "../lib/utils/format";
-  import { estimateTokenCount, formatTranscriptForLlm, getBuiltinPromptRecipes } from "../lib/utils/transcriptLlm";
+  import { formatBytes, formatSecondsTimestamp, formatIsoTimestamp } from "../lib/utils/format";
+  import { parseTranscriptLineTimestamp, findMatchingLocalMediaForTranscript, estimateTokenCount, formatTranscriptForLlm, getBuiltinPromptRecipes } from "../lib/utils/transcriptLlm";
 
   let queueBatchText = $state<string>("");
   let confirmClearJobs = $state<boolean>(false);
@@ -153,6 +157,34 @@
     }
   }
 
+  let previewSourceUrl = $derived(transcriptsStore.previewResult?.file.url?.trim()
+    || transcriptsStore.previewResult?.frontmatter.url?.trim() || null);
+  let clipStart = $state<number | null>(null);
+  let clipEnd = $state<number | null>(null);
+  let rangeStart = $derived(Math.min(clipStart ?? 0, clipEnd ?? Infinity));
+  let rangeEnd = $derived(clipEnd == null ? null : Math.max(clipStart ?? 0, clipEnd));
+
+  function clearClip() {
+    clipStart = clipEnd = null;
+  }
+
+  $effect(() => {
+    transcriptsStore.selectedFilePath;
+    clearClip();
+  });
+
+  async function cutClip(preview: TranscriptPreviewResult) {
+    const range = { startSeconds: rangeStart, endSeconds: rangeEnd ?? undefined };
+    try {
+      const path = findMatchingLocalMediaForTranscript(historyStore.entries, previewSourceUrl,
+        preview.file.video_id ?? preview.frontmatter.video_id)
+        ?? await pickFile(t("studio.media"), [{ name: t("studio.media"), extensions: [...STUDIO_MEDIA_EXTENSIONS] }]);
+      if (path) uiStore.sendToStudio(path, "trim", range);
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    }
+  }
+
   interface LineSegment {
     text: string;
     highlighted: boolean;
@@ -179,7 +211,7 @@
 
   function buildLineSegments(
     line: string,
-    lineMatches: TranscriptSearchMatch[]
+    lineMatches: TranscriptSearchMatch[], prefixLength: number
   ): LineSegment[] {
     // Rust reports code points. Walk UTF-16 only up to the last highlight.
     const segments: LineSegment[] = [];
@@ -194,8 +226,8 @@
       if (offset > start) segments.push({ text: line.slice(start, offset), highlighted });
     }
     for (const m of lineMatches) {
-      appendUntil(m.column_start, false);
-      appendUntil(m.column_end, true);
+      appendUntil(Math.max(0, Math.min(line.length, m.column_start - prefixLength)), false);
+      appendUntil(Math.max(0, Math.min(line.length, m.column_end - prefixLength)), true);
     }
     if (offset < line.length) segments.push({ text: line.slice(offset), highlighted: false });
     return segments;
@@ -1536,16 +1568,50 @@
           </div>
 
           <div class="flex-1 overflow-y-auto p-4 font-mono text-xs leading-relaxed" style="background-color: var(--bg-crust);">
+            {#if clipStart != null || clipEnd != null}
+              <div class="panel-card sticky top-0 z-10 mb-3 flex flex-wrap items-center gap-2 p-2 font-sans">
+                <strong class="mr-auto tabular-nums">
+                  {formatSecondsTimestamp(rangeStart)} → {rangeEnd == null ? t("clip.toEnd") : formatSecondsTimestamp(rangeEnd)}
+                  {#if rangeEnd != null} ({formatSecondsTimestamp(rangeEnd - rangeStart)}){/if}
+                </strong>
+                <button class="btn-secondary px-2 py-1" disabled={!previewSourceUrl}
+                  onclick={() => previewSourceUrl && uiStore.sendToPlayer(previewSourceUrl, true, rangeStart)}>{t("clip.play")}</button>
+                <button class="btn-primary px-2 py-1" disabled={!previewSourceUrl || rangeStart === rangeEnd || downloadsStore.isActive}
+                  onclick={() => {
+                    if (!previewSourceUrl) return;
+                    downloadsStore.setClipHandoff(previewSourceUrl, rangeStart, rangeEnd);
+                    uiStore.navigate("download");
+                  }}>{t("clip.download")}</button>
+                <button class="btn-secondary px-2 py-1" disabled={rangeStart === rangeEnd}
+                  onclick={() => void cutClip(preview)}>{t("clip.cut")}</button>
+                <button class="btn-secondary px-2 py-1" onclick={clearClip}>{t("common.clear")}</button>
+              </div>
+            {/if}
             {#each previewLines.lines as line, idx (idx)}
               {@const lineNo = idx + 1}
               {@const hits = previewMatchesByLine.get(lineNo)}
+              {@const ts = parseTranscriptLineTimestamp(line)}
+              {@const body = ts?.text ?? line}
               <div class="flex gap-3 hover:bg-white/5">
                 <span class="tabular-nums w-10 shrink-0 select-none text-right" style="color: var(--overlay-0);">
                   {lineNo}
                 </span>
+                {#if ts}
+                  <span class="flex items-start gap-1">
+                    <button class="text-(--accent) hover:underline disabled:opacity-60" disabled={!previewSourceUrl}
+                      title={previewSourceUrl ? t("clip.seek") : t("clip.noSource")}
+                      onclick={() => previewSourceUrl && uiStore.sendToPlayer(previewSourceUrl, true, ts.seconds)}>{ts.label}</button>
+                    <button class="rounded px-1 hover:bg-white/10 aria-pressed:bg-(--accent) aria-pressed:text-(--on-accent)"
+                      title={t("trim.start")} aria-pressed={clipStart === ts.seconds}
+                      onclick={() => clipStart = ts.seconds}>{t("clip.a")}</button>
+                    <button class="rounded px-1 hover:bg-white/10 aria-pressed:bg-(--accent) aria-pressed:text-(--on-accent)"
+                      title={t("trim.end")} aria-pressed={clipEnd === ts.seconds}
+                      onclick={() => clipEnd = ts.seconds}>{t("clip.b")}</button>
+                  </span>
+                {/if}
                 <span class="min-w-0 flex-1 whitespace-pre-wrap break-words" style="color: var(--text-primary);">
                   {#if hits}
-                    {#each buildLineSegments(line, hits) as seg, sIdx (sIdx)}
+                    {#each buildLineSegments(body, hits, ts?.prefixLength ?? 0) as seg, sIdx (sIdx)}
                       {#if seg.highlighted}
                         <mark
                           class="rounded px-0.5"
@@ -1556,7 +1622,7 @@
                       {/if}
                     {/each}
                   {:else}
-                    {line}
+                    {body}
                   {/if}
                 </span>
               </div>

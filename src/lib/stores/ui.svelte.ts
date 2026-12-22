@@ -58,6 +58,8 @@ class UiStore {
   loadingBrowsers = $state<boolean>(false);
 
   // Modals
+  commandPaletteOpen = $state<boolean>(false);
+  settingsSection = $state<"backup" | "routing" | null>(null);
   settingsOpen = $state<boolean>(false);
   settingsTab = $state<SettingsTabId>("general");
   cookieModalOpen = $state<boolean>(false);
@@ -96,7 +98,20 @@ class UiStore {
     this.activePage = page;
   }
 
-  openSettings(tab: SettingsTabId = "general"): void {
+  openCommandPalette(): void {
+    this.commandPaletteOpen = true;
+  }
+
+  closeCommandPalette(): void {
+    this.commandPaletteOpen = false;
+  }
+
+  toggleCommandPalette(): void {
+    this.commandPaletteOpen = !this.commandPaletteOpen;
+  }
+
+  openSettings(tab: SettingsTabId = "general", section: "backup" | "routing" | null = null): void {
+    this.settingsSection = section;
     this.settingsTab = tab;
     this.settingsOpen = true;
   }
@@ -172,6 +187,10 @@ class UiStore {
   }
 
   closeTopmostModal(): boolean {
+    if (this.commandPaletteOpen) {
+      this.closeCommandPalette();
+      return true;
+    }
     if (this.cookieLocked) {
       this.cookieLocked = null;
       return true;
@@ -283,6 +302,8 @@ class UiStore {
   }
 
   reset(): void {
+    this.closeCommandPalette();
+    this.settingsSection = null;
     this.pendingStudioRequest = null;
     this.pendingCookieSave = null;
     this.activePage = "download";

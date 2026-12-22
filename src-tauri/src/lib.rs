@@ -780,6 +780,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::studio::probe_media_file,
+            commands::studio::studio_media_exists,
             commands::studio::list_studio_encoders,
             commands::studio::run_studio_chapter_split,
             commands::studio::run_studio_compress,

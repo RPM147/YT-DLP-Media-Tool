@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TranscriptPreviewResult } from "../api";
 import { setLanguage } from "../i18n/index.svelte";
-import { getBuiltinPromptRecipes, BUILTIN_CLEAN_RECIPE_ID, estimateTokenCount, formatTranscriptForLlm, stripTranscriptTimestamps } from "./transcriptLlm";
+import { parseTranscriptLineTimestamp, findMatchingLocalMediaForTranscript, getBuiltinPromptRecipes, BUILTIN_CLEAN_RECIPE_ID, estimateTokenCount, formatTranscriptForLlm, stripTranscriptTimestamps } from "./transcriptLlm";
 
 const preview: TranscriptPreviewResult = {
   file: {
@@ -73,5 +73,31 @@ describe("LLM prompt recipes", () => {
     const words = text.split(/\s+/).length;
     expect(formatted).toEqual({ text, words, tokens: estimateTokenCount(words, text.length) });
     expect(formatted.tokens).toBeGreaterThan(clean.tokens);
+  });
+});
+
+describe("transcript bridge", () => {
+  it("preserves the exact horizontal prefix length", () => {
+    const prefix = "\t [01:02:03]  \t";
+    expect(parseTranscriptLineTimestamp(prefix + "🎬 start")).toEqual({
+      seconds: 3723, label: "[01:02:03]", prefixLength: prefix.length, text: "🎬 start",
+    });
+    expect(parseTranscriptLineTimestamp("[90:59]")?.seconds).toBe(5459);
+    for (const line of ["[00:60]", "[00:60:01]", "a[00:01]", "[1:2]", "\n[00:01]"])
+      expect(parseTranscriptLineTimestamp(line)).toBeNull();
+  });
+
+  it("selects the newest usable media by normalized URL or exact YouTube ID", () => {
+    const id = "AbC_0-12345";
+    const first = { id: "1", url: "https://youtu.be/" + id, file_path: "D:/a.mp4", title: "first",
+      created_at: "2025-01-01", ext: "mp4", output_dir: "D:/", size_mb: 1 };
+    const second = { ...first, created_at: "2026-01-01", file_path: "D:/b.MKV", url: "https://youtube.com/shorts/" + id };
+    const history = [first, second, { ...second, created_at: "2027-01-01", file_path: "D:/x.txt" }];
+    expect(findMatchingLocalMediaForTranscript(history, null, id)).toBe(second.file_path);
+    expect(findMatchingLocalMediaForTranscript(history, "https://www.youtube.com/watch?v=" + id)).toBe(second.file_path);
+    expect(findMatchingLocalMediaForTranscript(history, null, id.slice(1))).toBeNull();
+    expect(findMatchingLocalMediaForTranscript(history, "https://notyoutube.com/watch?v=" + id)).toBeNull();
+    expect(findMatchingLocalMediaForTranscript([{ ...first, url: "https://example.org/v" }],
+      " https://WWW.Example.org/v#t=4 ")).toBe(first.file_path);
   });
 });

@@ -9,6 +9,13 @@ use crate::studio::{
 };
 
 #[tauri::command]
+pub async fn studio_media_exists(path: String) -> AppResult<bool> {
+    tokio::task::spawn_blocking(move || crate::studio::validate_media_input_path(&path).is_ok())
+        .await
+        .map_err(|err| crate::error::AppError::Internal(err.to_string()))
+}
+
+#[tauri::command]
 pub async fn probe_media_file(
     path: String,
     state: State<'_, AppState>,

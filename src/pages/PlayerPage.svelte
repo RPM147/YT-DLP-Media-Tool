@@ -15,7 +15,7 @@
     toastStore,
     uiStore,
   } from "../lib/stores";
-  import { formatDuration } from "../lib/utils/format";
+  import { formatDuration, formatSecondsTimestamp } from "../lib/utils/format";
 
   let url = $state<string>("");
   let seek = $state<{ url: string; seconds: number | null } | null>(null);
@@ -25,6 +25,17 @@
   let resolution = $state<PlayerPreviewResolution | null>(null);
   let errorMsg = $state<string | null>(null);
   let html5PlaybackFailed = $state<boolean>(false);
+
+  let mediaEl = $state<HTMLMediaElement>();
+  let resolvingUrl = "";
+  let request = 0;
+
+  function seekMedia() {
+    if (!mediaEl || seek?.seconds == null || !Number.isFinite(seek.seconds)
+      || (seek.url !== resolvedForUrl && seek.url !== resolution?.webpage_url)) return;
+    const duration = mediaEl.duration;
+    mediaEl.currentTime = Math.max(0, Math.min(seek.seconds, Number.isFinite(duration) ? duration : Infinity));
+  }
 
   function resolutionMatchesInput(): boolean {
     if (!resolution) return false;
@@ -41,7 +52,12 @@
     if (incoming) {
       url = incoming.url;
       seek = { url: incoming.url.trim(), seconds: incoming.startSeconds };
-      if (incoming.autoResolve) {
+      if (resolutionMatchesInput()) {
+        request++;
+        resolving = false;
+        resolvingUrl = "";
+        seekMedia();
+      } else if (incoming.autoResolve && resolvingUrl !== url.trim()) {
         void resolveUrl(incoming.url);
       }
     }
@@ -61,6 +77,8 @@
     const target = (targetOverride ?? url).trim();
     if (!target) return;
     url = target;
+    const revision = ++request;
+    resolvingUrl = target;
     resolving = true;
     errorMsg = null;
     html5PlaybackFailed = false;
@@ -68,6 +86,7 @@
 
     try {
       const res = await resolvePlayerPreview(target, uiStore.cookieSource);
+      if (revision !== request) return;
       resolution = res;
       resolvedForUrl = target;
       logsStore.append(
@@ -76,6 +95,7 @@
         `Preview resolved (${res.title}) — HTML5: ${res.html5_compatible}, ffplay recommended: ${res.recommend_ffplay}`
       );
     } catch (err) {
+      if (revision !== request) return;
       const parsed = parseAppError(err);
       errorMsg = parsed.message;
       if (isCookieDbLockedError(err)) {
@@ -100,7 +120,10 @@
       }
       logsStore.append("player", "error", `Preview resolve failed: ${parsed.message}`);
     } finally {
-      resolving = false;
+      if (revision === request) {
+        resolving = false;
+        resolvingUrl = "";
+      }
     }
   }
 
@@ -111,6 +134,9 @@
     const target = directStream || url.trim();
     if (!target) return;
 
+    const seekMatches = directStream
+      ? seek?.url === resolvedForUrl || seek?.url === resolution?.webpage_url
+      : seek?.url === target;
     launchingFfplay = true;
     try {
       const launched = await launchFfplay({
@@ -119,7 +145,7 @@
         cookieSource: uiStore.cookieSource,
         isDirectStream: Boolean(directStream),
         audioUrl: pairedAudio,
-        startSeconds: seek?.url === (directStream ? resolvedForUrl : target) ? seek.seconds : null,
+        startSeconds: seekMatches ? seek?.seconds : null,
       });
       toastStore.success(
         t("player.ffplayLaunchedToast", { title: launched.window_title })
@@ -194,6 +220,7 @@
         class="input-field min-w-60 flex-1 px-3.5 py-2.5 text-sm"
         placeholder={t("player.urlPlaceholder")}
         bind:value={url}
+        oninput={e => { if (e.currentTarget.value.trim() !== seek?.url) seek = null; }}
       />
 
       <button
@@ -225,6 +252,16 @@
         <span>{t("player.addToQueue")}</span>
       </button>
     </form>
+    {#if seek?.seconds != null && seek.seconds > 0 && seek.url === url.trim()}
+      <span class="badge-accent mt-2 inline-flex items-center gap-2 rounded-full px-3 py-1 text-xs">
+        {t("clip.starts", { time: formatSecondsTimestamp(seek.seconds) })}
+        <button aria-label={t("common.clear")} onclick={() => {
+          if (seek) seek.seconds = 0;
+          seekMedia();
+          seek = null;
+        }}><Icon name="x" size={12} /></button>
+      </span>
+    {/if}
 
     {#if errorMsg}
       <div
@@ -284,6 +321,8 @@
               {/if}
               <!-- svelte-ignore a11y_media_has_caption -->
               <audio
+                bind:this={mediaEl}
+                onloadedmetadata={seekMedia}
                 controls
                 src={stream.url}
                 class="w-full max-w-xl"
@@ -295,6 +334,8 @@
           {:else}
             <!-- svelte-ignore a11y_media_has_caption -->
             <video
+              bind:this={mediaEl}
+              onloadedmetadata={seekMedia}
               controls
               playsinline
               poster={resolution.thumbnail ?? undefined}

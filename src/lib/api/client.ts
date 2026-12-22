@@ -623,6 +623,10 @@ export function resetSubscriptions(): void {
   transcriptListeners.clear();
 }
 
+export function studioMediaExists(path: string): Promise<boolean> {
+  return call<boolean>("studio_media_exists", { path });
+}
+
 export function probeMediaFile(path: string): Promise<MediaProbeInfo> {
   return call("probe_media_file", { path });
 }

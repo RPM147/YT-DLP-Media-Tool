@@ -2,6 +2,12 @@
   import { untrack } from "svelte";
   import {
     ALL_TOOLS,
+    MAX_ROUTING_RULES,
+    exportSettingsBundle,
+    importSettingsBundle,
+    saveFile,
+    type SettingsImportMode,
+    type AutoRoutingRule,
     AUDIO_FORMATS,
     AUDIO_QUALITIES,
     CATPPUCCIN_ACCENT_PRESETS,
@@ -36,6 +42,7 @@
     uiStore,
     type SettingsTabId,
   } from "../stores";
+  import { builtinPresets } from "../presets";
   import { formatBytes, isAudioFormat } from "../utils/format";
   import AdvancedDownloadControls from "./AdvancedDownloadControls.svelte";
   import Icon, { type IconName } from "./Icon.svelte";
@@ -135,19 +142,7 @@
   $effect(() => {
     if (uiStore.settingsOpen) {
       if (!initializedForOpen) {
-        const current = untrack(() => settingsStore.data);
-        draft = {
-          ...current,
-          llm_prompt_recipes: current.llm_prompt_recipes.map((recipe) => ({ ...recipe })),
-          download_presets: current.download_presets.map((preset) => ({
-            ...preset,
-            subtitle_langs: [...preset.subtitle_langs],
-            sponsorblock_categories: [...preset.sponsorblock_categories],
-          })),
-          sponsorblock_categories: [...current.sponsorblock_categories],
-          cookie_source: { ...current.cookie_source },
-          custom_tool_paths: { ...current.custom_tool_paths },
-        };
+        untrack(() => syncDraft(settingsStore.data));
         initializedForOpen = true;
         if (!untrack(() => toolsStore.report)) {
           void toolsStore.refresh();
@@ -193,6 +188,116 @@
     applyThemeToDocument(draft.theme_mode, draft.theme_accent);
   }
 
+  let bundleBusy = $state(false);
+  let editorOpen = $state(false);
+  let editor = $state<AutoRoutingRule>({ id: "", name: "", enabled: true, preset_id: null });
+  let editing = $derived(editorOpen && draft.routing_rules.some(rule => rule.id === editor.id));
+  let targetPresets = $derived([...builtinPresets(), ...draft.download_presets]);
+
+  $effect(() => {
+    const section = uiStore.settingsSection;
+    if (!open || !section) return;
+    document.getElementById(section)?.scrollIntoView?.({ block: "start" });
+  });
+
+  function syncDraft(current: AppSettings) {
+    editorOpen = false;
+    draft = {
+      ...current,
+      routing_rules: current.routing_rules.map(r => ({ ...r })),
+      llm_prompt_recipes: current.llm_prompt_recipes.map((recipe) => ({ ...recipe })),
+      download_presets: current.download_presets.map((preset) => ({
+        ...preset,
+        subtitle_langs: [...preset.subtitle_langs],
+        sponsorblock_categories: [...preset.sponsorblock_categories],
+      })),
+      sponsorblock_categories: [...current.sponsorblock_categories],
+      cookie_source: { ...current.cookie_source },
+      custom_tool_paths: { ...current.custom_tool_paths },
+    };
+  }
+
+  function applyDefaults(saved: AppSettings) {
+    clipboardStore.handleEvent({ event: "status_changed", enabled: saved.clipboard_watcher_enabled });
+    uiStore.applySettingsDefaults(saved);
+    downloadsStore.applySettingsDefaults(saved);
+    transcriptsStore.applySettingsDefaults(saved);
+    void toolsStore.refresh();
+  }
+
+  async function backup(mode: "export" | SettingsImportMode) {
+    if (bundleBusy || settingsStore.saving) return;
+    bundleBusy = true;
+    const filters = [{ name: t("backup.title"), extensions: ["json"] }];
+    try {
+      if (mode === "export") {
+        const path = await saveFile(t("backup.export"), filters, "rpms-media-tool-backup.json");
+        if (!path) return;
+        const result = await exportSettingsBundle(path);
+        toastStore.success(t("backup.exported", {
+          presets: result.preset_count, recipes: result.recipe_count, rules: result.routing_rule_count,
+        }));
+      } else {
+        const path = await pickFile(t(mode === "merge" ? "backup.merge" : "backup.replace"), filters);
+        if (!path) return;
+        const result = await importSettingsBundle(path, mode);
+        settingsStore.data = result.settings;
+        settingsStore.applyVisuals(result.settings);
+        syncDraft(result.settings);
+        applyDefaults(result.settings);
+        toastStore.success(t("backup.imported", {
+          presets: result.presets_imported, recipes: result.recipes_imported, rules: result.routing_rules_imported,
+        }));
+      }
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    } finally {
+      bundleBusy = false;
+    }
+  }
+
+  let validation = $derived.by(() => {
+    if (!editorOpen) return "";
+    const { min_duration_secs: min, max_duration_secs: max } = editor;
+    if (!editor.name.trim()) return t("routing.needName");
+    if (!editor.host_pattern?.trim() && !editor.channel_contains?.trim() && min == null && max == null)
+      return t("routing.needMatcher");
+    if ([min, max].some(v => v != null && (!Number.isInteger(v) || v < 0 || v > 604800)))
+      return t("routing.invalidTime");
+    if (min != null && max != null && min > max) return t("routing.order");
+    const folder = editor.output_dir?.trim();
+    if (!folder && !editor.preset_id) return t("routing.needAction");
+    if (folder && (!/^(?:[a-z]:[\\/]|[\\/]{2}[^.?\\/])[^:]*$/i.test(folder)
+      || folder.split(/[\\/]/).some(part => part.trimEnd() === ".."))) return t("routing.invalidFolder");
+    return "";
+  });
+
+  async function browseTarget(rule: AutoRoutingRule) {
+    try {
+      const path = await pickDirectory(t("routing.folder"), rule.output_dir ?? undefined);
+      if (path) rule.output_dir = path;
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    }
+  }
+
+  function saveRule() {
+    if (!editorOpen || validation) return;
+    const rule = { ...editor, name: editor.name.trim(), host_pattern: editor.host_pattern?.trim() || null,
+      channel_contains: editor.channel_contains?.trim() || null, output_dir: editor.output_dir?.trim() || null,
+      preset_id: editor.preset_id || null };
+    const index = draft.routing_rules.findIndex(r => r.id === rule.id);
+    if (index >= 0) draft.routing_rules[index] = rule;
+    else if (draft.routing_rules.length < MAX_ROUTING_RULES) draft.routing_rules.push(rule);
+    editorOpen = false;
+  }
+
+  function moveRule(index: number, delta: number) {
+    const rules = draft.routing_rules;
+    const next = index + delta;
+    [rules[index], rules[next]] = [rules[next], rules[index]];
+  }
+
   function closeAndRevert() {
     applyThemeToDocument(settingsStore.data.theme_mode, settingsStore.data.theme_accent);
     uiStore.closeSettings();
@@ -206,20 +311,18 @@
     }
     const saved = await settingsStore.save(draft);
     if (saved) {
-      clipboardStore.handleEvent({ event: "status_changed", enabled: saved.clipboard_watcher_enabled });
-      uiStore.applySettingsDefaults(saved);
-      downloadsStore.applySettingsDefaults(saved);
-      transcriptsStore.applySettingsDefaults(saved);
-      void toolsStore.refresh();
+      applyDefaults(saved);
       uiStore.closeSettings();
     }
   }
 
   function resetToDefaults() {
     confirmingClear = false;
+    editorOpen = false;
     const defaults = createDefaultSettings();
     draft = {
       ...defaults,
+      routing_rules: draft.routing_rules,
       llm_prompt_recipes: draft.llm_prompt_recipes.map((recipe) => ({ ...recipe })),
       download_presets: draft.download_presets,
       download_path: draft.download_path || defaults.download_path,
@@ -541,9 +644,85 @@
                 </span>
               </label>
             </div>
+            <section id="backup" class="panel-inset space-y-2 p-4 text-xs">
+              <h3 class="font-semibold">{t("backup.title")}</h3>
+              <p class="text-(--text-secondary)">{t("backup.privacy")}</p>
+              <p class="text-(--text-muted)">{t("backup.note")}</p>
+              <div class="flex flex-wrap gap-2">
+                {#each (["export", "merge", "replace"] as const) as mode}
+                  <button class="btn-secondary px-3 py-2" disabled={bundleBusy || settingsStore.saving}
+                    onclick={() => void backup(mode)}>{t(`backup.${mode}`)}</button>
+                {/each}
+              </div>
+            </section>
           </div>
         {:else if activeTab === "advanced"}
           <div class="space-y-5">
+            <section id="routing" class="panel-inset space-y-3 p-4 text-xs">
+              <div class="flex items-center gap-3">
+                <h3 class="font-semibold">{t("routing.title")}</h3>
+                <span class="mr-auto tabular-nums">{draft.routing_rules.length} / {MAX_ROUTING_RULES}</span>
+                <button class="btn-secondary px-3 py-1.5" disabled={editorOpen || draft.routing_rules.length >= MAX_ROUTING_RULES}
+                  onclick={() => { editor = { id: crypto.randomUUID(), name: "", enabled: true, preset_id: null }; editorOpen = true; }}>{t("routing.add")}</button>
+              </div>
+              <p class="text-(--text-secondary)">{t("routing.hint")}</p>
+              {#if editorOpen}
+                <div class="grid grid-cols-2 gap-2">
+                  <label class="flex flex-col gap-1">{t("routing.name")}
+                    <input class="input-field px-2 py-1.5" maxlength="60" bind:value={editor.name} />
+                  </label>
+                  <label class="flex flex-col gap-1">{t("routing.host")}
+                    <input class="input-field px-2 py-1.5" maxlength="240" placeholder={t("routing.example")} bind:value={editor.host_pattern} />
+                  </label>
+                  <label class="flex flex-col gap-1">{t("routing.channel")}
+                    <input class="input-field px-2 py-1.5" maxlength="120" bind:value={editor.channel_contains} />
+                  </label>
+                  <label class="flex flex-col gap-1">{t("routing.preset")}
+                    <select class="input-field px-2 py-1.5" bind:value={editor.preset_id}>
+                      <option value={null}>{t("common.none")}</option>
+                      {#each targetPresets as preset}
+                        <option value={preset.id}>{preset.name}</option>
+                      {/each}
+                    </select>
+                  </label>
+                  <label class="flex flex-col gap-1">{t("routing.min")}
+                    <input class="input-field px-2 py-1.5" type="number" min="0" max="604800" bind:value={editor.min_duration_secs} />
+                  </label>
+                  <label class="flex flex-col gap-1">{t("routing.max")}
+                    <input class="input-field px-2 py-1.5" type="number" min="0" max="604800" bind:value={editor.max_duration_secs} />
+                  </label>
+                  <div class="col-span-2 flex items-end gap-2">
+                    <label class="flex flex-1 flex-col gap-1">{t("routing.folder")}
+                      <input class="input-field px-2 py-1.5" bind:value={editor.output_dir} />
+                    </label>
+                    <button class="btn-secondary px-3 py-1.5" onclick={() => void browseTarget(editor)}>{t("common.browse")}</button>
+                  </div>
+                  <div class="col-span-2 flex items-center justify-end gap-2">
+                    {#if validation}<span role="status" class="mr-auto text-(--yellow)">{validation}</span>{/if}
+                    <button class="btn-ghost px-2 py-1" onclick={() => editorOpen = false}>{t("common.cancel")}</button>
+                    <button class="btn-primary px-3 py-1.5" disabled={!!validation} onclick={saveRule}>
+                      {t(editing ? "routing.update" : "routing.create")}
+                    </button>
+                  </div>
+                </div>
+              {/if}
+              {#each draft.routing_rules as rule, i (rule.id)}
+                <div class="flex items-center gap-2">
+                  <label class="flex min-w-0 flex-1 items-center gap-2">
+                    <input type="checkbox" bind:checked={rule.enabled} disabled={editorOpen} />
+                    <span class="truncate">{rule.name}</span>
+                  </label>
+                  <button class="btn-ghost p-1" disabled={i === 0 || editorOpen} aria-label={t("common.moveUp")}
+                    onclick={() => moveRule(i, -1)}><Icon name="chevron-up" size={14} /></button>
+                  <button class="btn-ghost p-1" disabled={i === draft.routing_rules.length - 1 || editorOpen} aria-label={t("common.moveDown")}
+                    onclick={() => moveRule(i, 1)}><Icon name="chevron-down" size={14} /></button>
+                  <button class="btn-secondary px-2 py-1" disabled={editorOpen}
+                    onclick={() => { editor = { ...rule }; editorOpen = true; }}>{t("routing.edit")}</button>
+                  <button class="btn-ghost px-2 py-1" disabled={editorOpen}
+                    onclick={() => draft.routing_rules.splice(i, 1)}>{t("common.delete")}</button>
+                </div>
+              {/each}
+            </section>
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <label class="flex flex-col gap-1 text-xs">
                 <span class="font-semibold" style="color: var(--text-secondary);">
@@ -1060,7 +1239,7 @@
           </button>
           <button
             type="button"
-            disabled={settingsStore.saving || clearing}
+            disabled={settingsStore.saving || clearing || bundleBusy || editorOpen}
             onclick={() => void saveAll()}
             class="btn-primary px-5 py-2 text-xs"
           >

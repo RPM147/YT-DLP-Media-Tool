@@ -37,7 +37,7 @@
   async function enqueueSingle() {
     const trimmed = quickUrl.trim();
     if (!trimmed) return;
-    const opts = downloadsStore.buildCurrentOptions(trimmed);
+    const opts = downloadsStore.buildRoutedOptionsForUrl(trimmed);
     const added = await queueStore.addItem({ url: trimmed, options: opts });
     if (added) {
       quickUrl = "";

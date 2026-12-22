@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { builtinPresets } from "../lib/presets";
   import { readClipboardText } from "../lib/api";
   import Icon from "../lib/components/Icon.svelte";
   import OptionsCard from "../lib/components/OptionsCard.svelte";
@@ -8,6 +9,7 @@
   import SpeedGraph from "../lib/components/SpeedGraph.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
+    settingsStore,
     downloadsStore,
     queueStore,
     transcriptsStore,
@@ -299,6 +301,20 @@
   {/if}
 
   <PresetBar />
+  {#if downloadsStore.appliedRoutingRule}
+    {@const rule = downloadsStore.appliedRoutingRule.rule}
+    {@const preset = [...builtinPresets(), ...settingsStore.data.download_presets].find(p => p.id === rule.preset_id)}
+    <div class="badge-accent flex items-center gap-3 rounded-xl px-4 py-2 text-xs">
+      <span role="status" class="min-w-0 flex-1 break-all">
+        {t("routing.applied", { name: rule.name })}
+        {#if rule.preset_id} · {preset?.name ?? rule.preset_id}{/if}
+        {#if rule.output_dir} · {rule.output_dir}{/if}
+      </span>
+      <button class="btn-secondary px-3 py-1" disabled={downloadsStore.isActive}
+        onclick={() => downloadsStore.undoAppliedRoutingRule()}>{t("routing.undo")}</button>
+    </div>
+  {/if}
+
   <OptionsCard bind:options={downloadsStore.options} disabled={downloadsStore.isActive}
     availableSubtitles={downloadsStore.videoInfo?.available_subtitles ?? []} />
 

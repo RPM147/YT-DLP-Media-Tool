@@ -6,10 +6,11 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- Studio now supports timeline trimming, animated GIF/WebP and frame export, audio normalization, subtitle tracks and ordered multi-file merging.
-- ffplay accepts a start time for single and split streams. Settings now support routing rules and portable JSON backup commands that preserve local credentials and folders.
-- Studio backend and typed IPC for trimming, GIF/WebP export, snapshots, audio extraction with optional loudness normalization, subtitles and clip concatenation.
-- The output opener accepts GIF, WebP, PNG and JPEG files.
+- Click transcript timestamps to seek in the player or ffplay. Mark A/B points to download a clip or trim a matching local file in Studio.
+- Studio adds timeline trimming, GIF/WebP and still-frame export, audio extraction and normalization, subtitle tracks and ordered merging. Open exported images directly.
+- Ordered routing rules apply presets and folders by site, channel, title or duration. Undo a match in Download, or use site rules when adding links from the clipboard or queue.
+- Press Ctrl+K to search pages, Studio tools, quick actions, presets, recent downloads and loaded transcripts.
+- Export portable settings to JSON or import them by merging or replacing. Credentials, custom tool paths and local folders stay on this computer.
 
 ## [3.4.2] - 2026-12-19
 

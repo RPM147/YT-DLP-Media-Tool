@@ -9,6 +9,7 @@ import {
   isCookieDbLockedError,
   parseAppError,
   type AppSettings,
+  type AutoRoutingRule,
   type DownloadOptions,
   type DownloadPreset,
   type DownloadProgressEvent,
@@ -17,8 +18,9 @@ import {
   type VideoInfo,
 } from "../api";
 import { t } from "../i18n/index.svelte";
-import { applyPresetToOptions } from "../presets";
-import { supportsThumbnailEmbed } from "../utils/format";
+import { applyRoutingRuleToOptions, matchRoutingRule, type RoutingContext } from "../utils/routing";
+import { applyPresetToOptions, builtinPresets } from "../presets";
+import { formatSecondsTimestamp, supportsThumbnailEmbed } from "../utils/format";
 import { historyStore } from "./history.svelte";
 import { logsStore } from "./logs.svelte";
 import { settingsStore } from "./settings.svelte";
@@ -87,6 +89,7 @@ class DownloadsStore {
 
   applySettingsDefaults(settings: AppSettings): void {
     if (this.isActive) return;
+    this.undoAppliedRoutingRule();
     this.options = {
       ...this.options,
       ...normalizeAdvancedOptions(settings),
@@ -108,11 +111,57 @@ class DownloadsStore {
   }
 
   applyPreset(preset: DownloadPreset): void {
-    if (!this.isActive) this.options = applyPresetToOptions(this.options, preset);
+    if (this.isActive) return;
+    this.undoAppliedRoutingRule();
+    this.options = applyPresetToOptions(this.options, preset);
+  }
+
+  appliedRoutingRule = $state<{ rule: AutoRoutingRule; previousOptions: DownloadOptions } | null>(null);
+  private routingDismissedForUrl: string | null = null;
+
+  private evaluateRouting(context: RoutingContext): void {
+    const { url, start_time, end_time, playlist_items, cookie_source } = this.options;
+    // Metadata may carry a canonical URL. Undo belongs to the URL in the input.
+    if (this.isActive || this.routingDismissedForUrl === url.trim()) return;
+    const rule = matchRoutingRule(settingsStore.data.routing_rules, context);
+    if (!rule || rule.id === this.appliedRoutingRule?.rule.id) return;
+    const previousOptions = this.appliedRoutingRule?.previousOptions ?? $state.snapshot(this.options);
+    const presets = [...builtinPresets(), ...settingsStore.data.download_presets];
+    this.options = {
+      ...applyRoutingRuleToOptions(previousOptions, rule, presets),
+      url, start_time, end_time, playlist_items, cookie_source,
+    };
+    this.appliedRoutingRule = { rule: { ...rule }, previousOptions };
+    logsStore.append("download", "info", t("routing.applied", { name: rule.name }));
+  }
+
+  undoAppliedRoutingRule(): void {
+    if (!this.appliedRoutingRule) return;
+    const { url, start_time, end_time, playlist_items } = this.options;
+    this.options = { ...this.appliedRoutingRule.previousOptions, url, start_time, end_time, playlist_items };
+    this.routingDismissedForUrl = url.trim();
+    this.appliedRoutingRule = null;
+  }
+
+  setClipHandoff(url: string, startSeconds: number, endSeconds?: number | null): void {
+    this.setUrl(url);
+    this.options.start_time = formatSecondsTimestamp(startSeconds);
+    this.options.end_time = endSeconds == null ? null : formatSecondsTimestamp(endSeconds);
+    this.options.playlist_items = null;
+  }
+
+  buildRoutedOptionsForUrl(url: string): DownloadOptions {
+    const options = { ...this.buildCurrentOptions(url), custom_format: null };
+    const { routing_rules, download_presets } = settingsStore.data;
+    const rule = routing_rules.length && matchRoutingRule(routing_rules, { url });
+    return rule ? applyRoutingRuleToOptions(options, rule, [...builtinPresets(), ...download_presets]) : options;
   }
 
   setUrl(url: string, options?: { autoFetch?: boolean }): void {
-    if (url.trim() !== this.options.url.trim()) {
+    const changed = url.trim() !== this.options.url.trim();
+    if (changed) {
+      this.undoAppliedRoutingRule();
+      this.routingDismissedForUrl = null;
       this.infoRequest++;
       this.fetchingInfo = false;
       this.videoInfo = null;
@@ -121,6 +170,7 @@ class DownloadsStore {
     }
     this.options.url = url;
     this.fetchError = null;
+    if (changed && this.isValidUrl(url.trim())) this.evaluateRouting({ url });
     if (options?.autoFetch && url.trim()) {
       void this.fetchInfo(url);
     }
@@ -130,8 +180,12 @@ class DownloadsStore {
     this.options.playlist_items = expr && expr.trim() ? expr.trim() : null;
   }
 
+  private isValidUrl(url: string): boolean {
+    return /^https?:\/\/[^/?#\s]/i.test(url) && !/\s/.test(url) && URL.canParse(url);
+  }
+
   validateUrl(url: string): boolean {
-    if (/^https?:\/\/[^/?#\s]/i.test(url) && !/\s/.test(url) && URL.canParse(url)) {
+    if (this.isValidUrl(url)) {
       this.fetchError = null;
       return true;
     }
@@ -142,23 +196,26 @@ class DownloadsStore {
 
   buildCurrentOptions(urlOverride?: string): DownloadOptions {
     const url = (urlOverride ?? this.options.url).trim();
-    const cleanSubtitleLangs = this.options.subtitle_langs
+    const sameUrl = url === this.options.url.trim();
+    // A quick add for another URL must not inherit the current automatic route.
+    const base = sameUrl ? this.options : this.appliedRoutingRule?.previousOptions ?? this.options;
+    const cleanSubtitleLangs = base.subtitle_langs
       .map((l) => l.trim())
       .filter(Boolean);
     return {
-      ...this.options,
+      ...base,
       url,
-      custom_format: url === this.options.url.trim() ? this.options.custom_format?.trim() || null : null,
-      use_download_archive: Boolean(this.options.use_download_archive),
-      output_dir: this.options.output_dir.trim() || settingsStore.data.download_path,
-      ...normalizeAdvancedOptions(this.options),
+      custom_format: sameUrl ? base.custom_format?.trim() || null : null,
+      use_download_archive: Boolean(base.use_download_archive),
+      output_dir: base.output_dir.trim() || settingsStore.data.download_path,
+      ...normalizeAdvancedOptions(base),
       subtitle_langs: cleanSubtitleLangs.length > 0 ? cleanSubtitleLangs : ["en"],
-      subtitle_include_auto: this.options.subtitle_include_auto,
-      subtitle_embed: this.options.subtitle_embed,
-      subtitle_format: this.options.subtitle_format?.trim() || null,
-      subtitle_only: Boolean(this.options.subtitle_only),
+      subtitle_include_auto: base.subtitle_include_auto,
+      subtitle_embed: base.subtitle_embed,
+      subtitle_format: base.subtitle_format?.trim() || null,
+      subtitle_only: Boolean(base.subtitle_only),
       embed_thumbnail:
-        this.options.embed_thumbnail && supportsThumbnailEmbed(this.options.format),
+        base.embed_thumbnail && supportsThumbnailEmbed(base.format),
       cookie_source: uiStore.cookieSource,
       playlist_items: this.options.playlist_items?.trim() || null,
       start_time: this.options.start_time?.trim() || null,
@@ -179,6 +236,10 @@ class DownloadsStore {
       const info = await getInfo(targetUrl, uiStore.cookieSource);
       if (request !== this.infoRequest) return null;
       this.videoInfo = info;
+      this.evaluateRouting({
+        url: info.webpage_url || targetUrl, channel: info.channel || info.uploader,
+        title: info.title, duration: info.duration,
+      });
       logsStore.append("download", "success", `Loaded metadata: ${info.title}`);
       return info;
     } catch (err) {
@@ -479,6 +540,8 @@ class DownloadsStore {
   }
 
   reset(): void {
+    this.appliedRoutingRule = null;
+    this.routingDismissedForUrl = null;
     this.infoRequest++;
     this.options = createDefaultDownloadOptions();
     this.videoInfo = null;
