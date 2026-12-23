@@ -18,6 +18,7 @@ import {
   type VideoInfo,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { errorSummary } from "../utils/errorHints";
 import { downloadNotice } from "../utils/downloadWarnings";
 import { applyRoutingRuleToOptions, matchRoutingRule, type RoutingContext } from "../utils/routing";
 import { applyPresetToOptions, builtinPresets } from "../presets";
@@ -273,7 +274,7 @@ class DownloadsStore {
           },
         });
       } else {
-        toastStore.error(parsed.message);
+        toastStore.error(errorSummary(parsed.message));
         logsStore.append("download", "error", `Fetch info failed: ${parsed.message}`);
       }
       return null;
@@ -439,7 +440,7 @@ class DownloadsStore {
           },
         });
       } else {
-        toastStore.error(parsed.message);
+        toastStore.error(errorSummary(parsed.message));
       }
       logsStore.append("download", "error", `Download failed: ${parsed.message}`);
       return null;

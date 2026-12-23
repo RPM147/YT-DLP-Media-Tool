@@ -24,7 +24,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "net", "fs"] }
 tokio-util = "0.7"
 rusqlite = { version = "0.44", features = ["bundled", "functions"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks", "stream"] }
 futures-util = "0.3"
 sha2 = "0.10"
 hex = "0.4"

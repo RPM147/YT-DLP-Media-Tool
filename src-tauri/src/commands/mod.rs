@@ -122,6 +122,11 @@ pub async fn check_app_update(state: State<'_, AppState>) -> AppResult<AppUpdate
 }
 
 #[tauri::command]
+pub async fn get_latest_ytdlp_version(state: State<'_, AppState>) -> AppResult<String> {
+    state.get_latest_ytdlp_version().await
+}
+
+#[tauri::command]
 pub async fn download_app_update(
     on_event: tauri::ipc::Channel<crate::tools::updater::AppUpdateDownloadEvent>,
     state: State<'_, AppState>,

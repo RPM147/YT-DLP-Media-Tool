@@ -2,6 +2,7 @@
   import { downloadNotice } from "../lib/utils/downloadWarnings";
   import { builtinPresets } from "../lib/presets";
   import { readClipboardText } from "../lib/api";
+  import ErrorNotice from "../lib/components/ErrorNotice.svelte";
   import Icon from "../lib/components/Icon.svelte";
   import OptionsCard from "../lib/components/OptionsCard.svelte";
   import PresetBar from "../lib/components/PresetBar.svelte";
@@ -202,12 +203,7 @@
     </form>
 
     {#if downloadsStore.fetchError}
-      <div
-        class="mt-3 rounded-xl border px-3.5 py-2.5 text-xs"
-        style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.3); color: var(--red);"
-      >
-        {downloadsStore.fetchError}
-      </div>
+      <ErrorNotice class="mt-3" message={downloadsStore.fetchError} />
     {/if}
   </section>
 
@@ -404,12 +400,7 @@
     </div>
 
     {#if downloadsStore.errorMessage}
-      <div
-        class="rounded-xl border px-3.5 py-2.5 text-xs"
-        style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.3); color: var(--red);"
-      >
-        {downloadsStore.errorMessage}
-      </div>
+      <ErrorNotice message={downloadsStore.errorMessage} />
     {/if}
 
     <SpeedGraph samples={downloadsStore.speedSamples} active={downloadsStore.status === "downloading"} />

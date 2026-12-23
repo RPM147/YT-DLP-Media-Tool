@@ -138,6 +138,10 @@ export function checkAppUpdate(): Promise<AppUpdateCheckResult> {
   return call<AppUpdateCheckResult>("check_app_update");
 }
 
+export function getLatestYtdlpVersion(): Promise<string> {
+  return call<string>("get_latest_ytdlp_version");
+}
+
 export function getToolsStatus(): Promise<ToolsStatusReport> {
   return call<ToolsStatusReport>("get_tools_status");
 }

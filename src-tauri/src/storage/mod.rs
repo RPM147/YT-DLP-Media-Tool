@@ -486,6 +486,7 @@ pub struct AppSettings {
     pub max_concurrent_downloads: u32,
     pub minimize_to_tray: bool,
     pub notify_on_complete: bool,
+    pub check_ytdlp_updates: bool,
     pub custom_tool_paths: BTreeMap<ToolKind, String>,
 }
 
@@ -540,6 +541,7 @@ impl Default for AppSettings {
             max_concurrent_downloads: 2,
             minimize_to_tray: false,
             notify_on_complete: true,
+            check_ytdlp_updates: true,
             custom_tool_paths: BTreeMap::new(),
         }
     }
@@ -728,6 +730,7 @@ pub struct PortableSettings {
     pub max_concurrent_downloads: u32,
     pub minimize_to_tray: bool,
     pub notify_on_complete: bool,
+    pub check_ytdlp_updates: bool,
 }
 
 impl Default for PortableSettings {
@@ -779,6 +782,7 @@ impl From<AppSettings> for PortableSettings {
             max_concurrent_downloads: settings.max_concurrent_downloads,
             minimize_to_tray: settings.minimize_to_tray,
             notify_on_complete: settings.notify_on_complete,
+            check_ytdlp_updates: settings.check_ytdlp_updates,
         }
     }
 }
@@ -826,6 +830,7 @@ impl From<PortableSettings> for AppSettings {
             max_concurrent_downloads: portable.max_concurrent_downloads,
             minimize_to_tray: portable.minimize_to_tray,
             notify_on_complete: portable.notify_on_complete,
+            check_ytdlp_updates: portable.check_ytdlp_updates,
             ..Self::default()
         }
     }
@@ -1342,6 +1347,44 @@ mod tests {
             routing_rules: ids.iter().map(|id| rule(id)).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ytdlp_update_check_defaults_on_for_old_files_and_survives_backups() {
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        old.as_object_mut().unwrap().remove("check_ytdlp_updates");
+        let loaded: AppSettings = serde_json::from_value(old).unwrap();
+        assert!(loaded.check_ytdlp_updates);
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backup.json");
+        let disabled = AppSettings {
+            check_ytdlp_updates: false,
+            ..Default::default()
+        };
+        let restore = || {
+            import_settings_bundle_from_path(
+                &path,
+                &AppSettings::default(),
+                SettingsImportMode::Replace,
+            )
+            .unwrap()
+            .settings
+            .check_ytdlp_updates
+        };
+        export_settings_bundle_to_path(&path, &disabled).unwrap();
+        assert!(!restore());
+
+        let mut bundle: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        bundle["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("check_ytdlp_updates");
+        fs::write(&path, bundle.to_string()).unwrap();
+        assert!(
+            restore(),
+            "a backup from an older version keeps the default"
+        );
     }
 
     #[test]

@@ -10,6 +10,10 @@
       !toolsStore.bannerDismissed
   );
   let missingNames = $derived(missingList.map((m) => m.tool).join(", "));
+  let ytdlpUpdate = $derived(
+    toolsStore.ytdlpUpdate?.latest === toolsStore.dismissedYtdlp ? null : toolsStore.ytdlpUpdate
+  );
+  let updatingYtdlp = $derived(toolsStore.isInstalling("yt-dlp"));
 </script>
 
 {#if visible}
@@ -73,6 +77,54 @@
       <button
         type="button"
         onclick={() => toolsStore.dismissBanner()}
+        aria-label={t("common.close")}
+        class="btn-ghost p-1"
+      >
+        <Icon name="x" size={14} />
+      </button>
+    </div>
+  </div>
+{/if}
+
+{#if ytdlpUpdate}
+  <div
+    class="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-2.5 text-xs"
+    style="background-color: rgba(var(--accent-rgb), 0.1); border-color: rgba(var(--accent-rgb), 0.3);"
+    role="status"
+  >
+    <div class="flex min-w-0 items-center gap-2.5">
+      <span class="shrink-0" style="color: var(--accent);">
+        <Icon name="download" size={16} />
+      </span>
+      <div class="min-w-0">
+        <span class="font-semibold" style="color: var(--text-primary);">
+          {t("tools.ytdlpUpdateTitle", { latest: ytdlpUpdate.latest, current: ytdlpUpdate.current })}
+        </span>
+        <span class="ml-2 break-all" style="color: var(--text-secondary);">
+          {toolsStore.ytdlpUsesOwnCopy
+            ? t("tools.ytdlpUpdateOwnCopy", { path: ytdlpUpdate.path })
+            : t("tools.ytdlpUpdateDesc")}
+        </span>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        disabled={toolsStore.isAnyInstalling}
+        onclick={() => void toolsStore.updateYtdlp()}
+        class="btn-primary flex items-center gap-1.5 px-2.5 py-1 text-xs"
+      >
+        {#if toolsStore.ytdlpUsesOwnCopy}
+          {t("tools.manageTools")}
+        {:else}
+          <Icon name={updatingYtdlp ? "refresh" : "download"} size={13} class={updatingYtdlp ? "animate-spin-smooth" : ""} />
+          <span>{updatingYtdlp ? t("tools.installing", { tool: "yt-dlp" }) : t("tools.update")}</span>
+        {/if}
+      </button>
+      <button
+        type="button"
+        onclick={() => toolsStore.dismissYtdlpUpdate()}
         aria-label={t("common.close")}
         class="btn-ghost p-1"
       >

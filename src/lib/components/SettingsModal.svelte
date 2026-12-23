@@ -1138,6 +1138,15 @@
               </div>
             </div>
 
+            <label class="flex cursor-pointer items-start gap-3 text-xs">
+              <input type="checkbox" bind:checked={draft.check_ytdlp_updates}
+                class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+              <span>
+                <span class="block font-semibold">{t("settings.checkYtdlpUpdates")}</span>
+                <span class="block text-[11px]" style="color: var(--text-muted);">{t("settings.checkYtdlpUpdatesDesc")}</span>
+              </span>
+            </label>
+
             <div class="space-y-2.5">
               {#each ALL_TOOLS as toolName (toolName)}
                 {@const status = toolsStore.tools.find((x) => x.tool === toolName)}

@@ -2,6 +2,7 @@
   import { t } from "../i18n/index.svelte";
   import { downloadsStore, queueStore, toastStore, uiStore } from "../stores";
   import { formatDuration, formatPlaylistItemsRange } from "../utils/format";
+  import ErrorNotice from "./ErrorNotice.svelte";
   import Icon from "./Icon.svelte";
 
   let modal = $derived(uiStore.playlistModal);
@@ -207,9 +208,7 @@
             <span>{t("common.loading")}</span>
           </div>
         {:else if modal.error}
-          <div class="rounded-xl border p-4 text-sm" style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.3); color: var(--red);">
-            {modal.error}
-          </div>
+          <ErrorNotice message={modal.error} />
         {:else}
           <div class="space-y-1.5">
             {#each filteredEntries as entry (entry.index)}

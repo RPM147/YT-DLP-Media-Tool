@@ -43,6 +43,7 @@ import {
   type TranscriptRequest,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { errorSummary } from "../utils/errorHints";
 import { BUILTIN_CLEAN_RECIPE_ID } from "../utils/transcriptLlm";
 import { parseCsvList } from "../utils/format";
 import { logsStore } from "./logs.svelte";
@@ -576,7 +577,7 @@ class TranscriptsStore {
           },
         });
       } else {
-        toastStore.error(parsed.message);
+        toastStore.error(errorSummary(parsed.message));
       }
       logsStore.append("transcript", "error", `Transcript run failed: ${parsed.message}`);
       return null;
@@ -682,6 +683,20 @@ class TranscriptsStore {
     [ids[idx], ids[targetIdx]] = [ids[targetIdx], ids[idx]];
     try {
       this.queueItems = await reorderTranscriptQueue(ids);
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    }
+  }
+
+  /** Items keep the cookies they were added with, so the new choice needs a new item. */
+  async retryWithSelectedCookies(item: TranscriptQueueItem): Promise<void> {
+    try {
+      await addTranscriptQueueItem({
+        url: item.url,
+        request: { ...item.request, cookie_source: { ...uiStore.cookieSource } },
+      });
+      await this.removeQueueItem(item.id);
+      await this.refreshSnapshot();
     } catch (err) {
       toastStore.error(parseAppError(err).message);
     }

@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::tools::{ToolKind, probe_tool_version};
+use crate::ytdlp::args::validate_proxy_url;
 
 pub const USER_AGENT: &str = concat!(
     "RPMsMediaTool/",
@@ -139,9 +140,10 @@ pub enum AppUpdateDownloadEvent {
     },
 }
 
-/// Builds a shared HTTP client configured with rustls, timeouts, and a proper User-Agent.
-pub fn build_http_client() -> AppResult<Client> {
-    Client::builder()
+/// Builds an HTTP client configured with rustls, timeouts, and a proper User-Agent.
+/// A configured proxy carries every request; there is no fallback to a direct connection.
+pub fn build_http_client(proxy_url: Option<&str>) -> AppResult<Client> {
+    let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("Too many redirects");
@@ -162,9 +164,21 @@ pub fn build_http_client() -> AppResult<Client> {
         }))
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(60))
-        .build()
-        .map_err(AppError::from)
+        .read_timeout(Duration::from_secs(60));
+    if let Some(proxy_url) = validate_proxy_url(proxy_url)? {
+        // Like yt-dlp, let a SOCKS5 proxy resolve hostnames. Local DNS can be blocked or leak them.
+        let proxy_url = match proxy_url.split_once("://") {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("socks5") => {
+                format!("socks5h://{rest}")
+            }
+            _ => proxy_url,
+        };
+        // Keep the address out of the error because it can contain credentials.
+        let proxy = reqwest::Proxy::all(proxy_url)
+            .map_err(|_| AppError::Validation("Invalid proxy URL".into()))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(AppError::from)
 }
 
 fn official_mapping_for(tool: ToolKind) -> AppResult<OfficialReleaseMapping> {
@@ -1120,6 +1134,33 @@ async fn resolve_official_artifact_with_bases(
 
 async fn resolve_official_artifact(client: &Client, tool: ToolKind) -> AppResult<ResolvedArtifact> {
     resolve_official_artifact_with_bases(client, tool, GITHUB_API_BASE, GITHUB_WEB_BASE).await
+}
+
+/// yt-dlp releases are tagged `YYYY.MM.DD`, with an optional build number.
+fn is_ytdlp_version(tag: &str) -> bool {
+    let parts: Vec<&str> = tag.split('.').collect();
+    matches!(parts.len(), 3 | 4)
+        && parts[0].len() == 4
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+async fn latest_ytdlp_version_with_bases(
+    client: &Client,
+    api_base: &str,
+    web_base: &str,
+) -> AppResult<String> {
+    resolve_official_artifact_with_bases(client, ToolKind::YtDlp, api_base, web_base)
+        .await?
+        .release_tag
+        .filter(|tag| is_ytdlp_version(tag))
+        .ok_or_else(|| AppError::Network("Could not read the latest yt-dlp version".into()))
+}
+
+/// Returns the version of the latest stable yt-dlp release without downloading it.
+pub async fn latest_official_ytdlp_version(client: &Client) -> AppResult<String> {
+    latest_ytdlp_version_with_bases(client, GITHUB_API_BASE, GITHUB_WEB_BASE).await
 }
 
 async fn read_bounded_text(response: reqwest::Response, max_bytes: usize) -> AppResult<String> {
@@ -2141,7 +2182,7 @@ mod tests {
         );
 
         let (base_url, server) = spawn_mock_http_server(routes).await;
-        let client = build_http_client().expect("http client");
+        let client = build_http_client(None).expect("http client");
 
         // Initial install (v1)
         let spec_v1 = ResolvedArtifact {
@@ -2212,7 +2253,7 @@ mod tests {
         );
 
         let (base_url, server) = spawn_mock_http_server(routes).await;
-        let client = build_http_client().expect("http client");
+        let client = build_http_client(None).expect("http client");
 
         let spec = ResolvedArtifact {
             artifact_name: "yt-dlp.exe".to_string(),
@@ -2271,7 +2312,7 @@ mod tests {
         );
 
         let (base_url, server) = spawn_mock_http_server(routes).await;
-        let client = build_http_client().expect("http client");
+        let client = build_http_client(None).expect("http client");
 
         let spec = ResolvedArtifact {
             artifact_name: "ffmpeg-master-latest-win64-gpl.zip".to_string(),
@@ -2340,7 +2381,7 @@ mod tests {
         );
 
         let (base_url, server) = spawn_mock_http_server(routes).await;
-        let client = build_http_client().expect("client");
+        let client = build_http_client(None).expect("client");
 
         let resolved = resolve_release_from_api_url(
             &client,
@@ -2386,7 +2427,7 @@ mod tests {
         );
 
         let (base_url, server) = spawn_mock_http_server(routes).await;
-        let client = build_http_client().expect("client");
+        let client = build_http_client(None).expect("client");
 
         let spec = ResolvedArtifact {
             artifact_name: "yt-dlp.exe".to_string(),
@@ -2410,7 +2451,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_install_when_no_checksum_source_is_provided() {
         let dir = tempdir().expect("tempdir");
-        let client = build_http_client().expect("client");
+        let client = build_http_client(None).expect("client");
 
         let spec = ResolvedArtifact {
             artifact_name: "yt-dlp.exe".to_string(),
@@ -2450,7 +2491,7 @@ mod tests {
         );
 
         let (base_url, server) = spawn_mock_http_server(routes).await;
-        let client = build_http_client().expect("client");
+        let client = build_http_client(None).expect("client");
 
         let spec = ResolvedArtifact {
             artifact_name: "ffmpeg.zip".to_string(),
@@ -2493,7 +2534,7 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let managed_bin = dir.path().join("bin");
         let (base_url, server) = spawn_mock_http_server(HashMap::new()).await;
-        let client = build_http_client().expect("client");
+        let client = build_http_client(None).expect("client");
 
         let spec = ResolvedArtifact {
             artifact_name: "yt-dlp.exe".to_string(),
@@ -2576,6 +2617,123 @@ mod tests {
         let non_tag =
             reqwest::Url::parse("https://github.com/yt-dlp/yt-dlp/releases/latest").unwrap();
         assert_eq!(extract_release_tag_from_url(&non_tag), None);
+    }
+
+    #[test]
+    fn ytdlp_version_tags_are_dates_with_an_optional_build_number() {
+        for valid in ["2026.12.06", "2026.12.06.1", "2026.12.06.232843"] {
+            assert!(is_ytdlp_version(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "latest",
+            "v2026.12.06",
+            "2026.12",
+            "2026.12.",
+            "26.12.06",
+            "2026.12.06.1.2",
+            "2026.12.06-rc1",
+        ] {
+            assert!(!is_ytdlp_version(invalid), "{invalid}");
+        }
+    }
+
+    /// Accepts one connection, answers it as a proxy and returns what the client sent.
+    /// The `.invalid` targets used below can only be reached through it.
+    async fn spawn_one_shot_proxy(socks: bool) -> (String, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let addr = listener.local_addr().expect("proxy addr").to_string();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("proxy client");
+            let mut seen = String::new();
+            if socks {
+                let mut head = [0u8; 2];
+                socket.read_exact(&mut head).await.expect("greeting");
+                let mut methods = vec![0u8; head[1] as usize];
+                socket.read_exact(&mut methods).await.expect("methods");
+                socket.write_all(&[5, 0]).await.expect("no auth");
+                let mut request = [0u8; 5];
+                socket.read_exact(&mut request).await.expect("request");
+                assert_eq!(request[3], 3, "the proxy must resolve the hostname");
+                let mut target = vec![0u8; request[4] as usize + 2];
+                socket.read_exact(&mut target).await.expect("target");
+                target.truncate(request[4] as usize);
+                seen = format!("SOCKS {}\n", String::from_utf8_lossy(&target));
+                socket
+                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .expect("connected");
+            }
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.expect("http request");
+            seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            seen
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn http_client_sends_requests_through_http_and_socks_proxies() {
+        let (addr, seen) = spawn_one_shot_proxy(false).await;
+        let client = build_http_client(Some(&format!("HTTP://user:p%40ss@{addr}"))).unwrap();
+        let response = client.get("http://updates.invalid/file").send().await;
+        assert_eq!(response.unwrap().text().await.unwrap(), "ok");
+        let seen = seen.await.unwrap();
+        assert!(
+            seen.starts_with("GET http://updates.invalid/file HTTP/1.1"),
+            "{seen}"
+        );
+        // base64("user:p@ss")
+        assert!(
+            seen.to_ascii_lowercase()
+                .contains("proxy-authorization: basic dxnlcjpwqhnz"),
+            "{seen}"
+        );
+
+        for scheme in ["socks5h", "socks5", "SOCKS5"] {
+            let (addr, seen) = spawn_one_shot_proxy(true).await;
+            let client = build_http_client(Some(&format!("{scheme}://{addr}"))).unwrap();
+            let response = client.get("http://updates.invalid/file").send().await;
+            assert_eq!(response.expect(scheme).text().await.unwrap(), "ok");
+            assert!(
+                seen.await
+                    .unwrap()
+                    .starts_with("SOCKS updates.invalid\nGET /file")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_proxy_never_falls_back_to_a_direct_connection_or_leaks_credentials() {
+        let body = b"direct".to_vec();
+        let routes = HashMap::from([("/file".to_string(), (200, "text/plain".to_string(), body))]);
+        let (target, server) = spawn_mock_http_server(routes).await;
+        let url = format!("{target}/file");
+        let direct = build_http_client(None).unwrap().get(&url).send().await;
+        assert!(direct.unwrap().status().is_success());
+
+        // Bound and dropped, so nothing listens there.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        for scheme in ["http", "https", "socks4", "socks5", "socks5h"] {
+            let proxy = format!("{scheme}://user:secret@{addr}");
+            let client = build_http_client(Some(&proxy)).expect(scheme);
+            let err = AppError::from(client.get(&url).send().await.expect_err(scheme));
+            assert_eq!(err.code(), "NETWORK_ERROR");
+            assert!(!err.to_string().contains("secret"), "{err}");
+        }
+        server.abort();
+
+        for blank in [None, Some(""), Some("  ")] {
+            build_http_client(blank).expect("no proxy");
+        }
+        let err = build_http_client(Some("ftp://user:secret@host")).unwrap_err();
+        assert_eq!(err.code(), "VALIDATION_ERROR");
+        assert!(!err.to_string().contains("secret"));
     }
 
     #[tokio::test]
@@ -2680,13 +2838,19 @@ mod tests {
             }
         });
 
-        let client = build_http_client().expect("http client");
+        let client = build_http_client(None).expect("http client");
         let resolved =
             resolve_official_artifact_with_bases(&client, ToolKind::YtDlp, &base_url, &base_url)
                 .await
                 .expect("fallback should resolve pinned release tag");
 
         assert_eq!(resolved.release_tag.as_deref(), Some("2026.12.06"));
+        assert_eq!(
+            latest_ytdlp_version_with_bases(&client, &base_url, &base_url)
+                .await
+                .expect("latest version via fallback"),
+            "2026.12.06"
+        );
         assert!(
             resolved
                 .download_url
@@ -2738,7 +2902,7 @@ mod tests {
     async fn live_github_install_verifies_and_probes_ytdlp_and_deno() {
         let dir = tempdir().expect("tempdir");
         let managed_bin = dir.path().join("bin");
-        let client = build_http_client().expect("client");
+        let client = build_http_client(None).expect("client");
 
         let ytdlp = install_or_update_official_tool(&client, ToolKind::YtDlp, &managed_bin)
             .await

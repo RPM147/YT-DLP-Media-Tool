@@ -281,6 +281,7 @@ export interface AppSettings extends AdvancedDownloadOptions {
   max_concurrent_downloads: number;
   minimize_to_tray: boolean;
   notify_on_complete: boolean;
+  check_ytdlp_updates: boolean;
   cookie_source: CookieSource;
   custom_tool_paths: Partial<Record<ToolKind, string>>;
 }
@@ -1039,6 +1040,7 @@ export function createDefaultSettings(): AppSettings {
     max_concurrent_downloads: 2,
     minimize_to_tray: false,
     notify_on_complete: true,
+    check_ytdlp_updates: true,
     cookie_source: { kind: "none" },
     custom_tool_paths: {},
   };

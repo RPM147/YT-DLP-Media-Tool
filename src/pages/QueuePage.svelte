@@ -1,5 +1,6 @@
 <script lang="ts">
   import { DEFAULT_OUTPUT_TEMPLATE, copyToClipboard, parseAppError, pickFile, saveFile, type PostQueueAction, type QueueItemStatus } from "../lib/api";
+  import ErrorNotice from "../lib/components/ErrorNotice.svelte";
   import Icon from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
@@ -677,12 +678,11 @@
             <div class="text-xs" style="color: var(--yellow);">{downloadWarnings(item)}</div>
           {/if}
           {#if item.error_msg}
-            <div
-              class="rounded-lg border px-3 py-1.5 text-xs"
-              style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.28); color: var(--red);"
-            >
-              {item.error_msg}
-            </div>
+            <ErrorNotice
+              message={item.error_msg}
+              itemCookies={item.options.cookie_source}
+              onRetryWithCookies={() => queueStore.retryWithSelectedCookies(item)}
+            />
           {/if}
         </article>
       {/each}

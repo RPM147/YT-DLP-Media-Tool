@@ -4,6 +4,16 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- The app now tells you when a new yt-dlp version is out and updates it with one click. It asks GitHub once a day while open. Turn this off in **Settings → Tools & Updates**.
+- Common download errors now come with a short explanation and, where it helps, a button to choose cookies or update yt-dlp. The original message stays under **Technical detail**.
+- Failed queue items that need a sign-in can be retried with newly selected cookies.
+
+### Fixed
+
+- App updates and tool downloads now use your proxy, including SOCKS proxies.
+
 ## [3.5.1] - 2026-12-22
 
 ### Fixed

@@ -667,6 +667,19 @@ class QueueStore {
     }
   }
 
+  /** Items keep the cookies they were added with, so the new choice needs a new item. */
+  async retryWithSelectedCookies(item: QueueItem): Promise<void> {
+    const added = await this.addItem(
+      {
+        url: item.url,
+        title: item.title,
+        options: { ...item.options, cookie_source: { ...uiStore.cookieSource } },
+      },
+      { silent: true, allowDuplicate: true }
+    );
+    if (added) await this.removeItem(item.id);
+  }
+
   async retryFailed(): Promise<number> {
     try {
       const count = await retryFailedQueueItems();

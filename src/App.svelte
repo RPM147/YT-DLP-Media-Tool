@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     getAppInfo,
     isTauriRuntime,
@@ -223,6 +223,18 @@
       uiStore.closeTopmostModal();
     }
   }
+
+  // Derived so that saving unrelated settings does not restart the timer.
+  let checkYtdlpUpdates = $derived(
+    uiStore.isTauri && settingsStore.loaded && settingsStore.data.check_ytdlp_updates
+  );
+  $effect(() => {
+    if (!checkYtdlpUpdates) return;
+    untrack(() => void toolsStore.checkYtdlpUpdate());
+    // The store asks at most once a day. The hourly tick only retries failed checks.
+    const timer = setInterval(() => void toolsStore.checkYtdlpUpdate(), 60 * 60 * 1000);
+    return () => clearInterval(timer);
+  });
 
   onMount(() => {
     let disposed = false;

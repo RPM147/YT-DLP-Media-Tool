@@ -10,7 +10,7 @@ See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 
 1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.1/RPMs-Media-Tool_3.5.1_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.1/RPMs-Media-Tool_3.5.1_x64-setup.exe.sha256) from [v3.5.1](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.5.1). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
 2. Launch **RPM's Media Tool**. If the top banner lists missing tools, choose **Install All Missing**. Internet access is required for these downloads. The FFmpeg archive supplies `ffmpeg`, `ffprobe` and `ffplay` together.
-3. Open **Settings → Tools & Updates** to review tool paths and versions. Choose **Check for Updates** to compare the app version with the latest GitHub release. **Reinstall / Update** next to `yt-dlp` refreshes its managed copy.
+3. Open **Settings → Tools & Updates** to review tool paths and versions. Choose **Check for Updates** to compare the app version with the latest GitHub release. **Reinstall / Update** next to `yt-dlp` refreshes its managed copy. While open, the app asks GitHub once a day for a newer `yt-dlp` and shows a banner if there is one. It installs nothing until you choose **Update**. You can turn the check off here.
 4. Paste a URL into **Download**, select the format and output folder, then choose **Download Now** or **Add to Queue**.
 
 The installer is unsigned. In PowerShell, run the following in the download folder and compare the hash with the first field in the checksum file. The five external tools are separate and can require several hundred MiB of additional space.
@@ -30,11 +30,13 @@ The first matching executable wins, in this order.
 
 The app verifies the SHA256 of each downloaded executable or ZIP before installing it in the managed folder. Updating a managed copy leaves custom and adjacent executables in place. If the displayed version stays the same, check the active path. Only use trusted executables and directories.
 
+App updates, tool downloads and the daily `yt-dlp` check use the proxy saved in **Settings → Advanced**. If that proxy fails, the app reports an error and does not connect directly.
+
 ## Features
 
 | Workspace | What you can do |
 | --- | --- |
-| Download | Inspect metadata, filter playlists and select entries or ranges. Apply presets and destination folders automatically with one-click undo. Trim clips on the timeline or select chapters. Save MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus or M4A. Set quality, bitrate, concurrent fragments and a filename template. Limit speed or use an HTTP or SOCKS proxy. Embed chapters, supported subtitles, metadata and thumbnails. Save descriptions. Mark or remove segments by SponsorBlock category. Track speed and ETA, cancel downloads or open completed files in Studio. |
+| Download | Inspect metadata, filter playlists and select entries or ranges. Apply presets and destination folders automatically with one-click undo. Trim clips on the timeline or select chapters. Save MP4, WebM, MKV, MP3, AAC, FLAC, WAV, Opus or M4A. Set quality, bitrate, concurrent fragments and a filename template. Limit speed or use an HTTP or SOCKS proxy. Embed chapters, supported subtitles, metadata and thumbnails. Save descriptions. Mark or remove segments by SponsorBlock category. Track speed and ETA, cancel downloads or open completed files in Studio. Read a short explanation of common errors with a suggested fix. |
 | Presets and streams | Choose a built-in preset for 1080p MP4, MP3 podcasts or subtitled MKV, or save your own. In the interactive stream picker, filter by video codec and audio language. Compare HDR labels and estimated sizes before selecting video and audio streams. |
 | Download archive | Turn on **Skip archived videos** to have `yt-dlp` record video IDs in a text file and skip IDs already listed (`--download-archive`). Choose the file and check the entry count in Settings. |
 | Queue | Paste or drop links, or import a text file. A warning lets you decide whether to add a link that’s already queued or downloading. Batch imports skip duplicates automatically. View each item's target folder, format and options. Pause and resume individual queued jobs. Reorder, cancel, retry or clear jobs. Export URLs for unfinished jobs, including pending and failed downloads, to a `.txt` file you can import again. |

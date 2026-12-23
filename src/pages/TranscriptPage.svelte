@@ -12,6 +12,7 @@
     type TranscriptQueueStatus,
     type TranscriptSearchMatch,
   } from "../lib/api";
+  import ErrorNotice from "../lib/components/ErrorNotice.svelte";
   import Icon, { type IconName } from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import {
@@ -652,12 +653,7 @@
       </div>
 
       {#if transcriptsStore.singleError}
-        <div
-          class="rounded-xl border px-3.5 py-2.5 text-xs"
-          style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.3); color: var(--red);"
-        >
-          {transcriptsStore.singleError}
-        </div>
+        <ErrorNotice message={transcriptsStore.singleError} />
       {/if}
     </section>
 
@@ -1055,12 +1051,11 @@
             {/if}
 
             {#if item.error_msg}
-              <div
-                class="rounded-lg border px-3 py-1.5 text-xs"
-                style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.28); color: var(--red);"
-              >
-                {item.error_msg}
-              </div>
+              <ErrorNotice
+                message={item.error_msg}
+                itemCookies={item.request.cookie_source}
+                onRetryWithCookies={() => transcriptsStore.retryWithSelectedCookies(item)}
+              />
             {/if}
           </article>
         {/each}

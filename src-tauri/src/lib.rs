@@ -38,7 +38,7 @@ use crate::storage::{
 use crate::tools::updater::{
     AppUpdateCheckResult, AppUpdateDownloadEvent, AppUpdateDownloadResult, ToolInstallResult,
     build_http_client, check_official_app_update, download_and_verify_official_app_update,
-    install_or_update_official_tool, verify_staged_app_installer,
+    install_or_update_official_tool, latest_official_ytdlp_version, verify_staged_app_installer,
 };
 use crate::tools::{ToolKind, ToolSearchConfig, ToolsStatusReport, inspect_tools, require_tool};
 use crate::transcripts::TranscriptQueueManager;
@@ -192,7 +192,6 @@ pub struct AppState {
     pub managed_bin_dir: PathBuf,
     settings: Arc<RwLock<AppSettings>>,
     pub db: Database,
-    pub http_client: reqwest::Client,
     pub clipboard_watcher: Arc<clipboard::ClipboardWatcher>,
     app_update_lock: tokio::sync::Mutex<()>,
     app_update_cancel: Mutex<Option<CancellationToken>>,
@@ -210,7 +209,7 @@ pub struct AppState {
 
 impl AppState {
     /// Initializes persistent settings, SQLite database (with legacy import),
-    /// shared HTTP client, and persistent parallel download queue rooted at `data_dir`.
+    /// and persistent parallel download queue rooted at `data_dir`.
     pub fn initialize(data_dir: PathBuf, legacy_home: Option<&Path>) -> AppResult<Self> {
         let settings = load_or_init_settings(&data_dir, legacy_home)?;
         let db = Database::open(&data_dir.join(DATABASE_FILENAME))?;
@@ -220,7 +219,6 @@ impl AppState {
             let _ = db.import_legacy_history_once(&legacy_history, Some(settings.max_history))?;
         }
 
-        let http_client = build_http_client()?;
         let managed_bin_dir = data_dir.join("bin");
         let sleep_inhibitor = Arc::new(power::SleepInhibitor::new(
             settings.prevent_sleep_while_active,
@@ -261,7 +259,6 @@ impl AppState {
             ),
             settings: settings_shared,
             db,
-            http_client,
             app_update_lock: tokio::sync::Mutex::new(()),
             app_update_cancel: Mutex::new(None),
             verified_app_update: Mutex::new(None),
@@ -490,8 +487,17 @@ impl AppState {
         Ok(inspect_tools(&config).await)
     }
 
+    /// Built per operation so a proxy change applies without restarting the app.
+    fn http_client(&self) -> AppResult<reqwest::Client> {
+        build_http_client(self.get_settings()?.proxy_url.as_deref())
+    }
+
     pub async fn check_app_update(&self) -> AppResult<AppUpdateCheckResult> {
-        check_official_app_update(&self.http_client, env!("CARGO_PKG_VERSION")).await
+        check_official_app_update(&self.http_client()?, env!("CARGO_PKG_VERSION")).await
+    }
+
+    pub async fn get_latest_ytdlp_version(&self) -> AppResult<String> {
+        latest_official_ytdlp_version(&self.http_client()?).await
     }
 
     pub async fn download_app_update(
@@ -501,6 +507,7 @@ impl AppState {
         let _guard = self.app_update_lock.try_lock().map_err(|_| {
             AppError::Validation("An application update is already in progress".into())
         })?;
+        let http_client = self.http_client()?;
         let token = CancellationToken::new();
         self.verified_app_update
             .lock()
@@ -517,7 +524,7 @@ impl AppState {
             *cancel = Some(token.clone());
         }
         let result = download_and_verify_official_app_update(
-            &self.http_client,
+            &http_client,
             env!("CARGO_PKG_VERSION"),
             &self.data_dir.join("updates"),
             token,
@@ -591,7 +598,7 @@ impl AppState {
 
     pub async fn install_or_update_tool(&self, tool: ToolKind) -> AppResult<ToolInstallResult> {
         let _install_guard = self.tool_install_lock.lock().await;
-        install_or_update_official_tool(&self.http_client, tool, &self.managed_bin_dir).await
+        install_or_update_official_tool(&self.http_client()?, tool, &self.managed_bin_dir).await
     }
 
     pub fn list_history(
@@ -884,6 +891,7 @@ pub fn run() {
             commands::subscribe_clipboard_events,
             commands::get_tools_status,
             commands::check_app_update,
+            commands::get_latest_ytdlp_version,
             commands::install_or_update_tool,
             commands::get_settings,
             commands::save_settings,
@@ -1551,6 +1559,45 @@ mod tests {
         );
     }
 
+    /// Answers every request with 502 and reports its first line.
+    fn refusing_proxy() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let url = format!("http://{}", listener.local_addr().expect("proxy addr"));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                if sender.send(line).is_err() {
+                    break;
+                }
+                let _ = socket.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        (url, receiver)
+    }
+
+    #[tokio::test]
+    async fn proxy_changes_apply_to_the_next_update_request() {
+        let data = tempdir().expect("data dir");
+        let state = AppState::initialize(data.path().to_path_buf(), None).expect("init state");
+        for _ in 0..2 {
+            let (proxy_url, requests) = refusing_proxy();
+            let mut settings = state.get_settings().expect("settings");
+            settings.proxy_url = Some(proxy_url);
+            state.save_settings(settings).expect("save proxy");
+            assert!(state.check_app_update().await.is_err());
+            assert!(state.download_app_update(|_| {}).await.is_err());
+            assert_eq!(requests.try_iter().count(), 2);
+        }
+    }
+
     #[test]
     fn tauri_ipc_router_executes_all_phase1_commands_and_serializes_responses() {
         let data = tempdir().expect("data dir");
@@ -1561,14 +1608,13 @@ mod tests {
         )
         .expect("write legacy history");
 
-        let mut state = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
+        let state = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
             .expect("init state");
-        // Force the official API to resolve to no addresses for the offline IPC test.
-        state.http_client = reqwest::Client::builder()
-            .no_proxy()
-            .resolve_to_addrs("api.github.com", &[])
-            .build()
-            .unwrap();
+        // A local proxy that refuses every tunnel keeps the test offline.
+        let (proxy_url, proxy_requests) = refusing_proxy();
+        let mut proxied = state.get_settings().expect("settings");
+        proxied.proxy_url = Some(proxy_url);
+        state.save_settings(proxied).expect("save proxy");
 
         let app = tauri::test::mock_builder()
             .manage(state)
@@ -1576,6 +1622,7 @@ mod tests {
                 commands::get_app_info,
                 commands::get_tools_status,
                 commands::check_app_update,
+                commands::get_latest_ytdlp_version,
                 commands::install_or_update_tool,
                 commands::get_settings,
                 commands::save_settings,
@@ -1606,20 +1653,44 @@ mod tests {
         let info_json: serde_json::Value = info_res.deserialize().expect("deserialize AppInfo");
         assert_eq!(info_json["app_id"], APP_ID);
 
-        let update_error = tauri::test::get_ipc_response(
-            &webview,
-            tauri::webview::InvokeRequest {
-                cmd: "check_app_update".into(),
-                callback: tauri::ipc::CallbackFn(0),
-                error: tauri::ipc::CallbackFn(1),
-                url: "http://tauri.localhost".parse().unwrap(),
-                body: tauri::ipc::InvokeBody::default(),
-                headers: Default::default(),
-                invoke_key: tauri::test::INVOKE_KEY.to_string(),
-            },
-        )
-        .expect_err("offline check must return a network error");
-        assert_eq!(update_error["code"], "NETWORK_ERROR");
+        for (cmd, body, hosts) in [
+            (
+                "check_app_update",
+                serde_json::json!({}),
+                &["api.github.com"][..],
+            ),
+            (
+                "get_latest_ytdlp_version",
+                serde_json::json!({}),
+                &["api.github.com", "github.com"],
+            ),
+            (
+                "install_or_update_tool",
+                serde_json::json!({ "tool": "deno" }),
+                &["api.github.com", "github.com"],
+            ),
+        ] {
+            let error = tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "http://tauri.localhost".parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+            .expect_err("a refusing proxy must cause a network error");
+            assert_eq!(error["code"], "NETWORK_ERROR", "{cmd}");
+            let requests: Vec<String> = proxy_requests.try_iter().collect();
+            let expected: Vec<String> = hosts
+                .iter()
+                .map(|host| format!("CONNECT {host}:443 HTTP/1.1"))
+                .collect();
+            assert_eq!(requests, expected, "{cmd}");
+        }
 
         // 2. get_settings
         let settings_res = tauri::test::get_ipc_response(

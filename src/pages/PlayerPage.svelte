@@ -6,8 +6,10 @@
     resolvePlayerPreview,
     type PlayerPreviewResolution,
   } from "../lib/api";
+  import ErrorNotice from "../lib/components/ErrorNotice.svelte";
   import Icon from "../lib/components/Icon.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
+  import { errorSummary } from "../lib/utils/errorHints";
   import {
     downloadsStore,
     logsStore,
@@ -117,7 +119,7 @@
           },
         });
       } else {
-        toastStore.error(parsed.message);
+        toastStore.error(errorSummary(parsed.message));
       }
       logsStore.append("player", "error", `Preview resolve failed: ${parsed.message}`);
     } finally {
@@ -176,7 +178,7 @@
           },
         });
       } else {
-        toastStore.error(parsed.message);
+        toastStore.error(errorSummary(parsed.message));
       }
       logsStore.append("player", "error", `ffplay launch failed: ${parsed.message}`);
     } finally {
@@ -265,12 +267,7 @@
     {/if}
 
     {#if errorMsg}
-      <div
-        class="mt-3 rounded-xl border px-3.5 py-2.5 text-xs"
-        style="background-color: rgba(var(--red-rgb), 0.1); border-color: rgba(var(--red-rgb), 0.3); color: var(--red);"
-      >
-        {errorMsg}
-      </div>
+      <ErrorNotice class="mt-3" message={errorMsg} />
     {/if}
   </section>
 

@@ -2,6 +2,7 @@ import {
   cancelAppUpdateDownload,
   checkAppUpdate,
   downloadAppUpdate,
+  getLatestYtdlpVersion,
   getToolsStatus,
   installOrUpdateTool,
   isTauriRuntime,
@@ -16,8 +17,13 @@ import {
   type ToolStatus,
 } from "../api";
 import { t } from "../i18n/index.svelte";
+import { isNewerYtdlpVersion } from "../utils/ytdlpVersion";
 import { logsStore } from "./logs.svelte";
+import { settingsStore } from "./settings.svelte";
 import { toastStore } from "./toast.svelte";
+import { uiStore } from "./ui.svelte";
+
+const YTDLP_CHECK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 class ToolsStore {
   appUpdate = $state<AppUpdateCheckResult | null>(null);
@@ -39,6 +45,10 @@ class ToolsStore {
   installing = $state<Partial<Record<ToolKind, boolean>>>({});
   bannerDismissed = $state<boolean>(false);
   error = $state<string | null>(null);
+  latestYtdlp = $state<string | null>(null);
+  dismissedYtdlp = $state<string | null>(null);
+  private checkingYtdlp = false;
+  private ytdlpCheckedAt = 0;
 
   get tools(): ToolStatus[] {
     return this.report?.tools ?? [];
@@ -59,6 +69,56 @@ class ToolsStore {
 
   isInstalling(tool: ToolKind): boolean {
     return Boolean(this.installing[tool]);
+  }
+
+  /** Installs go to the managed folder, which custom and app-adjacent copies override. */
+  get ytdlpUsesOwnCopy(): boolean {
+    const source = this.tools.find((item) => item.tool === "yt-dlp")?.source;
+    return source === "custom" || source === "app_local";
+  }
+
+  get ytdlpUpdate(): { current: string; latest: string; path: string } | null {
+    const status = this.tools.find((item) => item.tool === "yt-dlp");
+    const latest = this.latestYtdlp;
+    if (
+      !settingsStore.data.check_ytdlp_updates || !status?.available || !status.version || !latest ||
+      !isNewerYtdlpVersion(status.version, latest)
+    ) return null;
+    return { current: status.version, latest, path: status.path ?? "" };
+  }
+
+  /** True only when the last check confirmed it. */
+  get ytdlpIsLatest(): boolean {
+    const version = this.tools.find((item) => item.tool === "yt-dlp")?.version;
+    const latest = this.latestYtdlp;
+    return Boolean(version && latest && (version === latest || isNewerYtdlpVersion(latest, version)));
+  }
+
+  /** Quiet background check. A failed check is retried on the next call. */
+  async checkYtdlpUpdate(): Promise<void> {
+    if (!isTauriRuntime() || this.checkingYtdlp ||
+        Date.now() - this.ytdlpCheckedAt < YTDLP_CHECK_MAX_AGE_MS) return;
+    this.checkingYtdlp = true;
+    try {
+      this.latestYtdlp = await getLatestYtdlpVersion();
+      this.ytdlpCheckedAt = Date.now();
+    } catch (err) {
+      logsStore.append("tools", "warn", `yt-dlp update check failed: ${parseAppError(err).message}`);
+    } finally {
+      this.checkingYtdlp = false;
+    }
+  }
+
+  async updateYtdlp(): Promise<void> {
+    if (this.ytdlpUsesOwnCopy) {
+      uiStore.openSettings("tools");
+      return;
+    }
+    await this.install("yt-dlp");
+  }
+
+  dismissYtdlpUpdate(): void {
+    this.dismissedYtdlp = this.latestYtdlp;
   }
 
   async checkAppUpdate(): Promise<AppUpdateCheckResult | null> {
@@ -276,6 +336,10 @@ class ToolsStore {
     this.installing = {};
     this.bannerDismissed = false;
     this.error = null;
+    this.latestYtdlp = null;
+    this.dismissedYtdlp = null;
+    this.checkingYtdlp = false;
+    this.ytdlpCheckedAt = 0;
   }
 }
 
