@@ -599,9 +599,9 @@ describe("Svelte 5 Runes stores", () => {
   });
 
   it("tracks verification and launches only a matching installer, clearing it on a fresh check", async () => {
-    const release = { current_version: "3.6.0", latest_version: "3.6.1", latest_tag: "v3.6.1",
+    const release = { current_version: "3.6.1", latest_version: "3.6.2", latest_tag: "v3.6.2",
       release_url: "https://example.org", update_available: true };
-    const result = { version: "3.6.1", path: "C:/updates/setup.exe", latest_tag: release.latest_tag,
+    const result = { version: "3.6.2", path: "C:/updates/setup.exe", latest_tag: release.latest_tag,
       installer_name: "setup.exe", sha256: "ab".repeat(32), size_bytes: 100 };
     let resolve!: (value: typeof result) => void;
     const invoke = vi.fn().mockReturnValueOnce(new Promise<typeof result>((done) => (resolve = done)))

@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.6.1] - 2026-12-23
+
 ### Fixed
 
 - Updating the app no longer turns off **Start with Windows** when Setup removes the old version first. This also covers the update from 3.6.0.
@@ -168,7 +170,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.0...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.1...HEAD
+[3.6.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.2...v3.6.0
 [3.5.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.1...v3.5.2
 [3.5.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.0...v3.5.1
