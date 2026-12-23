@@ -23,7 +23,7 @@ import { settingsStore } from "./settings.svelte";
 import { toastStore } from "./toast.svelte";
 import { uiStore } from "./ui.svelte";
 
-const YTDLP_CHECK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const UPDATE_CHECK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 class ToolsStore {
   appUpdate = $state<AppUpdateCheckResult | null>(null);
@@ -49,6 +49,11 @@ class ToolsStore {
   dismissedYtdlp = $state<string | null>(null);
   private checkingYtdlp = false;
   private ytdlpCheckedAt = 0;
+  /** Newer app version found in the background, separate from the check in Settings. */
+  latestApp = $state<{ latest: string; current: string } | null>(null);
+  dismissedApp = $state<string | null>(null);
+  private checkingApp = false;
+  private appCheckedAt = 0;
 
   get tools(): ToolStatus[] {
     return this.report?.tools ?? [];
@@ -97,7 +102,7 @@ class ToolsStore {
   /** Quiet background check. A failed check is retried on the next call. */
   async checkYtdlpUpdate(): Promise<void> {
     if (!isTauriRuntime() || this.checkingYtdlp ||
-        Date.now() - this.ytdlpCheckedAt < YTDLP_CHECK_MAX_AGE_MS) return;
+        Date.now() - this.ytdlpCheckedAt < UPDATE_CHECK_MAX_AGE_MS) return;
     this.checkingYtdlp = true;
     try {
       this.latestYtdlp = await getLatestYtdlpVersion();
@@ -107,6 +112,33 @@ class ToolsStore {
     } finally {
       this.checkingYtdlp = false;
     }
+  }
+
+  /** Quiet background check that leaves the update section in Settings alone. */
+  async checkAppUpdateQuietly(): Promise<void> {
+    if (!isTauriRuntime() || this.checkingApp ||
+        Date.now() - this.appCheckedAt < UPDATE_CHECK_MAX_AGE_MS) return;
+    this.checkingApp = true;
+    try {
+      const { update_available, latest_version, current_version } = await checkAppUpdate();
+      this.latestApp = update_available ? { latest: latest_version, current: current_version } : null;
+      this.appCheckedAt = Date.now();
+    } catch (err) {
+      logsStore.append("tools", "warn", `App update check failed: ${parseAppError(err).message}`);
+    } finally {
+      this.checkingApp = false;
+    }
+  }
+
+  openAppUpdate(): void {
+    uiStore.openSettings("tools");
+    // An earlier check in Settings may still say that the app is up to date.
+    if (this.appUpdate?.latest_version !== this.latestApp?.latest && !this.checkingAppUpdate &&
+        !this.downloadingAppUpdate && !this.launchingAppUpdate) void this.checkAppUpdate();
+  }
+
+  dismissAppUpdate(): void {
+    this.dismissedApp = this.latestApp?.latest ?? null;
   }
 
   async updateYtdlp(): Promise<void> {
@@ -340,6 +372,10 @@ class ToolsStore {
     this.dismissedYtdlp = null;
     this.checkingYtdlp = false;
     this.ytdlpCheckedAt = 0;
+    this.latestApp = null;
+    this.dismissedApp = null;
+    this.checkingApp = false;
+    this.appCheckedAt = 0;
   }
 }
 

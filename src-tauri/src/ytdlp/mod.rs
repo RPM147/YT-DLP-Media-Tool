@@ -434,7 +434,7 @@ fn parse_format_option(val: &Value) -> Option<FormatOption> {
     })
 }
 
-fn parse_playlist_entry(val: &Value, index: usize) -> Option<PlaylistEntry> {
+pub(crate) fn parse_playlist_entry(val: &Value, index: usize) -> Option<PlaylistEntry> {
     let obj = val.as_object()?;
     let id = read_str(obj, "id").unwrap_or_default();
     let url = resolve_entry_url(obj, &id);
@@ -729,6 +729,26 @@ pub async fn get_playlist_entries(
     }
 
     parse_playlist_entries_json(&output.stdout_text())
+}
+
+/// Reads the first `limit` entries of a channel or playlist without opening each video.
+pub(crate) async fn get_flat_listing(
+    url: &str,
+    limit: u32,
+    cookie_source: &CookieSource,
+    runtime: &ResolvedYtDlpRuntime,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> AppResult<Value> {
+    validate_cookie_source_runtime(cookie_source)?;
+    let mut args = build_playlist_args(url, cookie_source, &runtime.paths)?;
+    args.splice(0..0, ["--playlist-items".to_string(), format!("1:{limit}")]);
+    let spec = build_ytdlp_process_spec(runtime, args).timeout(timeout);
+    let output = runtime.capture(&spec, Some(cancel)).await?;
+    if !output.success {
+        return Err(map_ytdlp_failure(&output, cookie_source));
+    }
+    parse_json_object(&output.stdout_text())
 }
 
 /// Runs a YouTube search via `ytsearchN:<query>` and returns structured results.

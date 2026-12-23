@@ -23,6 +23,7 @@ export type PageId =
   | "queue"
   | "search"
   | "transcripts"
+  | "watch"
   | "player"
   | "history"
   | "logs";

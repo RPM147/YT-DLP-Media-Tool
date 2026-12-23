@@ -12,6 +12,7 @@ pub mod studio;
 pub mod tools;
 pub mod transcripts;
 pub mod tray;
+pub mod watch;
 pub mod ytdlp;
 
 use std::collections::VecDeque;
@@ -205,6 +206,7 @@ pub struct AppState {
     pub queue: Arc<QueueManager>,
     pub transcript_queue: Arc<TranscriptQueueManager>,
     pub studio: Arc<studio::StudioManager>,
+    pub watch: Arc<watch::WatchManager>,
 }
 
 impl AppState {
@@ -240,14 +242,29 @@ impl AppState {
             sleep_inhibitor.clone(),
         ));
         let studio_for_queue = studio.clone();
+        let active_checks = watch::ActiveChecks::default();
+        let checks_for_queue = active_checks.clone();
         let queue = QueueManager::new(
             db.clone(),
             Arc::clone(&settings_shared),
             data_dir.clone(),
             sleep_inhibitor.clone(),
-            Arc::new(move || transcripts.has_active_work() || studio_for_queue.has_active_work()),
+            Arc::new(move || {
+                transcripts.has_active_work()
+                    || studio_for_queue.has_active_work()
+                    || checks_for_queue.any()
+            }),
             active_downloads.clone(),
             Arc::clone(&os_sink),
+        );
+        let watch = watch::WatchManager::new(
+            db.clone(),
+            Arc::clone(&settings_shared),
+            managed_bin_dir.clone(),
+            queue.clone(),
+            transcript_queue.clone(),
+            Arc::clone(&os_sink),
+            active_checks,
         );
 
         Ok(Self {
@@ -271,6 +288,7 @@ impl AppState {
             queue,
             transcript_queue,
             studio,
+            watch,
         })
     }
 
@@ -303,6 +321,7 @@ impl AppState {
     pub fn cancel_all_background_work(&self) {
         let _ = self.cancel_app_update_download();
         self.clipboard_watcher.stop();
+        self.watch.shutdown();
         self.queue.cancel_all_nonblocking();
         self.transcript_queue.cancel_all_nonblocking();
         self.studio.cancel_all();
@@ -841,9 +860,18 @@ impl AppState {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            tray::show_main_window(app)
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Windows may run the startup entry after the user has already opened the app.
+            if !tray::is_hidden_start(&args) {
+                tray::show_main_window(app)
+            }
         }))
+        // Used from Rust only. The entry carries the product name, which the uninstaller removes.
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg(tray::HIDDEN_START_ARG)
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -862,11 +890,20 @@ pub fn run() {
                 }
             };
 
+            let has_tray = tray_handles.is_some();
             let state = app.state::<AppState>();
             state.attach_os_sink(Arc::new(TauriOsSink::new(
                 app.handle().clone(),
                 tray_handles,
             )));
+            state.watch.spawn_background();
+
+            // The window is created hidden. Without a tray icon nothing could bring it back.
+            if has_tray && tray::is_hidden_start(std::env::args()) {
+                tray::hide_main_window(app.handle());
+            } else {
+                tray::show_main_window(app.handle());
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -884,6 +921,8 @@ pub fn run() {
             commands::studio::run_studio_concat,
             commands::studio::cancel_studio_job,
             commands::get_app_info,
+            commands::get_autostart,
+            commands::set_autostart,
             commands::open_local_output,
             commands::download_app_update,
             commands::cancel_app_update_download,
@@ -953,6 +992,13 @@ pub fn run() {
             commands::transcripts::list_transcript_files,
             commands::transcripts::read_transcript_preview,
             commands::transcripts::search_transcripts,
+            commands::watch::get_watch_snapshot,
+            commands::watch::subscribe_watch_events,
+            commands::watch::add_watch,
+            commands::watch::update_watch,
+            commands::watch::remove_watch,
+            commands::watch::check_watches,
+            commands::watch::handle_watch_videos,
         ])
         .build(tauri::generate_context!())
         .expect("error while building RPM's Media Tool");
@@ -2677,6 +2723,106 @@ mod tests {
         let notifs = sink.notifications.lock().expect("lock");
         assert_eq!(notifs.len(), 1);
         assert_eq!(notifs[0].1, "İndirme tamamlandı: Notify Video");
+    }
+
+    #[test]
+    fn tauri_ipc_router_executes_all_watch_commands() {
+        use crate::watch::{Watch, WatchCheckSummary, WatchSnapshot, WatchVideoResult};
+        use serde_json::json;
+
+        let work = tempdir().unwrap();
+        let list = work.path().join("list.txt");
+        let line = |id: &str| {
+            json!({"id": id, "title": id, "url": format!("https://example.org/{id}")}).to_string()
+        };
+        fs::write(&list, line("old")).unwrap();
+        let log = work.path().join("calls.log");
+        let unused = Path::new("unused");
+        let stub = crate::process::fixtures::media_stub(
+            work.path(),
+            "watch",
+            &[&list, unused, unused, unused, &log],
+        );
+        let state = AppState::initialize(work.path().join("data"), None).unwrap();
+        let mut settings = state.get_settings().unwrap();
+        settings
+            .custom_tool_paths
+            .insert(ToolKind::YtDlp, stub.to_string_lossy().into_owned());
+        state.save_settings(settings).unwrap();
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                commands::watch::get_watch_snapshot,
+                commands::watch::subscribe_watch_events,
+                commands::watch::add_watch,
+                commands::watch::update_watch,
+                commands::watch::remove_watch,
+                commands::watch::check_watches,
+                commands::watch::handle_watch_videos,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let invoke = |cmd: &str, body: serde_json::Value| {
+            tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "http://tauri.localhost".parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+            .unwrap()
+        };
+
+        let config = json!({"target": "both", "action": "notify"});
+        let watch: Watch = invoke(
+            "add_watch",
+            json!({"request": {"url": "https://example.org/list", "tab": null, "config": config}}),
+        )
+        .deserialize()
+        .unwrap();
+        let first: WatchSnapshot = invoke(
+            "subscribe_watch_events",
+            json!({"onEvent": "__CHANNEL__:9"}),
+        )
+        .deserialize()
+        .unwrap();
+        assert_eq!(first.watches, std::slice::from_ref(&watch));
+        fs::write(&list, [line("old"), line("new")].join("\n")).unwrap();
+        let summary: WatchCheckSummary = invoke("check_watches", json!({"id": watch.id}))
+            .deserialize()
+            .unwrap();
+        assert_eq!((summary.checked, summary.new_count), (1, 1));
+        let snapshot: WatchSnapshot = invoke("get_watch_snapshot", json!({}))
+            .deserialize()
+            .unwrap();
+        assert_eq!(snapshot.videos[0].video_id, "new");
+        let result: WatchVideoResult = invoke(
+            "handle_watch_videos",
+            json!({"videos": [{"watch_id": watch.id, "video_id": "new"}], "action": "dismiss"}),
+        )
+        .deserialize()
+        .unwrap();
+        assert_eq!(result, WatchVideoResult::default());
+        invoke(
+            "update_watch",
+            json!({"id": watch.id, "config": config, "enabled": false}),
+        );
+        let snapshot: WatchSnapshot = invoke("get_watch_snapshot", json!({}))
+            .deserialize()
+            .unwrap();
+        assert!(snapshot.videos.is_empty() && !snapshot.watches[0].enabled);
+        let removed: bool = invoke("remove_watch", json!({"id": watch.id}))
+            .deserialize()
+            .unwrap();
+        assert!(removed);
     }
 
     #[test]

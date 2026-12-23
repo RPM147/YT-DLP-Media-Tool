@@ -26,6 +26,7 @@ import {
   toolsStore,
   transcriptsStore,
   uiStore,
+  watchesStore,
 } from "../stores";
 import CommandPalette from "./CommandPalette.svelte";
 import ClipboardBanner from "./ClipboardBanner.svelte";
@@ -47,6 +48,7 @@ function resetAll() {
   downloadsStore.reset();
   queueStore.reset();
   transcriptsStore.reset();
+  watchesStore.reset();
   historyStore.reset();
   toolsStore.reset();
   studioStore.reset();
@@ -1416,7 +1418,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     unmount(comp);
   });
 
-  it("App shell bootstraps, navigates across all 8 pages, and switches EN <-> TR live", async () => {
+  it("App shell bootstraps, navigates across all pages, and switches EN <-> TR live", async () => {
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const defaults = createDefaultSettings();
     defaults.cookie_source = { kind: "browser", browser: "edge", profile: "Work" };
@@ -1457,6 +1459,8 @@ describe("Svelte 5 component rendering and user interactions", () => {
               items: [],
               schedule: { active: false },
             } as T;
+          case "subscribe_watch_events":
+            return { watches: [], videos: [] } as T;
           case "subscribe_transcript_events":
           case "get_transcript_queue_snapshot":
             return {
@@ -1502,6 +1506,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
       ["Queue", "Download Queue"],
       ["Search", "YouTube Search"],
       ["Transcripts", "Transcript Archiver"],
+      ["Following", "Following"],
       ["Studio", "FFmpeg Studio"],
       ["Player", "Media Player"],
       ["History", "Download History"],

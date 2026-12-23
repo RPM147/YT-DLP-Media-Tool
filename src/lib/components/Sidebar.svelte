@@ -10,6 +10,7 @@
     toolsStore,
     transcriptsStore,
     uiStore,
+    watchesStore,
     type PageId,
   } from "../stores";
   import Icon, { type IconName } from "./Icon.svelte";
@@ -25,6 +26,7 @@
     { id: "queue", labelKey: "nav.queue", icon: "queue" },
     { id: "search", labelKey: "nav.search", icon: "search" },
     { id: "transcripts", labelKey: "nav.transcripts", icon: "transcripts" },
+    { id: "watch", labelKey: "nav.watch", icon: "bell" },
     { id: "studio", labelKey: "nav.studio", icon: "scissors" },
     { id: "player", labelKey: "nav.player", icon: "play" },
     { id: "history", labelKey: "nav.history", icon: "history" },
@@ -53,6 +55,9 @@
       if (transcriptsStore.pendingQueueCount > 0) {
         return { text: String(transcriptsStore.pendingQueueCount), active: false, tone: "accent" };
       }
+    }
+    if (page === "watch" && watchesStore.newCount > 0) {
+      return { text: String(watchesStore.newCount), active: false, tone: "accent" };
     }
     if (page === "logs" && logsStore.errorCount > 0) {
       return { text: String(logsStore.errorCount), active: false, tone: "red" };

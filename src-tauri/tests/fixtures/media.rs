@@ -252,6 +252,39 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
             }
             fail("ffmpeg exited with code 4294967158")
         }
+        // files: list entries (one JSON per line), completed download, subtitle, video info, call log
+        "watch" => {
+            let mut log = fs::OpenOptions::new().append(true).create(true).open(files[4])?;
+            writeln!(log, "{}", args.join(" "))?;
+            if let Some(items) = args.windows(2).find(|a| a[0] == "--playlist-items") {
+                let Ok(entries) = fs::read_to_string(files[0]) else {
+                    fail("Unable to download webpage: HTTP Error 500");
+                };
+                if entries == "slow" {
+                    thread::sleep(super::SLEEP);
+                }
+                let limit = items[1].strip_prefix("1:").unwrap().parse().unwrap();
+                let entries: Vec<_> = entries.lines().take(limit).collect();
+                println!(r#"{{"title":"Demo - Videos","entries":[{}]}}"#, entries.join(","));
+                return Ok(());
+            }
+            if has("--write-subs") || has("--write-auto-subs") {
+                let output = args.windows(2).find(|pair| pair[0] == "-o").unwrap();
+                fs::copy(files[2], Path::new(&output[1]).with_file_name("new1.en.vtt"))?;
+                return Ok(());
+            }
+            print_file(files[if has("--dump-single-json") { 3 } else { 1 }])
+        }
+        "flaky" => {
+            if url.contains("flaky") {
+                let calls = fs::read_to_string(files[1]).unwrap_or_default() + "x";
+                fs::write(files[1], &calls)?;
+                if url.contains("always") || calls.len() < 3 {
+                    fail("unable to download video data: HTTP Error 503: Service Unavailable");
+                }
+            }
+            print_file(files[0])
+        }
         "private" => {
             writeln!(
                 fs::OpenOptions::new()

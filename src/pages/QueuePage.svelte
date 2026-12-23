@@ -11,7 +11,10 @@
     uiStore,
   } from "../lib/stores";
   import { downloadWarnings } from "../lib/utils/downloadWarnings";
-  import { formatBytes, formatCountdown, formatSpeed } from "../lib/utils/format";
+  import { formatBytes, formatClock, formatCountdown, formatSpeed } from "../lib/utils/format";
+
+  /** Same limit as `queue/retry.rs`. */
+  const MAX_AUTO_RETRIES = 3;
 
   let quickUrl = $state<string>("");
   let updatingAction = $state(false);
@@ -676,6 +679,17 @@
 
           {#if item.status === "done" && (item.failed_count || item.existing_file_count)}
             <div class="text-xs" style="color: var(--yellow);">{downloadWarnings(item)}</div>
+          {/if}
+          {#if item.retry_at && item.status === "queued" && queueStore.summary.running}
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs" style="color: var(--yellow);">
+              <span class="flex items-center gap-1.5">
+                <Icon name="refresh" size={13} />
+                {t("queue.retryAt", { time: formatClock(item.retry_at), attempt: item.retry_count ?? 1, total: MAX_AUTO_RETRIES })}
+              </span>
+              <button type="button" class="btn-secondary px-2.5 py-1 text-xs" onclick={() => void queueStore.retryItem(item.id)}>
+                {t("queue.retryNow")}
+              </button>
+            </div>
           {/if}
           {#if item.error_msg}
             <ErrorNotice

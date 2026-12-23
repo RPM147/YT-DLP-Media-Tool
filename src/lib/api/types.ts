@@ -282,6 +282,9 @@ export interface AppSettings extends AdvancedDownloadOptions {
   minimize_to_tray: boolean;
   notify_on_complete: boolean;
   check_ytdlp_updates: boolean;
+  check_app_updates: boolean;
+  auto_retry_downloads: boolean;
+  watch_interval_hours: number;
   cookie_source: CookieSource;
   custom_tool_paths: Partial<Record<ToolKind, string>>;
 }
@@ -494,6 +497,10 @@ export interface QueueItem {
   progress_pct: number;
   failed_count?: number;
   existing_file_count?: number;
+  /** Automatic retries used so far. */
+  retry_count?: number;
+  /** Unix milliseconds of the next automatic attempt. */
+  retry_at?: number | null;
   error_msg?: string | null;
   sort_order: number;
   created_at: string;
@@ -605,6 +612,14 @@ export type QueueEvent =
       overall_progress_pct: number;
     }
   | {
+      event: "item_retry_scheduled";
+      item_id: string;
+      retry_count: number;
+      retry_at: number;
+      error_msg: string;
+      overall_progress_pct: number;
+    }
+  | {
       event: "item_progress";
       item_id: string;
       percent: number;
@@ -640,6 +655,75 @@ export type QueueEvent =
       event: "schedule_triggered";
       schedule_id: string;
     };
+
+export type WatchTab = "videos" | "shorts" | "streams";
+export type WatchTarget = "video" | "transcript" | "both";
+export type WatchAction = "notify" | "queue" | "download";
+
+export interface WatchConfig {
+  target: WatchTarget;
+  action: WatchAction;
+  options: DownloadOptions;
+  transcript: TranscriptRequest;
+}
+
+/** A followed channel or playlist. */
+export interface Watch {
+  id: string;
+  url: string;
+  title: string;
+  config: WatchConfig;
+  enabled: boolean;
+  created_at: string;
+  /** Unix milliseconds. */
+  last_checked_at?: number | null;
+  last_error?: string | null;
+  new_count: number;
+}
+
+export interface WatchVideo {
+  watch_id: string;
+  video_id: string;
+  title: string;
+  url: string;
+  duration?: number | null;
+  /** Unix milliseconds. */
+  first_seen_at: number;
+  wants_video: boolean;
+  wants_transcript: boolean;
+}
+
+export interface WatchSnapshot {
+  watches: Watch[];
+  /** Newest first, limited to the first 500. */
+  videos: WatchVideo[];
+  checking_id?: string | null;
+}
+
+export interface WatchAddRequest {
+  url: string;
+  tab: WatchTab | null;
+  config: WatchConfig;
+}
+
+export interface WatchCheckSummary {
+  checked: number;
+  new_count: number;
+  failed: number;
+}
+
+export interface WatchVideoRef {
+  watch_id: string;
+  video_id: string;
+}
+
+export type WatchVideoAction = "download" | "transcript" | "dismiss";
+
+export interface WatchVideoResult {
+  added: number;
+  /** The queue holds items that the user has not started, so it was left alone. */
+  waiting: boolean;
+}
 
 export type PreviewStreamKind = "progressive" | "hls" | "audio_only";
 
@@ -1041,6 +1125,9 @@ export function createDefaultSettings(): AppSettings {
     minimize_to_tray: false,
     notify_on_complete: true,
     check_ytdlp_updates: true,
+    check_app_updates: true,
+    auto_retry_downloads: true,
+    watch_interval_hours: 6,
     cookie_source: { kind: "none" },
     custom_tool_paths: {},
   };

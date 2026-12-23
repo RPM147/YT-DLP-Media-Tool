@@ -2,6 +2,7 @@ pub mod player;
 pub mod queue;
 pub mod studio;
 pub mod transcripts;
+pub mod watch;
 pub mod ytdlp;
 
 pub use player::{launch_ffplay, resolve_player_preview};
@@ -26,6 +27,10 @@ pub use transcripts::{
     remove_transcript_queue_item, reorder_transcript_queue, retry_failed_transcript_queue_items,
     retry_transcript_queue_item, run_transcript, search_transcripts, start_transcript_queue,
     stop_transcript_queue, subscribe_transcript_events,
+};
+pub use watch::{
+    add_watch, check_watches, get_watch_snapshot, handle_watch_videos, remove_watch,
+    subscribe_watch_events, update_watch,
 };
 pub use ytdlp::{
     cancel_download, detect_browser_profiles, download_media, get_info, get_playlist_entries,
@@ -101,6 +106,27 @@ pub async fn open_local_output(path: String) -> AppResult<()> {
 #[tauri::command]
 pub fn get_app_info() -> AppInfo {
     build_app_info()
+}
+
+/// Reads the startup entry itself, so a change made in Task Manager is seen too.
+#[tauri::command]
+pub fn get_autostart(app: tauri::AppHandle) -> AppResult<bool> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|err| crate::error::AppError::Io(std::io::Error::other(err)))
+}
+
+#[tauri::command]
+pub fn set_autostart(enabled: bool, app: tauri::AppHandle) -> AppResult<()> {
+    use tauri_plugin_autostart::ManagerExt;
+    let entry = app.autolaunch();
+    let result = if enabled {
+        entry.enable()
+    } else {
+        entry.disable()
+    };
+    result.map_err(|err| crate::error::AppError::Io(std::io::Error::other(err)))
 }
 
 #[tauri::command]

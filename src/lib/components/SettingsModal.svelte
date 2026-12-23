@@ -17,7 +17,9 @@
     VIDEO_QUALITIES,
     copyToClipboard,
     clearDownloadArchive,
+    getAutostart,
     getDownloadArchiveStatus,
+    setAutostart,
     isTauriRuntime,
     parseAppError,
     createDefaultSettings,
@@ -33,6 +35,7 @@
     applyThemeToDocument,
     clipboardStore,
     downloadsStore,
+    logsStore,
     queueStore,
     studioStore,
     settingsStore,
@@ -60,6 +63,27 @@
     !== (settingsStore.data.download_archive_path ?? null));
   let clearDisabled = $derived(pathChanged || !archive?.exists || clearing || settingsStore.saving
     || downloadsStore.isActive || queueStore.summary.downloading > 0);
+
+  /** Kept by Windows, not in the settings file. Null until it has been read. */
+  let savedAutostart = $state<boolean | null>(null);
+  let autostart = $state(false);
+
+  let autostartRead: symbol | null = null;
+
+  // Read once each time the window opens, so that switching tabs keeps an unsaved change.
+  $effect(() => {
+    if (!open) {
+      autostartRead = null;
+      savedAutostart = null;
+    } else if (activeTab === "general" && !autostartRead && isTauriRuntime()) {
+      const read = (autostartRead = Symbol());
+      void getAutostart().then((enabled) => {
+        if (read === autostartRead) savedAutostart = autostart = enabled;
+      }).catch((err) => {
+        logsStore.append("app", "warn", `Startup entry could not be read: ${parseAppError(err).message}`);
+      });
+    }
+  });
 
   let confirmingInstall = $state(false);
   let activeWork = $derived(studioStore.isActive || downloadsStore.isActive || queueStore.summary.downloading > 0 ||
@@ -309,6 +333,15 @@
       toastStore.warning(t("options.selectCategory"));
       return;
     }
+    if (savedAutostart !== null && autostart !== savedAutostart) {
+      try {
+        await setAutostart(autostart);
+        savedAutostart = autostart;
+      } catch (err) {
+        toastStore.error(t("settings.autostartFailed", { error: parseAppError(err).message }));
+        return;
+      }
+    }
     const saved = await settingsStore.save(draft);
     if (saved) {
       applyDefaults(saved);
@@ -328,6 +361,7 @@
       download_path: draft.download_path || defaults.download_path,
       transcript_output_path: draft.transcript_output_path || defaults.transcript_output_path,
     };
+    autostart = false;
     previewVisuals();
   }
 
@@ -620,6 +654,15 @@
               </label>
 
               <label class="flex cursor-pointer items-start gap-3">
+                <input type="checkbox" bind:checked={autostart} disabled={savedAutostart === null}
+                  class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+                <span>
+                  <span class="block text-xs font-semibold">{t("settings.autostart")}</span>
+                  <span class="block text-[11px]" style="color: var(--text-muted)">{t("settings.autostartDesc")}</span>
+                </span>
+              </label>
+
+              <label class="flex cursor-pointer items-start gap-3">
                 <input
                   type="checkbox"
                   bind:checked={draft.notify_on_complete}
@@ -641,6 +684,15 @@
                 <span>
                   <span class="block text-xs font-semibold">{t("settings.preventSleep")}</span>
                   <span class="text-[11px]" style="color: var(--text-muted)">{t("settings.preventSleepDesc")}</span>
+                </span>
+              </label>
+
+              <label class="flex cursor-pointer items-start gap-3">
+                <input type="checkbox" bind:checked={draft.auto_retry_downloads}
+                  class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+                <span>
+                  <span class="block text-xs font-semibold">{t("settings.autoRetry")}</span>
+                  <span class="block text-[11px]" style="color: var(--text-muted)">{t("settings.autoRetryDesc")}</span>
                 </span>
               </label>
             </div>
@@ -1137,6 +1189,15 @@
                 </button>
               </div>
             </div>
+
+            <label class="flex cursor-pointer items-start gap-3 text-xs">
+              <input type="checkbox" bind:checked={draft.check_app_updates}
+                class="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+              <span>
+                <span class="block font-semibold">{t("settings.checkAppUpdates")}</span>
+                <span class="block text-[11px]" style="color: var(--text-muted);">{t("settings.checkYtdlpUpdatesDesc")}</span>
+              </span>
+            </label>
 
             <label class="flex cursor-pointer items-start gap-3 text-xs">
               <input type="checkbox" bind:checked={draft.check_ytdlp_updates}

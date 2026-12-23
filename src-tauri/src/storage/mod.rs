@@ -1,4 +1,5 @@
 pub mod db;
+pub mod watches;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -422,6 +423,10 @@ pub fn clear_download_archive(path: &Path) -> AppResult<usize> {
     Ok(status.entry_count)
 }
 
+/// Offered intervals between checks of followed channels and playlists.
+const WATCH_INTERVAL_HOURS: [u32; 5] = [1, 3, 6, 12, 24];
+const DEFAULT_WATCH_INTERVAL_HOURS: u32 = 6;
+
 /// Persistent user configuration (`%APPDATA%/RPMsMediaTool/settings.json`).
 /// Fully backward-compatible with legacy `~/.mediafetch_settings.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -487,6 +492,10 @@ pub struct AppSettings {
     pub minimize_to_tray: bool,
     pub notify_on_complete: bool,
     pub check_ytdlp_updates: bool,
+    pub check_app_updates: bool,
+    pub auto_retry_downloads: bool,
+    /// Hours between checks of followed channels and playlists.
+    pub watch_interval_hours: u32,
     pub custom_tool_paths: BTreeMap<ToolKind, String>,
 }
 
@@ -542,6 +551,9 @@ impl Default for AppSettings {
             minimize_to_tray: false,
             notify_on_complete: true,
             check_ytdlp_updates: true,
+            check_app_updates: true,
+            auto_retry_downloads: true,
+            watch_interval_hours: DEFAULT_WATCH_INTERVAL_HOURS,
             custom_tool_paths: BTreeMap::new(),
         }
     }
@@ -621,6 +633,9 @@ impl AppSettings {
         self.max_history = self.max_history.clamp(1, 10_000);
         self.concurrent_fragments = self.concurrent_fragments.clamp(1, 32);
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 4);
+        if !WATCH_INTERVAL_HOURS.contains(&self.watch_interval_hours) {
+            self.watch_interval_hours = DEFAULT_WATCH_INTERVAL_HOURS;
+        }
         self.transcript_retries = self.transcript_retries.clamp(0, 20);
         self.transcript_progress_interval = self.transcript_progress_interval.clamp(1, 1_000);
 
@@ -731,6 +746,10 @@ pub struct PortableSettings {
     pub minimize_to_tray: bool,
     pub notify_on_complete: bool,
     pub check_ytdlp_updates: bool,
+    pub check_app_updates: bool,
+    pub auto_retry_downloads: bool,
+    /// Hours between checks of followed channels and playlists.
+    pub watch_interval_hours: u32,
 }
 
 impl Default for PortableSettings {
@@ -783,6 +802,9 @@ impl From<AppSettings> for PortableSettings {
             minimize_to_tray: settings.minimize_to_tray,
             notify_on_complete: settings.notify_on_complete,
             check_ytdlp_updates: settings.check_ytdlp_updates,
+            check_app_updates: settings.check_app_updates,
+            auto_retry_downloads: settings.auto_retry_downloads,
+            watch_interval_hours: settings.watch_interval_hours,
         }
     }
 }
@@ -831,6 +853,9 @@ impl From<PortableSettings> for AppSettings {
             minimize_to_tray: portable.minimize_to_tray,
             notify_on_complete: portable.notify_on_complete,
             check_ytdlp_updates: portable.check_ytdlp_updates,
+            check_app_updates: portable.check_app_updates,
+            auto_retry_downloads: portable.auto_retry_downloads,
+            watch_interval_hours: portable.watch_interval_hours,
             ..Self::default()
         }
     }
@@ -1385,6 +1410,44 @@ mod tests {
             restore(),
             "a backup from an older version keeps the default"
         );
+    }
+
+    #[test]
+    fn background_settings_have_safe_defaults_and_survive_backups() {
+        let mut old = serde_json::to_value(AppSettings::default()).unwrap();
+        for key in [
+            "check_app_updates",
+            "auto_retry_downloads",
+            "watch_interval_hours",
+        ] {
+            old.as_object_mut().unwrap().remove(key).unwrap();
+        }
+        let loaded: AppSettings = serde_json::from_value(old).unwrap();
+        assert!(loaded.check_app_updates && loaded.auto_retry_downloads);
+        assert_eq!(loaded.watch_interval_hours, 6);
+
+        let mut changed = AppSettings {
+            check_app_updates: false,
+            auto_retry_downloads: false,
+            watch_interval_hours: 24,
+            ..Default::default()
+        };
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("backup.json");
+        export_settings_bundle_to_path(&path, &changed).unwrap();
+        let restored = import_settings_bundle_from_path(
+            &path,
+            &AppSettings::default(),
+            SettingsImportMode::Replace,
+        )
+        .unwrap()
+        .settings;
+        assert!(!restored.check_app_updates && !restored.auto_retry_downloads);
+        assert_eq!(restored.watch_interval_hours, 24);
+
+        changed.watch_interval_hours = 0;
+        changed.sanitize();
+        assert_eq!(changed.watch_interval_hours, 6);
     }
 
     #[test]

@@ -16,6 +16,8 @@ pub const TRAY_ID: &str = "main-tray";
 pub const MENU_TOGGLE_VISIBILITY: &str = "tray_toggle_visibility";
 pub const MENU_TOGGLE_QUEUE: &str = "tray_toggle_queue";
 pub const MENU_QUIT: &str = "tray_quit";
+/// Passed by the Windows startup entry, so that the app opens in the tray.
+pub const HIDDEN_START_ARG: &str = "--hidden";
 
 /// Platform-neutral representation of Windows/desktop taskbar progress state.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,6 +109,13 @@ impl TrayLabels {
             },
         }
     }
+}
+
+/// Whether the command line asks the app to stay in the tray.
+pub fn is_hidden_start(args: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    args.into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref() == HIDDEN_START_ARG)
 }
 
 /// Pure policy function for `WindowEvent::CloseRequested`.
@@ -284,6 +293,30 @@ pub fn format_transcript_completion_notification(
         (AppLanguage::Tr, Some(err)) => format!("Transkript arşivleme başarısız: {err}"),
     };
     (title, body)
+}
+
+/// Names the first few new videos of followed channels and playlists.
+pub fn format_new_videos_notification(
+    language: AppLanguage,
+    titles: &[String],
+) -> (String, String) {
+    const SHOWN: usize = 3;
+    let count = titles.len();
+    let heading = match language {
+        AppLanguage::En if count == 1 => "1 new video".to_string(),
+        AppLanguage::En => format!("{count} new videos"),
+        AppLanguage::Tr => format!("{count} yeni video"),
+    };
+    let mut body = titles
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if count > SHOWN {
+        body.push_str("\n…");
+    }
+    (heading, body)
 }
 
 /// Formats localized desktop notification text when a transcript queue run completes.
@@ -658,6 +691,14 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_startup_argument_keeps_the_window_hidden() {
+        assert!(is_hidden_start(["app.exe", "--hidden"]));
+        assert!(!is_hidden_start(["app.exe"]));
+        assert!(!is_hidden_start(["--hidden"]));
+        assert!(!is_hidden_start(["app.exe", "--hidden-x"]));
+    }
 
     #[test]
     fn close_policy_respects_minimize_to_tray_and_explicit_quit() {

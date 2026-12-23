@@ -4,6 +4,13 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Follow channels and playlists on the new **Following** page. The app looks for new videos every 6 hours while it is open, also from the system tray, and shows a Windows notification. For each one you choose whether it only tells you, adds new videos to the queue or downloads them, and whether to get the video, the transcript or both.
+- Downloads that fail because of a connection problem, a server error or "too many requests" are retried automatically, up to 3 times with growing waits. The rest of the queue carries on meanwhile. Turn this off in **Settings → General**.
+- The app now tells you when a new version of itself is out. It asks GitHub once a day while open and installs nothing on its own. Turn this off in **Settings → Tools & Updates**.
+- **Settings → General → Start with Windows** opens the app in the system tray when you sign in. It is off by default.
+
 ## [3.5.2] - 2026-12-23
 
 ### Added

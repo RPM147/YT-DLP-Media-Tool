@@ -1,4 +1,5 @@
 pub mod batch;
+mod retry;
 pub mod scheduler;
 
 use std::collections::{HashMap, HashSet};
@@ -80,6 +81,11 @@ pub struct QueueItem {
     pub failed_count: usize,
     #[serde(default)]
     pub existing_file_count: usize,
+    #[serde(default)]
+    pub retry_count: u32,
+    /// Unix milliseconds of the next automatic attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_msg: Option<String>,
     pub sort_order: i64,
@@ -221,6 +227,14 @@ pub enum QueueEvent {
         error_msg: Option<String>,
         overall_progress_pct: f64,
     },
+    /// A temporary failure put the item back in the queue until `retry_at`.
+    ItemRetryScheduled {
+        item_id: String,
+        retry_count: u32,
+        retry_at: i64,
+        error_msg: String,
+        overall_progress_pct: f64,
+    },
     ItemProgress {
         item_id: String,
         percent: f64,
@@ -348,6 +362,8 @@ pub struct QueueManager {
     post_queue: Mutex<PostQueueState>,
     countdown_seconds: u64,
     countdown_tick: Duration,
+    /// Length of one second of retry delay, shortened by tests.
+    retry_second: Duration,
     batch_lock: Mutex<()>,
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
@@ -389,6 +405,7 @@ impl QueueManager {
             post_queue: Mutex::default(),
             countdown_seconds: 30,
             countdown_tick: Duration::from_secs(1),
+            retry_second: Duration::from_secs(1),
             batch_lock: Mutex::new(()),
             active_downloads,
             os_sink,
@@ -927,6 +944,8 @@ impl QueueManager {
         }
 
         if deleted {
+            // The dispatcher may be sleeping until this item's next attempt.
+            self.work_notify.notify_one();
             self.emit(QueueEvent::ItemRemoved {
                 item_id: trimmed.to_string(),
             });
@@ -1104,6 +1123,8 @@ impl QueueManager {
         // Atomically transition from `queued` -> `cancelled` so we never overwrite an item
         // that the dispatcher concurrently claimed as `downloading`.
         if self.db.cancel_queued_item_if_queued(trimmed)? {
+            // The dispatcher may be sleeping until this item's next attempt.
+            self.work_notify.notify_one();
             let (maybe_overall, taskbar_update) = if let Ok(mut state) = self.runtime.lock() {
                 state.run_progress.remove(trimmed);
                 if state.running {
@@ -1187,6 +1208,7 @@ impl QueueManager {
             self.wait_until_idle().await;
         }
 
+        self.db.clear_queue_retry_waits()?;
         let all_items = self.db.list_queue_items()?;
         let queued_items: Vec<&QueueItemRecord> = all_items
             .iter()
@@ -1434,8 +1456,7 @@ impl QueueManager {
             // Reap any workers that already finished without blocking.
             while workers.try_join_next().is_some() {}
 
-            let has_queued = self.db.has_queued_items().unwrap_or(false);
-            if !has_queued {
+            let Some(ready_at) = self.db.next_queued_ready_at().unwrap_or(None) else {
                 if workers.is_empty() {
                     // Mark `accepting_work = false` BEFORE the final DB check so any concurrent
                     // `add_item`/`retry_item` either lands before our check (and we keep running)
@@ -1457,6 +1478,21 @@ impl QueueManager {
                     _ = workers.join_next() => continue,
                     _ = self.work_notify.notified() => continue,
                 }
+            };
+
+            let wait_ms = ready_at.saturating_sub(chrono::Utc::now().timestamp_millis());
+            if let Some(wait) = u64::try_from(wait_ms).ok().filter(|&ms| ms > 0) {
+                // Only items waiting for a retry are left. Look again at least once a minute, since
+                // the timer does not follow clock changes or time spent asleep.
+                let wait = Duration::from_millis(wait).min(Duration::from_secs(60));
+                tokio::select! {
+                    biased;
+                    _ = run_cancel.cancelled() => break,
+                    Some(_) = workers.join_next() => {}
+                    _ = self.work_notify.notified() => {}
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                continue;
             }
 
             let permit = tokio::select! {
@@ -1938,9 +1974,58 @@ impl QueueManager {
                 }
             }
             Err(err) => {
-                self.finalize_worker_error(&item_id, final_pct, err);
+                let may_retry = settings.auto_retry_downloads
+                    && !was_explicitly_cancelled
+                    && !run_cancel.is_cancelled();
+                if !may_retry || !self.schedule_retry(&record, &err) {
+                    self.finalize_worker_error(&item_id, final_pct, err);
+                }
             }
         }
+    }
+
+    /// Puts an item with a temporary failure back in the queue. Returns `false` when the
+    /// failure is final.
+    fn schedule_retry(&self, record: &QueueItemRecord, err: &AppError) -> bool {
+        let Some(seconds) = retry::delay_seconds(err, record.retry_count) else {
+            return false;
+        };
+        let retry_count = record.retry_count + 1;
+        let delay = self.retry_second.saturating_mul(seconds);
+        let retry_at = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+        let error_msg = err.to_string();
+        if !self
+            .db
+            .schedule_queue_item_retry(&record.id, retry_count, retry_at, &error_msg)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+
+        let (overall, bar_update, cancel_requested) = {
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            state.run_progress.insert(record.id.clone(), 0.0);
+            let overall = state.overall_run_progress();
+            let bar =
+                compute_taskbar_progress(state.running, overall, state.run_progress.len(), false);
+            // A cancel that arrived while the row still said `downloading`.
+            let cancel_requested = state.pending_cancellations.remove(&record.id);
+            (overall, state.take_taskbar_update(bar), cancel_requested)
+        };
+        self.apply_taskbar_update(bar_update);
+        self.emit(QueueEvent::ItemRetryScheduled {
+            item_id: record.id.clone(),
+            retry_count,
+            retry_at,
+            error_msg,
+            overall_progress_pct: overall,
+        });
+        if cancel_requested {
+            let _ = self.cancel_item(&record.id);
+        }
+        true
     }
 
     fn finalize_worker_error(&self, item_id: &str, final_pct: f64, err: AppError) {
@@ -2249,6 +2334,8 @@ fn hydrate_queue_item(record: QueueItemRecord) -> QueueItem {
         progress_pct: record.progress_pct,
         failed_count: record.failed_count,
         existing_file_count: record.existing_file_count,
+        retry_count: record.retry_count,
+        retry_at: record.retry_at,
         error_msg: record.error_msg,
         sort_order: record.sort_order,
         created_at: record.created_at,
@@ -3521,5 +3608,164 @@ mod tests {
             sink.taskbar_updates.lock().expect("bars").last().copied(),
             Some(TaskbarProgressUpdate::none())
         );
+    }
+
+    fn flaky_queue(work: &Path) -> (Arc<QueueManager>, Arc<RecordingOsSink>, PathBuf) {
+        let done = work.join("done.txt");
+        fs::write(
+            &done,
+            "RPM_DONE:{\"title\":\"ok\",\"filepath\":\"a.mp4\"}\n",
+        )
+        .unwrap();
+        let calls = work.join("calls.txt");
+        let stub = crate::process::fixtures::media_stub(work, "flaky", &[&done, &calls]);
+        let (queue, sink, _) = create_test_queue(
+            Database::open_in_memory().unwrap(),
+            work,
+            &stub,
+            1,
+            true,
+            AppLanguage::En,
+        );
+        (queue, sink, calls)
+    }
+
+    fn add_url(queue: &QueueManager, name: &str) -> String {
+        queue
+            .add_item(QueueAddRequest {
+                url: format!("https://example.org/{name}"),
+                title: None,
+                options: None,
+            })
+            .unwrap()
+            .id
+    }
+
+    async fn wait_for_retry(events: &mut broadcast::Receiver<QueueEvent>) -> (u32, i64) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let QueueEvent::ItemRetryScheduled {
+                    retry_count,
+                    retry_at,
+                    ..
+                } = events.recv().await.unwrap()
+                {
+                    return (retry_count, retry_at);
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn finish(queue: &QueueManager) {
+        tokio::time::timeout(Duration::from_secs(10), queue.wait_until_idle())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn temporary_failures_retry_without_holding_up_other_items() {
+        let work = tempdir().unwrap();
+        let (mut queue, sink, calls) = flaky_queue(work.path());
+        // 30 and 120 "seconds" become 0.6 and 2.4 real ones.
+        Arc::get_mut(&mut queue).unwrap().retry_second = Duration::from_millis(20);
+        let flaky = add_url(&queue, "flaky");
+        let steady = add_url(&queue, "steady");
+        queue
+            .set_post_queue_action(PostQueueAction::OpenFolder)
+            .unwrap();
+        let mut events = queue.subscribe_broadcast();
+        queue.start().await.unwrap();
+
+        assert_eq!(wait_for_retry(&mut events).await.0, 1);
+        let waiting = queue.db.get_queue_item(&flaky).unwrap().unwrap();
+        assert_eq!(waiting.status, "queued");
+        assert!(waiting.error_msg.unwrap().contains("HTTP Error 503"));
+
+        assert_eq!(wait_for_retry(&mut events).await.0, 2);
+        let item = queue.db.get_queue_item(&steady).unwrap().unwrap();
+        assert_eq!(item.status, "done", "the next item ran during the wait");
+        assert!(queue.is_running());
+        assert!(sink.folders.lock().unwrap().is_empty());
+        assert!(sink.notifications.lock().unwrap().is_empty());
+
+        finish(&queue).await;
+        let item = queue.db.get_queue_item(&flaky).unwrap().unwrap();
+        assert_eq!((item.status.as_str(), item.retry_count), ("done", 0));
+        assert_eq!((item.retry_at, item.error_msg), (None, None));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "xxx");
+        assert_eq!(sink.folders.lock().unwrap().len(), 1);
+        let notes = sink.notifications.lock().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].1.contains('2'), "{}", notes[0].1);
+    }
+
+    #[tokio::test]
+    async fn retries_end_in_an_error_or_are_skipped_when_disabled() {
+        let work = tempdir().unwrap();
+        let (mut queue, _, calls) = flaky_queue(work.path());
+        Arc::get_mut(&mut queue).unwrap().retry_second = Duration::from_millis(1);
+        let id = add_url(&queue, "always-flaky");
+        queue.start().await.unwrap();
+        finish(&queue).await;
+        let item = queue.db.get_queue_item(&id).unwrap().unwrap();
+        assert_eq!((item.status.as_str(), item.retry_count), ("error", 0));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "xxxx");
+
+        queue.settings.write().unwrap().auto_retry_downloads = false;
+        queue.retry_item(&id).unwrap();
+        queue.start().await.unwrap();
+        finish(&queue).await;
+        let item = queue.db.get_queue_item(&id).unwrap().unwrap();
+        assert_eq!(item.status, "error");
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "xxxxx");
+    }
+
+    #[tokio::test]
+    async fn waiting_items_react_at_once_to_the_user() {
+        let work = tempdir().unwrap();
+        let (queue, _, calls) = flaky_queue(work.path());
+        let mut events = queue.subscribe_broadcast();
+
+        // Stopping leaves the item queued, and starting again does not wait.
+        let id = add_url(&queue, "always-flaky");
+        queue.start().await.unwrap();
+        let (_, retry_at) = wait_for_retry(&mut events).await;
+        assert!(retry_at > chrono::Utc::now().timestamp_millis() + 20_000);
+        queue.stop().await.unwrap();
+        let item = queue.db.get_queue_item(&id).unwrap().unwrap();
+        assert_eq!(item.status, "queued");
+        queue.start().await.unwrap();
+        assert_eq!(wait_for_retry(&mut events).await.0, 1);
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "xx");
+
+        // Retrying by hand skips the wait and starts a new set of attempts.
+        queue.retry_item(&id).unwrap();
+        assert_eq!(wait_for_retry(&mut events).await.0, 1);
+
+        // A new item is picked up during the wait.
+        let steady = add_url(&queue, "steady");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while queue.db.get_queue_item(&steady).unwrap().unwrap().status != "done" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(queue.is_running());
+
+        // Cancelling the last waiting item ends the run.
+        assert!(queue.cancel_item(&id).unwrap());
+        finish(&queue).await;
+        let item = queue.db.get_queue_item(&id).unwrap().unwrap();
+        assert_eq!((item.status.as_str(), item.retry_at), ("cancelled", None));
+
+        // So does removing it.
+        let removed = add_url(&queue, "always-flaky-2");
+        queue.start().await.unwrap();
+        wait_for_retry(&mut events).await;
+        assert!(queue.remove_item(&removed).await.unwrap());
+        finish(&queue).await;
     }
 }

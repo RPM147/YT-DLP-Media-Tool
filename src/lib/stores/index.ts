@@ -18,4 +18,5 @@ export {
 } from "./downloads.svelte";
 export { queueStore, type QueueItemTelemetry } from "./queue.svelte";
 export { transcriptsStore, type TranscriptSubTab } from "./transcripts.svelte";
+export { watchesStore } from "./watches.svelte";
 export { studioStore, type StudioSubTab } from "./studio.svelte";

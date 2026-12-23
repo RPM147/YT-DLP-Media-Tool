@@ -120,6 +120,12 @@ pub struct QueueItemRecord {
     pub failed_count: usize,
     #[serde(default)]
     pub existing_file_count: usize,
+    /// Automatic retries used so far.
+    #[serde(default)]
+    pub retry_count: u32,
+    /// Unix milliseconds before which a queued item must not start.
+    #[serde(default)]
+    pub retry_at: Option<i64>,
     pub error_msg: Option<String>,
     pub sort_order: i64,
     pub created_at: String,
@@ -208,7 +214,7 @@ impl Database {
         Ok(db)
     }
 
-    fn lock_conn(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(super) fn lock_conn(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| AppError::Internal("SQLite connection mutex poisoned".to_string()))
@@ -450,6 +456,8 @@ impl Database {
             progress_pct: 0.0,
             failed_count: 0,
             existing_file_count: 0,
+            retry_count: 0,
+            retry_at: None,
             error_msg: None,
             sort_order,
             created_at: now.clone(),
@@ -489,6 +497,8 @@ impl Database {
             progress_pct: 0.0,
             failed_count: 0,
             existing_file_count: 0,
+            retry_count: 0,
+            retry_at: None,
             error_msg: None,
             sort_order,
             created_at: now.clone(),
@@ -500,7 +510,7 @@ impl Database {
         let conn = self.lock_conn()?;
         let item = conn
             .query_row(
-                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
                  WHERE id = ?1",
                 params![id],
@@ -513,7 +523,7 @@ impl Database {
     pub fn list_queue_items(&self) -> AppResult<Vec<QueueItemRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+            "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
              FROM queue_items
              ORDER BY sort_order ASC, created_at ASC, rowid ASC",
         )?;
@@ -531,17 +541,57 @@ impl Database {
         Ok(exists != 0)
     }
 
+    /// Earliest Unix millisecond at which a queued item may start, or `None` without queued items.
+    pub fn next_queued_ready_at(&self) -> AppResult<Option<i64>> {
+        let conn = self.lock_conn()?;
+        let ready_at = conn
+            .prepare_cached(
+                "SELECT MIN(COALESCE(retry_at, 0)) FROM queue_items WHERE status = 'queued'",
+            )?
+            .query_row([], |row| row.get(0))?;
+        Ok(ready_at)
+    }
+
+    /// Returns a failed download to the queue without letting it start before `retry_at`.
+    /// `false` means that the item was removed in the meantime.
+    pub fn schedule_queue_item_retry(
+        &self,
+        id: &str,
+        retry_count: u32,
+        retry_at: i64,
+        error_msg: &str,
+    ) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute(
+            "UPDATE queue_items
+             SET status = 'queued', progress_pct = 0.0, retry_count = ?2, retry_at = ?3, error_msg = ?4, updated_at = ?5
+             WHERE id = ?1 AND status = 'downloading'",
+            params![id, retry_count, retry_at, error_msg, now_utc_iso()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// A run that the user starts gives every waiting item a fresh set of retries.
+    pub fn clear_queue_retry_waits(&self) -> AppResult<()> {
+        self.lock_conn()?.execute(
+            "UPDATE queue_items SET retry_count = 0, retry_at = NULL, error_msg = NULL
+             WHERE status = 'queued' AND (retry_count > 0 OR retry_at IS NOT NULL)",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub fn claim_next_queued_item(&self) -> AppResult<Option<QueueItemRecord>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next = tx
             .query_row(
-                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
-                 WHERE status = 'queued'
+                 WHERE status = 'queued' AND (retry_at IS NULL OR retry_at <= ?1)
                  ORDER BY sort_order ASC, created_at ASC, rowid ASC
                  LIMIT 1",
-                [],
+                [Utc::now().timestamp_millis()],
                 map_queue_row,
             )
             .optional()?;
@@ -554,7 +604,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE queue_items
-             SET status = 'downloading', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, error_msg = NULL, updated_at = ?2
+             SET status = 'downloading', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![item.id, now],
         )?;
@@ -564,6 +614,7 @@ impl Database {
         item.progress_pct = 0.0;
         item.failed_count = 0;
         item.existing_file_count = 0;
+        item.retry_at = None;
         item.error_msg = None;
         item.updated_at = now;
         Ok(Some(item))
@@ -581,7 +632,7 @@ impl Database {
         let progress_pct = sanitize_progress_pct(progress_pct);
         let changed = conn.execute(
             "UPDATE queue_items
-             SET status = ?2, progress_pct = ?3, error_msg = ?4, updated_at = ?5, failed_count = 0, existing_file_count = 0
+             SET status = ?2, progress_pct = ?3, error_msg = ?4, updated_at = ?5, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL
              WHERE id = ?1",
             params![id, status, progress_pct, error_msg, now],
         )?;
@@ -597,7 +648,7 @@ impl Database {
         let conn = self.lock_conn()?;
         let changed = conn.execute(
             "UPDATE queue_items SET status = 'done', progress_pct = 100.0, error_msg = NULL,
-             failed_count = ?2, existing_file_count = ?3, updated_at = ?4 WHERE id = ?1",
+             failed_count = ?2, existing_file_count = ?3, retry_count = 0, retry_at = NULL, updated_at = ?4 WHERE id = ?1",
             params![
                 id,
                 failed_count as i64,
@@ -629,7 +680,7 @@ impl Database {
         let now = now_utc_iso();
         let changed = conn.execute(
             "UPDATE queue_items
-             SET status = 'cancelled', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, error_msg = NULL, updated_at = ?2
+             SET status = 'cancelled', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
              WHERE id = ?1 AND status = 'queued'",
             params![id, now],
         )?;
@@ -643,7 +694,7 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(
-                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
                  WHERE id = ?1",
                 params![id],
@@ -662,7 +713,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE queue_items
-             SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, error_msg = NULL, updated_at = ?2
+             SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![id, now],
         )?;
@@ -673,6 +724,8 @@ impl Database {
             progress_pct: 0.0,
             failed_count: 0,
             existing_file_count: 0,
+            retry_count: 0,
+            retry_at: None,
             error_msg: None,
             updated_at: now,
             ..existing
@@ -736,7 +789,7 @@ impl Database {
 
         let existing: Vec<QueueItemRecord> = {
             let mut stmt = tx.prepare(
-                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
                  ORDER BY sort_order ASC, created_at ASC, rowid ASC",
             )?;
@@ -770,7 +823,7 @@ impl Database {
 
         let reordered: Vec<QueueItemRecord> = {
             let mut stmt = tx.prepare(
-                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
                  ORDER BY sort_order ASC, created_at ASC, rowid ASC",
             )?;
@@ -787,7 +840,7 @@ impl Database {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let targets: Vec<QueueItemRecord> = {
             let mut stmt = tx.prepare(
-                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count
+                "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
                  WHERE status IN ('error', 'cancelled')
                  ORDER BY sort_order ASC, created_at ASC, rowid ASC",
@@ -800,7 +853,7 @@ impl Database {
         if !targets.is_empty() {
             tx.execute(
                 "UPDATE queue_items
-                 SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, error_msg = NULL, updated_at = ?1
+                 SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
                  WHERE status IN ('error', 'cancelled')",
                 params![now],
             )?;
@@ -814,6 +867,8 @@ impl Database {
                 rec.progress_pct = 0.0;
                 rec.failed_count = 0;
                 rec.existing_file_count = 0;
+                rec.retry_count = 0;
+                rec.retry_at = None;
                 rec.error_msg = None;
                 rec.updated_at = now.clone();
                 rec
@@ -827,7 +882,7 @@ impl Database {
         let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE queue_items
-             SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, error_msg = NULL, updated_at = ?1
+             SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
              WHERE status IN ('downloading', 'running')",
             params![now],
         )?;
@@ -1262,7 +1317,7 @@ impl Database {
     }
 }
 
-fn now_utc_iso() -> String {
+pub(super) fn now_utc_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
@@ -1345,7 +1400,12 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
     }
 
     // Additive upgrades also apply to installations that already have the v1 schema.
-    for column in ["failed_count", "existing_file_count"] {
+    for (column, definition) in [
+        ("failed_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("existing_file_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("retry_at", "INTEGER"),
+    ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue_items') WHERE name = ?1)",
             [column],
@@ -1353,10 +1413,12 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
         )?;
         if !present {
             tx.execute_batch(&format!(
-                "ALTER TABLE queue_items ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                "ALTER TABLE queue_items ADD COLUMN {column} {definition}"
             ))?;
         }
     }
+
+    tx.execute_batch(super::watches::WATCH_TABLES_SQL)?;
 
     // Keep the pending subset ordered for both EXISTS and FIFO claims,
     // including databases that have already applied v1.
@@ -1411,6 +1473,8 @@ fn map_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueItemRecord> {
         updated_at: row.get(9)?,
         failed_count: row.get::<_, i64>(10)?.max(0) as usize,
         existing_file_count: row.get::<_, i64>(11)?.max(0) as usize,
+        retry_count: row.get(12)?,
+        retry_at: row.get(13)?,
     })
 }
 
@@ -1569,6 +1633,7 @@ mod tests {
         let row = db.get_queue_item("a").unwrap().unwrap();
         assert_eq!(row.title, "original");
         assert_eq!((row.failed_count, row.existing_file_count), (0, 0));
+        assert_eq!((row.retry_count, row.retry_at), (0, None));
         assert!(db.complete_queue_item("a", 3, 2).unwrap());
         drop(db);
         let db = Database::open(&path).unwrap();

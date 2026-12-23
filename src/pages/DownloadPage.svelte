@@ -15,7 +15,7 @@
     downloadsStore,
     queueStore,
     transcriptsStore,
-    uiStore,
+    uiStore, watchesStore
   } from "../lib/stores";
   import {
     formatBytes,
@@ -293,6 +293,16 @@
             <Icon name="transcripts" size={13} />
             <span>{t("download.openInTranscripts")}</span>
           </button>
+          {#if info.is_playlist}
+            <button
+              type="button"
+              onclick={() => watchesStore.openAdd(downloadsStore.options.url)}
+              class="btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
+            >
+              <Icon name="bell" size={13} />
+              <span>{t("watch.follow")}</span>
+            </button>
+          {/if}
         </div>
       </div>
     </section>

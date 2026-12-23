@@ -30,7 +30,7 @@
     const list: Command[] = [];
     let group = t("palette.pages");
     const add = (label: string, run: () => void) => list.push({ group, label, run });
-    for (const page of ["download", "queue", "search", "transcripts", "studio", "player", "history", "logs"] as const) {
+    for (const page of ["download", "queue", "search", "transcripts", "watch", "studio", "player", "history", "logs"] as const) {
       add(t(`nav.${page}`), () => uiStore.navigate(page));
     }
     for (const tab of ["trim", "audio", "subtitles", "compress", "merge"] as const) {

@@ -23,6 +23,7 @@ import {
   toolsStore,
   transcriptsStore,
   uiStore,
+  watchesStore,
 } from "../lib/stores";
 import HistoryPage from "./HistoryPage.svelte";
 import DownloadPage from "./DownloadPage.svelte";
@@ -53,6 +54,7 @@ function resetAll() {
   downloadsStore.reset();
   queueStore.reset();
   transcriptsStore.reset();
+  watchesStore.reset();
   historyStore.reset();
   toolsStore.reset();
   studioStore.reset();
@@ -539,6 +541,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
         return { summary: { ...queueStore.summary }, items: [], schedule: { active: false } };
       if (cmd === "subscribe_transcript_events" || cmd === "get_transcript_queue_snapshot")
         return { summary: { ...transcriptsStore.summary }, items: [], recent_jobs: [] };
+      if (cmd === "subscribe_watch_events") return { watches: [], videos: [] };
       if (cmd === "probe_media_file") return media;
       return [];
     });
@@ -1375,6 +1378,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
         }
         if (cmd === "get_tools_status") return { managed_bin_dir: "C:/bin", all_available: true, tools: [] } as T;
         if (cmd === "detect_browser_profiles" || cmd === "list_history") return [] as T;
+        if (cmd === "subscribe_watch_events") return { watches: [], videos: [] } as T;
         if (cmd === "subscribe_queue_events" || cmd === "get_queue_snapshot") {
           return {
             summary: {

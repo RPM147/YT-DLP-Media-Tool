@@ -56,6 +56,14 @@ import type {
   TranscriptReport,
   TranscriptRequest,
   VideoInfo,
+  Watch,
+  WatchAddRequest,
+  WatchCheckSummary,
+  WatchConfig,
+  WatchSnapshot,
+  WatchVideoAction,
+  WatchVideoRef,
+  WatchVideoResult,
 } from "./types";
 
 export interface EventChannelLike<T> {
@@ -108,6 +116,14 @@ function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
 
 export function getAppInfo(): Promise<AppInfo> {
   return call<AppInfo>("get_app_info");
+}
+
+export function getAutostart(): Promise<boolean> {
+  return call("get_autostart");
+}
+
+export function setAutostart(enabled: boolean): Promise<void> {
+  return call("set_autostart", { enabled });
 }
 
 export function openLocalOutput(path: string): Promise<void> {
@@ -683,4 +699,33 @@ export function runStudioConcat(
 
 export function cancelStudioJob(jobId: string): Promise<boolean> {
   return call("cancel_studio_job", { jobId });
+}
+
+export function subscribeWatchEvents(onEvent: (snapshot: WatchSnapshot) => void): Promise<WatchSnapshot> {
+  return call("subscribe_watch_events", { onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function getWatchSnapshot(): Promise<WatchSnapshot> {
+  return call("get_watch_snapshot");
+}
+
+export function addWatch(request: WatchAddRequest): Promise<Watch> {
+  return call("add_watch", { request });
+}
+
+export function updateWatch(id: string, config: WatchConfig, enabled: boolean): Promise<void> {
+  return call("update_watch", { id, config, enabled });
+}
+
+export function removeWatch(id: string): Promise<boolean> {
+  return call("remove_watch", { id });
+}
+
+/** Checks one watch, or every active one. */
+export function checkWatches(id: string | null = null): Promise<WatchCheckSummary> {
+  return call("check_watches", { id });
+}
+
+export function handleWatchVideos(videos: WatchVideoRef[], action: WatchVideoAction): Promise<WatchVideoResult> {
+  return call("handle_watch_videos", { videos, action });
 }

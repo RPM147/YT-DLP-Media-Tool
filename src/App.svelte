@@ -17,6 +17,7 @@
   import Sidebar from "./lib/components/Sidebar.svelte";
   import ToastHost from "./lib/components/ToastHost.svelte";
   import ToolStatusBanner from "./lib/components/ToolStatusBanner.svelte";
+  import WatchModal from "./lib/components/WatchModal.svelte";
   import { t } from "./lib/i18n/index.svelte";
   import {
     clipboardStore,
@@ -30,6 +31,7 @@
     toolsStore,
     transcriptsStore,
     uiStore,
+    watchesStore,
   } from "./lib/stores";
   import DownloadPage from "./pages/DownloadPage.svelte";
   import HistoryPage from "./pages/HistoryPage.svelte";
@@ -38,6 +40,7 @@
   import PlayerPage from "./pages/PlayerPage.svelte";
   import QueuePage from "./pages/QueuePage.svelte";
   import SearchPage from "./pages/SearchPage.svelte";
+  import WatchPage from "./pages/WatchPage.svelte";
 
   const internalType = "application/x-rpm-internal-drag";
   let dragSource: Node | null = null;
@@ -220,7 +223,8 @@
         if (!e.repeat) void queueStore.cancelPostQueueAction();
         return;
       }
-      uiStore.closeTopmostModal();
+      // Cookies and settings open on top of the dialog.
+      if (!uiStore.closeTopmostModal()) watchesStore.closeEditor();
     }
   }
 
@@ -233,6 +237,16 @@
     untrack(() => void toolsStore.checkYtdlpUpdate());
     // The store asks at most once a day. The hourly tick only retries failed checks.
     const timer = setInterval(() => void toolsStore.checkYtdlpUpdate(), 60 * 60 * 1000);
+    return () => clearInterval(timer);
+  });
+
+  let checkAppUpdates = $derived(
+    uiStore.isTauri && settingsStore.loaded && settingsStore.data.check_app_updates
+  );
+  $effect(() => {
+    if (!checkAppUpdates) return;
+    untrack(() => void toolsStore.checkAppUpdateQuietly());
+    const timer = setInterval(() => void toolsStore.checkAppUpdateQuietly(), 60 * 60 * 1000);
     return () => clearInterval(timer);
   });
 
@@ -271,6 +285,7 @@
           queueStore.init(),
           clipboardStore.init(),
           transcriptsStore.init(),
+          watchesStore.init(),
           historyStore.refresh(),
         ]);
       } else {
@@ -337,6 +352,8 @@
         {:catch}
           <p role="alert" class="badge-red m-5 rounded-lg p-3">{t("transcripts.loadError")}</p>
         {/await}
+      {:else if uiStore.activePage === "watch"}
+        <WatchPage />
       {:else if uiStore.activePage === "studio"}
         {#await import("./pages/StudioPage.svelte")}
           <p role="status" class="p-5 text-sm">{t("common.loading")}</p>
@@ -384,6 +401,9 @@
 
 <!-- Modals & Toasts -->
 <PlaylistModal />
+{#if watchesStore.editor}
+  <WatchModal editor={watchesStore.editor} />
+{/if}
 <CookieModal />
 <CookieLockedModal />
 <SettingsModal />

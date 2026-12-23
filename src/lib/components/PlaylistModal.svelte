@@ -1,6 +1,6 @@
 <script lang="ts">
   import { t } from "../i18n/index.svelte";
-  import { downloadsStore, queueStore, toastStore, uiStore } from "../stores";
+  import { downloadsStore, queueStore, toastStore, uiStore, watchesStore } from "../stores";
   import { formatDuration, formatPlaylistItemsRange } from "../utils/format";
   import ErrorNotice from "./ErrorNotice.svelte";
   import Icon from "./Icon.svelte";
@@ -107,6 +107,12 @@
     const expr = formatPlaylistItemsRange(Array.from(selectedIndices));
     downloadsStore.setUrl(modal.url);
     downloadsStore.setPlaylistItems(expr);
+    uiStore.closePlaylistModal();
+  }
+
+  function followList() {
+    if (!modal) return;
+    watchesStore.openAdd(modal.url);
     uiStore.closePlaylistModal();
   }
 
@@ -267,6 +273,15 @@
         </button>
 
         <div class="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={modal.loading}
+            onclick={followList}
+            class="btn-secondary flex items-center gap-1.5 px-4 py-2 text-xs"
+          >
+            <Icon name="bell" size={13} />
+            {t("watch.follow")}
+          </button>
           <button
             type="button"
             disabled={modal.loading || selectedCount === 0}

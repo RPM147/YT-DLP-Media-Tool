@@ -88,6 +88,11 @@ export function formatIsoTimestamp(iso: string | null | undefined): string {
   });
 }
 
+/** Local time of day for a Unix timestamp in milliseconds. */
+export function formatClock(ms: number): string {
+  return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
 export function formatCountdown(remainingSeconds: number | null | undefined): string {
   if (remainingSeconds == null || !Number.isFinite(remainingSeconds) || remainingSeconds <= 0) {
     return "00:00";

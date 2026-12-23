@@ -321,6 +321,7 @@ class QueueStore {
             existing_file_count: event.existing_file_count ?? 0,
             title: event.title ?? item.title,
             error_msg: event.error_msg ?? null,
+            retry_at: null,
           };
         });
         this.items = nextItems;
@@ -368,6 +369,23 @@ class QueueStore {
             },
           });
         }
+        break;
+      }
+
+      case "item_retry_scheduled": {
+        const nextItems = this.items.map((item): QueueItem => item.id !== event.item_id ? item : {
+          ...item,
+          status: "queued",
+          progress_pct: 0,
+          retry_count: event.retry_count,
+          retry_at: event.retry_at,
+          error_msg: event.error_msg,
+        });
+        this.items = nextItems;
+        this.summary = recomputeSummary(this.summary, nextItems, event.overall_progress_pct);
+        this.removeTelemetry(event.item_id);
+        logsStore.append("queue", "warn",
+          `[${event.item_id.slice(0, 6)}] Retry ${event.retry_count} at ${new Date(event.retry_at).toLocaleTimeString()}: ${event.error_msg}`);
         break;
       }
 

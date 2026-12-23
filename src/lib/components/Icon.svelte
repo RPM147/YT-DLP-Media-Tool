@@ -35,6 +35,7 @@
     | "eye"
     | "file"
     | "clipboard"
+    | "bell"
     | "info";
 
   interface Props {
@@ -194,6 +195,9 @@
   {:else if name === "clipboard"}
     <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
     <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+  {:else if name === "bell"}
+    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+    <path d="M13.7 21a2 2 0 0 1-3.4 0" />
   {:else if name === "info"}
     <circle cx="12" cy="12" r="10" />
     <line x1="12" y1="16" x2="12" y2="12" />
