@@ -506,7 +506,7 @@ pub(crate) fn is_http_target(target: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-fn push_http_reconnect_args(args: &mut Vec<String>) {
+fn push_http_input_args(args: &mut Vec<String>) {
     args.extend([
         "-reconnect".to_string(),
         "1".to_string(),
@@ -516,6 +516,9 @@ fn push_http_reconnect_args(args: &mut Vec<String>) {
         "1".to_string(),
         "-reconnect_delay_max".to_string(),
         "2".to_string(),
+        // Some FFmpeg builds seek by downloading everything in between. This makes them reconnect.
+        "-short_seek_size".to_string(),
+        "1".to_string(),
     ]);
 }
 
@@ -574,7 +577,7 @@ fn push_input_args(
         if let Some(proxy) = validate_ffplay_proxy(proxy_url)? {
             args.extend(["-http_proxy".into(), proxy]);
         }
-        push_http_reconnect_args(args);
+        push_http_input_args(args);
         if let Some(headers) = validated {
             push_http_header_args(args, &headers);
         }
@@ -1762,6 +1765,8 @@ mod tests {
                 "1",
                 "-reconnect_delay_max",
                 "2",
+                "-short_seek_size",
+                "1",
                 "-i",
                 "https://cdn.example/video.mp4",
             ]

@@ -21,9 +21,9 @@ pub const POSTPROCESS_PROGRESS_TEMPLATE: &str =
 
 pub const DONE_PRINT_TEMPLATE: &str = "after_move:RPM_DONE:%(.{title,ext,webpage_url,original_url,filepath,filesize,filesize_approx})j";
 
-/// FFmpeg input reconnect options passed via `--downloader-args` during trimmed section
+/// FFmpeg input reconnect and seek options passed via `--downloader-args` during trimmed section
 /// downloads so transient CDN TCP drops (`ETIMEDOUT` / `-138`) recover automatically.
-pub const FFMPEG_SECTION_RECONNECT_ARGS: &str = "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 2";
+pub const FFMPEG_SECTION_RECONNECT_ARGS: &str = "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 2 -short_seek_size 1";
 
 /// Optional companion binary locations injected into `yt-dlp` CLI arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
