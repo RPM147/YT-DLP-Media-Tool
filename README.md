@@ -1,14 +1,14 @@
-# RPM's Media Tool v3.5
+# RPM's Media Tool v3.6
 
 **English** | [Türkçe](README.tr.md)
 
-Download video and audio on Windows x64, route downloads to folders automatically and schedule batches. Search your transcript archive, play a passage from its timestamp or edit a clip in FFmpeg Studio. Version 3.5.2 uses Rust, Tauri v2 and Svelte 5. English is the default language. To switch to Turkish, open **Settings → General → Language**.
+Download video and audio on Windows x64, route downloads to folders automatically and schedule batches. Search your transcript archive, play a passage from its timestamp or edit a clip in FFmpeg Studio. Version 3.6.0 uses Rust, Tauri v2 and Svelte 5. English is the default language. To switch to Turkish, open **Settings → General → Language**.
 
 See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 
 ## Install on Windows
 
-1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.2/RPMs-Media-Tool_3.5.2_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.5.2/RPMs-Media-Tool_3.5.2_x64-setup.exe.sha256) from [v3.5.2](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.5.2). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
+1. Download the [Windows x64 installer](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.6.0/RPMs-Media-Tool_3.6.0_x64-setup.exe) and its [SHA256 checksum](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.6.0/RPMs-Media-Tool_3.6.0_x64-setup.exe.sha256) from [v3.6.0](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.6.0). Verify the download before running it. Choose English or Turkish in the NSIS installer. Setup installs for the current user and downloads the WebView2 bootstrapper if the runtime is missing.
 2. Launch **RPM's Media Tool**. If the top banner lists missing tools, choose **Install All Missing**. Internet access is required for these downloads. The FFmpeg archive supplies `ffmpeg`, `ffprobe` and `ffplay` together.
 3. Open **Settings → Tools & Updates** to review tool paths and versions. Choose **Check for Updates** to compare the app version with the latest GitHub release. **Reinstall / Update** next to `yt-dlp` refreshes its managed copy. While open, the app asks GitHub once a day for a newer `yt-dlp` and shows a banner if there is one. It installs nothing until you choose **Update**. New versions of the app are checked and announced the same way. You can turn both checks off here.
 4. Paste a URL into **Download**, select the format and output folder, then choose **Download Now** or **Add to Queue**.
@@ -16,7 +16,7 @@ See the [changelog](CHANGELOG.md) for new features and fixes in each release.
 The installer is unsigned. In PowerShell, run the following in the download folder and compare the hash with the first field in the checksum file. The five external tools are separate and can require several hundred MiB of additional space.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.5.2_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.6.0_x64-setup.exe
 ```
 
 ### How tools are selected
@@ -59,6 +59,13 @@ Under **When queue finishes**, choose a one-time action. **Open Output Folder** 
 **Desktop integration** includes tray controls, optional close-to-tray, an optional start with Windows in the tray, Windows taskbar progress and completion notifications. By default, the app keeps Windows awake during downloads, transcript jobs, FFmpeg Studio jobs and scheduled queue waits. The display can still turn off. Press `Ctrl+K` anywhere in the app to open the **Command Palette**.
 
 Choose Catppuccin Mocha or Latte and a custom accent. For authorized private media, select a browser profile or a Netscape `cookies.txt` file. The app saves your cookie source in `settings.json` and restores it on startup. A locked browser database prompts you to retry or switch sources. In **Settings → General**, back up your portable settings to a JSON file.
+
+### What's new in v3.6
+
+- **Following:** follow channels and playlists, and let the app announce, queue or download new videos.
+- **Automatic retries:** downloads that fail for a temporary reason are tried again without holding up the queue.
+- **App update notice:** a banner tells you when a new version is out.
+- **Start with Windows:** optionally open the app in the system tray when you sign in.
 
 ### What's new in v3.5
 
@@ -158,6 +165,7 @@ All phases are complete. The [Python v2.3 source](https://github.com/RPM147/YT-D
 | v3.3 | Optional clipboard watcher, subtitle selection and subtitles-only downloads, Copy for LLM and combined Markdown export, in-app installer download and launch with SHA256 verification | Complete |
 | v3.4 | Visual chapter & timeline trimmer, FFmpeg Studio (lossless chapter splitter & target-size video compressor with 2-pass software and HW encoders), built-in and custom LLM prompt recipes, CI/test reliability upgrades | Complete |
 | v3.5 | FFmpeg Studio v2, transcript seeking and A/B clip selection, auto-routing rules with undo, command palette and portable JSON settings backups | Complete |
+| v3.6 | Following channels and playlists, automatic retries of failed downloads, app update notice and optional start with Windows | Complete |
 
 ## Credits and license
 

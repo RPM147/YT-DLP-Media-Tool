@@ -599,9 +599,9 @@ describe("Svelte 5 Runes stores", () => {
   });
 
   it("tracks verification and launches only a matching installer, clearing it on a fresh check", async () => {
-    const release = { current_version: "3.5.2", latest_version: "3.5.3", latest_tag: "v3.5.3",
+    const release = { current_version: "3.6.0", latest_version: "3.6.1", latest_tag: "v3.6.1",
       release_url: "https://example.org", update_available: true };
-    const result = { version: "3.5.3", path: "C:/updates/setup.exe", latest_tag: release.latest_tag,
+    const result = { version: "3.6.1", path: "C:/updates/setup.exe", latest_tag: release.latest_tag,
       installer_name: "setup.exe", sha256: "ab".repeat(32), size_bytes: 100 };
     let resolve!: (value: typeof result) => void;
     const invoke = vi.fn().mockReturnValueOnce(new Promise<typeof result>((done) => (resolve = done)))
@@ -620,7 +620,7 @@ describe("Svelte 5 Runes stores", () => {
     expect(await pending).toEqual(result);
     expect(toastStore.items).toHaveLength(1);
     expect(toolsStore.appUpdateProgress).toBeNull();
-    toolsStore.appUpdate = { ...release, latest_version: "3.6.0" };
+    toolsStore.appUpdate = { ...release, latest_version: "3.7.0" };
     await toolsStore.launchVerifiedAppUpdate();
     expect(invoke).toHaveBeenCalledTimes(1);
     toolsStore.appUpdate = release;

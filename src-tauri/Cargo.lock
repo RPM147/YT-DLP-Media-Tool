@@ -3219,7 +3219,7 @@ dependencies = [
 
 [[package]]
 name = "rpms-media-tool"
-version = "3.5.2"
+version = "3.6.0"
 dependencies = [
  "async-trait",
  "chardetng",
