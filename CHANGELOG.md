@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.5.2] - 2026-12-23
+
 ### Added
 
 - The app now tells you when a new yt-dlp version is out and updates it with one click. It asks GitHub once a day while open. Turn this off in **Settings → Tools & Updates**.
@@ -13,6 +15,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - App updates and tool downloads now use your proxy, including SOCKS proxies.
+- Starting ffplay at a timestamp and downloading a clip no longer hang with some FFmpeg builds.
 
 ## [3.5.1] - 2026-12-22
 
@@ -147,7 +150,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.1...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.2...HEAD
+[3.5.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.1...v3.5.2
 [3.5.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.2...v3.5.0
 [3.4.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.4.1...v3.4.2
