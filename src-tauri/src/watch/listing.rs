@@ -17,9 +17,11 @@ use super::WatchTab;
 pub const ERR_NOT_A_LIST: &str = "WATCH_NOT_A_LIST";
 pub const ERR_MIX: &str = "WATCH_MIX";
 pub const ERR_EMPTY: &str = "WATCH_EMPTY";
+pub const ERR_ONLY_LISTS: &str = "WATCH_ONLY_LISTS";
 pub const ERR_DUPLICATE: &str = "WATCH_DUPLICATE";
 
 const LISTING_TIMEOUT: Duration = Duration::from_secs(180);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchUrl {
@@ -27,6 +29,9 @@ pub struct WatchUrl {
     /// YouTube channel tabs start with the newest video. New videos of a playlist can be anywhere,
     /// most often at the end.
     pub newest_first: bool,
+    /// A YouTube page without a known form, such as the old `youtube.com/Name` channel address.
+    /// Only yt-dlp can tell what it shows.
+    pub may_be_channel: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,23 +49,31 @@ pub fn normalize_watch_url(raw: &str, tab: Option<WatchTab>) -> AppResult<WatchU
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host);
     let host = host.strip_prefix("m.").unwrap_or(host);
-    if matches!(host, "youtube.com" | "youtu.be") {
+    let music = host == "music.youtube.com";
+    let youtube = music || matches!(host, "youtube.com" | "youtu.be");
+    if youtube {
         let list = url
             .query_pairs()
             .find(|(key, _)| key == "list")
             .map(|(_, value)| value.into_owned());
         if let Some(list) = list {
-            // Mixes are generated anew for every viewer.
-            if list.starts_with("RD") {
+            // Mixes are generated anew for every viewer. The lists that YouTube Music's editors put
+            // together share the prefix but stay the same.
+            if list.starts_with("RD") && !list.starts_with("RDCLAK") {
                 return Err(AppError::Validation(ERR_MIX.into()));
             }
             url.set_path("/playlist");
-            let _ = url.set_host(Some("www.youtube.com"));
+            let _ = url.set_host(Some(if music {
+                "music.youtube.com"
+            } else {
+                "www.youtube.com"
+            }));
             url.set_fragment(None);
             url.query_pairs_mut().clear().append_pair("list", &list);
             return Ok(WatchUrl {
                 url: url.into(),
                 newest_first: false,
+                may_be_channel: false,
             });
         }
         let segments: Vec<&str> = url.path().split('/').filter(|s| !s.is_empty()).collect();
@@ -84,6 +97,7 @@ pub fn normalize_watch_url(raw: &str, tab: Option<WatchTab>) -> AppResult<WatchU
                     tab.as_path()
                 ),
                 newest_first: true,
+                may_be_channel: false,
             });
         }
     }
@@ -91,7 +105,44 @@ pub fn normalize_watch_url(raw: &str, tab: Option<WatchTab>) -> AppResult<WatchU
     Ok(WatchUrl {
         url: url.into(),
         newest_first: false,
+        may_be_channel: youtube,
     })
+}
+
+/// The channel behind an address that yt-dlp answers with the tabs of a channel.
+pub async fn find_channel(
+    url: &str,
+    cookies: &CookieSource,
+    runtime: &ResolvedYtDlpRuntime,
+    cancel: CancellationToken,
+) -> AppResult<Option<String>> {
+    let root =
+        crate::ytdlp::get_flat_listing(url, 1, cookies, runtime, PROBE_TIMEOUT, cancel).await?;
+    if root.get("entries").is_none() {
+        return Err(AppError::Validation(ERR_NOT_A_LIST.into()));
+    }
+    Ok(channel_of_tabs(&root))
+}
+
+fn channel_of_tabs(root: &Value) -> Option<String> {
+    let id = text(root, "channel_id");
+    let entries = root.get("entries").and_then(Value::as_array)?;
+    (only_lists(entries) && !id.is_empty()).then(|| format!("https://www.youtube.com/channel/{id}"))
+}
+
+/// Whether the video is a stream that has not ended. Its recording would start in the middle.
+/// A video that cannot be read counts as ended, so that the download shows the reason.
+pub async fn is_running_stream(
+    url: &str,
+    cookies: &CookieSource,
+    runtime: &ResolvedYtDlpRuntime,
+    cancel: CancellationToken,
+) -> AppResult<bool> {
+    match crate::ytdlp::get_flat_listing(url, 1, cookies, runtime, PROBE_TIMEOUT, cancel).await {
+        Ok(info) => Ok(is_live(&info)),
+        Err(AppError::Cancelled) => Err(AppError::Cancelled),
+        Err(_) => Ok(false),
+    }
 }
 
 pub async fn fetch_listing(
@@ -116,27 +167,35 @@ fn parse_listing(root: &Value, signed_in: bool) -> AppResult<Listing> {
         .get("entries")
         .and_then(Value::as_array)
         .ok_or_else(|| AppError::Validation(ERR_NOT_A_LIST.into()))?;
-    let videos = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| is_ready(entry, signed_in))
-        .filter_map(|(index, entry)| crate::ytdlp::parse_playlist_entry(entry, index + 1))
-        .filter(|entry| validate_media_url(&entry.url).is_ok())
-        .map(|entry| ListedVideo {
-            video_id: if entry.id.is_empty() {
-                entry.url.clone()
-            } else {
-                entry.id
-            },
-            title: entry.title,
-            url: entry.url,
-            duration: entry.duration,
-        })
-        .collect();
     // An empty reply is more often a site problem than a list that lost all its videos.
     if entries.is_empty() {
         return Err(AppError::Validation(ERR_EMPTY.into()));
     }
+    if only_lists(entries) {
+        return Err(AppError::Validation(ERR_ONLY_LISTS.into()));
+    }
+    let videos = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| is_ready(entry, signed_in))
+        .filter_map(|(index, value)| {
+            let entry = crate::ytdlp::parse_playlist_entry(value, index + 1)?;
+            validate_media_url(&entry.url).ok()?;
+            Some(ListedVideo {
+                video_id: if entry.id.is_empty() {
+                    entry.url.clone()
+                } else {
+                    entry.id
+                },
+                title: entry.title,
+                url: entry.url,
+                duration: entry.duration,
+                // YouTube lists mark their streams. Others, such as Twitch, do not.
+                may_be_live: text(value, "ie_key") != "Youtube"
+                    && text(value, "live_status").is_empty(),
+            })
+        })
+        .collect();
     let title = text(root, "title").trim();
     Ok(Listing {
         title: (!title.is_empty()).then(|| title.to_string()),
@@ -144,21 +203,31 @@ fn parse_listing(root: &Value, signed_in: bool) -> AppResult<Listing> {
     })
 }
 
+fn is_nested(entry: &Value) -> bool {
+    entry.get("entries").is_some()
+        || text(entry, "_type") == "playlist"
+        || text(entry, "ie_key") == "YoutubeTab"
+}
+
+fn only_lists(entries: &[Value]) -> bool {
+    !entries.is_empty() && entries.iter().all(is_nested)
+}
+
+fn is_live(info: &Value) -> bool {
+    matches!(
+        text(info, "live_status"),
+        "is_live" | "is_upcoming" | "post_live"
+    )
+}
+
 /// Skipped entries stay unknown, so a later check finds them once they can be downloaded.
 fn is_ready(entry: &Value, signed_in: bool) -> bool {
-    let nested = entry.get("entries").is_some()
-        || text(entry, "_type") == "playlist"
-        || text(entry, "ie_key") == "YoutubeTab";
-    let live = matches!(
-        text(entry, "live_status"),
-        "is_live" | "is_upcoming" | "post_live"
-    );
     let hidden = matches!(text(entry, "title"), "[Private video]" | "[Deleted video]");
     let restricted = matches!(
         text(entry, "availability"),
         "private" | "premium_only" | "subscriber_only" | "needs_auth"
     );
-    !nested && !live && !hidden && (signed_in || !restricted)
+    !is_nested(entry) && !is_live(entry) && !hidden && (signed_in || !restricted)
 }
 
 #[cfg(test)]
@@ -204,12 +273,61 @@ mod tests {
             ok("https://soundcloud.com/artist/tracks#top", None),
             WatchUrl {
                 url: "https://soundcloud.com/artist/tracks".into(),
-                newest_first: false
+                newest_first: false,
+                may_be_channel: false,
             }
         );
-        let mix = normalize_watch_url("https://www.youtube.com/watch?v=a&list=RDa", None);
-        assert!(matches!(mix, Err(AppError::Validation(code)) if code == ERR_MIX));
+        for raw in [
+            "https://www.youtube.com/watch?v=a&list=RDa",
+            "https://music.youtube.com/watch?v=a&list=RDAMVMa",
+            "https://music.youtube.com/playlist?list=RDTMAK5uy_a",
+        ] {
+            let mix = normalize_watch_url(raw, None);
+            assert!(
+                matches!(mix, Err(AppError::Validation(code)) if code == ERR_MIX),
+                "{raw}"
+            );
+        }
         assert!(normalize_watch_url("file:///c:/x", None).is_err());
+    }
+
+    #[test]
+    fn music_and_old_channel_addresses_are_recognized() {
+        let ok = |raw: &str| normalize_watch_url(raw, None).unwrap();
+        let channel = ok("https://music.youtube.com/channel/UC1?si=x");
+        assert_eq!(channel.url, "https://www.youtube.com/channel/UC1/videos");
+        assert!(channel.newest_first && !channel.may_be_channel);
+        for (raw, url) in [
+            (
+                "https://music.youtube.com/watch?v=a&list=PL1",
+                "https://music.youtube.com/playlist?list=PL1",
+            ),
+            (
+                "https://music.youtube.com/playlist?list=RDCLAK5uy_a&si=x",
+                "https://music.youtube.com/playlist?list=RDCLAK5uy_a",
+            ),
+            (
+                "https://www.youtube.com/playlist?list=RDCLAK5uy_a",
+                "https://www.youtube.com/playlist?list=RDCLAK5uy_a",
+            ),
+        ] {
+            let list = ok(raw);
+            assert_eq!(list.url, url);
+            assert!(!list.newest_first && !list.may_be_channel);
+        }
+
+        let old = ok("https://www.youtube.com/BlenderFoundation");
+        assert!(old.may_be_channel && !old.newest_first);
+        let tab = json!({"_type": "playlist", "id": "UC1", "entries": []});
+        let mut root = json!({"channel_id": "UC1", "entries": [tab, tab]});
+        assert_eq!(
+            channel_of_tabs(&root).as_deref(),
+            Some("https://www.youtube.com/channel/UC1")
+        );
+        root["entries"] = json!([tab, {"id": "video"}]);
+        assert_eq!(channel_of_tabs(&root), None);
+        root["entries"] = json!([]);
+        assert_eq!(channel_of_tabs(&root), None);
     }
 
     #[test]
@@ -250,6 +368,13 @@ mod tests {
         let listing = parse_listing(&root, false).unwrap();
         assert_eq!(listing.title.as_deref(), Some("Demo - Videos"));
         assert_eq!(listing.videos[0].duration, Some(12.5));
+        assert!(!listing.videos[0].may_be_live);
+
+        // Twitch lists the recording of a running stream like any other video.
+        let vod =
+            json!({"ie_key": "TwitchVod", "id": "v1", "url": "https://www.twitch.tv/videos/1"});
+        let listing = parse_listing(&json!({"entries": [vod]}), false).unwrap();
+        assert!(listing.videos[0].may_be_live);
 
         for (root, code) in [
             (
@@ -257,6 +382,10 @@ mod tests {
                 ERR_NOT_A_LIST,
             ),
             (json!({"title": "Empty", "entries": []}), ERR_EMPTY),
+            (
+                json!({"title": "Tabs", "entries": [{"_type": "playlist", "entries": []}]}),
+                ERR_ONLY_LISTS,
+            ),
         ] {
             let error = parse_listing(&root, false).unwrap_err();
             assert!(matches!(error, AppError::Validation(found) if found == code));

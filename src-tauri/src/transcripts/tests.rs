@@ -2218,6 +2218,28 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
         TranscriptQueueStatus::Queued
     );
 
+    // The user stopped it, so it waits for the user. Quitting the app does not have that meaning.
+    assert!(tq.is_parked().unwrap());
+    tq.start().await.expect("start again");
+    tokio::time::timeout(Duration::from_secs(3), ch1_started.notified())
+        .await
+        .expect("ch1 started again");
+    let i3 = tq
+        .add_item(TranscriptQueueAddRequest {
+            url: "https://www.youtube.com/@ch2".into(),
+            request: None,
+        })
+        .expect("add i3");
+    tq.cancel_all_nonblocking();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tq.is_running() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let queued = tq.summary().unwrap().queued;
+    assert_eq!((tq.is_running(), queued), (false, 2));
+    assert!(!tq.is_parked().unwrap());
+    assert!(tq.remove_item(&i3.id).await.unwrap());
+
     // Simulate crash while an item is 'running' -> reopen recovers to 'queued'
     db.update_transcript_queue_item_status(&i1.id, "running", None)
         .expect("mark running");

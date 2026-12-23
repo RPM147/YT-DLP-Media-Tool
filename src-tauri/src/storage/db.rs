@@ -541,6 +541,27 @@ impl Database {
         Ok(exists != 0)
     }
 
+    /// Whether an item waits that was not part of a running queue. The queue that closing the app
+    /// interrupted is not left waiting by the user.
+    pub fn has_parked_queue_items(&self) -> AppResult<bool> {
+        let parked = self
+            .lock_conn()?
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued' AND started = 0)",
+            )?
+            .query_row([], |row| row.get(0))?;
+        Ok(parked)
+    }
+
+    /// Remembers across restarts whether the waiting items belong to a running queue.
+    pub fn mark_queue_started(&self, started: bool) -> AppResult<()> {
+        self.lock_conn()?.execute(
+            "UPDATE queue_items SET started = ?1 WHERE status = 'queued' AND started <> ?1",
+            [started],
+        )?;
+        Ok(())
+    }
+
     /// Earliest Unix millisecond at which a queued item may start, or `None` without queued items.
     pub fn next_queued_ready_at(&self) -> AppResult<Option<i64>> {
         let conn = self.lock_conn()?;
@@ -713,7 +734,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE queue_items
-             SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
+             SET status = 'queued', started = 0, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![id, now],
         )?;
@@ -853,7 +874,7 @@ impl Database {
         if !targets.is_empty() {
             tx.execute(
                 "UPDATE queue_items
-                 SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
+                 SET status = 'queued', started = 0, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
                  WHERE status IN ('error', 'cancelled')",
                 params![now],
             )?;
@@ -882,7 +903,7 @@ impl Database {
         let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE queue_items
-             SET status = 'queued', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
+             SET status = 'queued', started = 1, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
              WHERE status IN ('downloading', 'running')",
             params![now],
         )?;
@@ -978,14 +999,24 @@ impl Database {
         Ok(items)
     }
 
-    pub fn has_queued_transcript_items(&self) -> AppResult<bool> {
-        let conn = self.lock_conn()?;
-        let exists: i64 = conn
+    /// Same as `has_parked_queue_items`, for transcripts.
+    pub fn has_parked_transcript_items(&self) -> AppResult<bool> {
+        let parked = self
+            .lock_conn()?
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM transcript_queue WHERE status = 'queued')",
+                "SELECT EXISTS(SELECT 1 FROM transcript_queue WHERE status = 'queued' AND started = 0)",
             )?
             .query_row([], |row| row.get(0))?;
-        Ok(exists != 0)
+        Ok(parked)
+    }
+
+    /// Same as `mark_queue_started`, for transcripts.
+    pub fn mark_transcript_queue_started(&self, started: bool) -> AppResult<()> {
+        self.lock_conn()?.execute(
+            "UPDATE transcript_queue SET started = ?1 WHERE status = 'queued' AND started <> ?1",
+            [started],
+        )?;
+        Ok(())
     }
 
     pub fn claim_next_queued_transcript_item(&self) -> AppResult<Option<TranscriptQueueRecord>> {
@@ -1078,7 +1109,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE transcript_queue
-             SET status = 'queued', error_msg = NULL, updated_at = ?2
+             SET status = 'queued', started = 0, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![id, now],
         )?;
@@ -1110,7 +1141,7 @@ impl Database {
         if !targets.is_empty() {
             tx.execute(
                 "UPDATE transcript_queue
-                 SET status = 'queued', error_msg = NULL, updated_at = ?1
+                 SET status = 'queued', started = 0, error_msg = NULL, updated_at = ?1
                  WHERE status IN ('error', 'cancelled')",
                 params![now],
             )?;
@@ -1227,7 +1258,7 @@ impl Database {
         let now = now_utc_iso();
         let recovered = conn.execute(
             "UPDATE transcript_queue
-             SET status = 'queued', error_msg = NULL, updated_at = ?1
+             SET status = 'queued', started = 1, error_msg = NULL, updated_at = ?1
              WHERE status = 'running'",
             params![now],
         )?;
@@ -1400,20 +1431,26 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
     }
 
     // Additive upgrades also apply to installations that already have the v1 schema.
-    for (column, definition) in [
-        ("failed_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("existing_file_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
-        ("retry_at", "INTEGER"),
+    for (table, column, definition) in [
+        ("queue_items", "failed_count", "INTEGER NOT NULL DEFAULT 0"),
+        (
+            "queue_items",
+            "existing_file_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("queue_items", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("queue_items", "retry_at", "INTEGER"),
+        ("queue_items", "started", "INTEGER NOT NULL DEFAULT 0"),
+        ("transcript_queue", "started", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let present: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue_items') WHERE name = ?1)",
-            [column],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
             |row| row.get(0),
         )?;
         if !present {
             tx.execute_batch(&format!(
-                "ALTER TABLE queue_items ADD COLUMN {column} {definition}"
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))?;
         }
     }
@@ -1659,13 +1696,21 @@ mod tests {
         drop(old);
         let db = Database::open(&path).unwrap();
         assert_eq!(db.applied_migrations().unwrap(), [1]);
-        assert!(db.has_queued_items().unwrap() && db.has_queued_transcript_items().unwrap());
+        assert!(db.has_queued_items().unwrap());
+        // Nothing tells whether an older version was running these, so they wait for the user.
+        assert!(db.has_parked_queue_items().unwrap() && db.has_parked_transcript_items().unwrap());
         assert_eq!(db.claim_next_queued_item().unwrap().unwrap().id, "a");
         assert_eq!(
             db.claim_next_queued_transcript_item().unwrap().unwrap().id,
             "b"
         );
-        assert!(!db.has_queued_items().unwrap() && !db.has_queued_transcript_items().unwrap());
+        assert!(!db.has_queued_items().unwrap() && !db.has_parked_transcript_items().unwrap());
+        // Closing the app in the middle does not turn them into items that the user left waiting.
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert!(db.has_queued_items().unwrap() && !db.has_parked_queue_items().unwrap());
+        assert!(!db.has_parked_transcript_items().unwrap());
+        assert!(db.claim_next_queued_transcript_item().unwrap().is_some());
     }
 
     #[test]

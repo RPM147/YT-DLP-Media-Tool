@@ -54,7 +54,7 @@ Under **When queue finishes**, choose a one-time action. **Open Output Folder** 
 
 **Transcript controls** include range limits, retries, delays, dry runs, metadata-only runs, forced processing, resume and repair of missing formats. Browse job history, preview files, search their contents and open reports, the Markdown index and JSON/CSV catalogs.
 
-**Following** checks for new videos every 1, 3, 6, 12 or 24 hours (6 by default) while the app is open, also from the system tray. If more than 20 new videos appear at once, they are only listed. Automatic downloads wait if the queue holds items you have not started. Transcripts are tried again for 3 days while a new video has no subtitles.
+**Following** checks for new videos every 1, 3, 6, 12 or 24 hours (6 by default) while the app is open, also from the system tray. If more than 20 new videos appear at once, they are only listed. A stream counts as new once it has ended. Automatic downloads wait if the queue holds items you have not started. If you close the app while a queue runs, a list that downloads automatically goes on with it the next time the app opens. Transcripts that could not be fetched, for example because a new video has no subtitles yet, are tried again for 3 days.
 
 **Desktop integration** includes tray controls, optional close-to-tray, an optional start with Windows in the tray, Windows taskbar progress and completion notifications. By default, the app keeps Windows awake during downloads, transcript jobs, FFmpeg Studio jobs and scheduled queue waits. The display can still turn off. Press `Ctrl+K` anywhere in the app to open the **Command Palette**.
 

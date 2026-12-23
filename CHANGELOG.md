@@ -4,6 +4,15 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Updating the app no longer turns off **Start with Windows** when Setup removes the old version first. This also covers the update from 3.6.0.
+- Closing the app during a download no longer keeps followed lists from downloading on their own. If a followed list downloads automatically, the interrupted queue goes on the next time the app opens. The **Following** page now tells you when a queue waits for you.
+- A transcript that could not be downloaded, for example because of "too many requests", is shown as failed instead of completed. For followed lists it is tried again for 3 days.
+- A Twitch stream or similar that is still running is no longer taken for a new video and saved without its beginning. It counts as new once it has ended.
+- Old channel addresses such as `youtube.com/Name` and YouTube Music channels can be followed. Before, they were accepted but never showed a new video. If you followed one with 3.6.0, remove it and add it again.
+- YouTube Music mixes can no longer be followed, because they bring different songs every time. Fixed YouTube Music lists that were mistaken for mixes can be followed now.
+
 ## [3.6.0] - 2026-12-23
 
 ### Added

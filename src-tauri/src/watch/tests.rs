@@ -193,6 +193,105 @@ async fn only_videos_that_appear_later_are_new() {
 }
 
 #[tokio::test]
+async fn running_streams_wait_until_they_end() {
+    let f = Fixture::new();
+    let vod = |id: &str, status: &str| {
+        format!(
+            r#"{{"_type":"url_transparent","ie_key":"TwitchVod","id":"{id}","title":"{id}","url":"https://www.twitch.tv/videos/{id}","page_live_status":"{status}"}}"#
+        )
+    };
+    f.list(&[vod("now", "is_live"), vod("old", "was_live")]);
+    f.follow(
+        "https://www.twitch.tv/demo/videos",
+        WatchTarget::Video,
+        WatchAction::Download,
+    )
+    .await;
+
+    // The stream that was running when the channel was added has ended, and another has begun.
+    f.list(&[
+        vod("next", "is_live"),
+        vod("now", "was_live"),
+        vod("old", "was_live"),
+    ]);
+    assert_eq!(f.check().await.new_count, 1);
+    f.state.queue.wait_until_idle().await;
+    let items = f.state.queue.list_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].url, "https://www.twitch.tv/videos/now");
+
+    // Known videos are not asked about again.
+    let calls = f.limits().len();
+    f.list(&[
+        vod("next", "was_live"),
+        vod("now", "was_live"),
+        vod("old", "was_live"),
+    ]);
+    assert_eq!(f.check().await.new_count, 1);
+    assert_eq!(f.limits().len(), calls + 2);
+    assert_eq!(f.check().await.new_count, 0);
+    assert_eq!(f.limits().len(), calls + 3);
+}
+
+#[tokio::test]
+async fn old_channel_addresses_lead_to_the_tab_with_the_videos() {
+    let f = Fixture::new();
+    let old = "https://www.youtube.com/DemoChannel";
+    let tabs = [r#"{"_type":"playlist","entries":[]}"#.to_string()];
+    // Another site, or a page that only holds lists, has nothing to follow.
+    f.list(&tabs);
+    for url in ["https://example.org/artist", old] {
+        assert!(is_code(
+            f.state
+                .watch
+                .add(request(url, WatchTarget::Video, WatchAction::Notify))
+                .await,
+            listing::ERR_ONLY_LISTS
+        ));
+    }
+
+    // A single video is recognized without reading it a second time.
+    f.list_ids(&["a"]);
+    let calls = f.limits().len();
+    let video = "https://www.youtube.com/watch?v=a";
+    let add = request(video, WatchTarget::Video, WatchAction::Notify);
+    assert!(is_code(
+        f.state.watch.add(add).await,
+        listing::ERR_NOT_A_LIST
+    ));
+    assert_eq!(f.limits().len(), calls + 1);
+
+    fs::write(f.path("list.txt.tabs"), "").unwrap();
+    let watch = f.follow(old, WatchTarget::Video, WatchAction::Notify).await;
+    assert_eq!(watch.url, "https://www.youtube.com/channel/UCdemo/videos");
+    f.list_ids(&["b", "a"]);
+    assert_eq!(f.check().await.new_count, 1);
+    assert!(is_code(
+        f.state
+            .watch
+            .add(request(old, WatchTarget::Video, WatchAction::Notify))
+            .await,
+        listing::ERR_DUPLICATE
+    ));
+
+    // Such an address from version 3.6.0 never found a video. Now it says why.
+    f.state.watch.remove(&watch.id).unwrap();
+    f.state
+        .db
+        .insert_watch(old, "Demo", &watch_config_json(&watch), 0, &[])
+        .unwrap();
+    assert_eq!(f.check().await.failed, 1);
+    let error = f.state.watch.snapshot().unwrap().watches[0]
+        .last_error
+        .clone();
+    assert!(error.unwrap().contains(listing::ERR_ONLY_LISTS));
+}
+
+fn watch_config_json(watch: &Watch) -> String {
+    serde_json::to_string(&watch.config).unwrap()
+}
+
+#[tokio::test]
 async fn channels_read_a_short_window_and_widen_it_after_a_long_break() {
     let f = Fixture::new();
     let ids = |range: std::ops::Range<usize>| -> Vec<String> {
@@ -391,6 +490,112 @@ async fn transcripts_are_tried_again_until_subtitles_appear() {
     assert_eq!(retries(0), 1);
     assert_eq!(retries(Utc::now().timestamp_millis() + 1), 0);
     assert_eq!(retries(0), 0);
+}
+
+#[tokio::test]
+async fn transcripts_that_failed_say_so_and_are_tried_again() {
+    let f = Fixture::new();
+    f.state.watch.spawn_background();
+    f.list_ids(&["old"]);
+    f.follow(PLAYLIST, WatchTarget::Transcript, WatchAction::Download)
+        .await;
+    write_info(&f.path("info.json"), r#"{"en":[{"ext":"vtt"}]}"#);
+    let subtitle = fs::read(f.path("sub.vtt")).unwrap();
+    fs::remove_file(f.path("sub.vtt")).unwrap();
+    f.list_ids(&["old", "new1"]);
+    assert_eq!(f.check().await.new_count, 1);
+    let status = || {
+        let items = f.state.transcript_queue.list_items().unwrap();
+        assert_eq!(items.len(), 1);
+        (items[0].status, items[0].error_msg.clone())
+    };
+    use crate::transcripts::models::TranscriptQueueStatus::{Done, Error};
+    until("the failure is shown", || status().0 == Error).await;
+    let message = status().1.unwrap();
+    assert!(message.contains("HTTP Error 429"), "{message}");
+    assert!(
+        !message.contains("Process error: Process error"),
+        "{message}"
+    );
+    let jobs = f.state.transcript_queue.list_jobs(None, None).unwrap();
+    assert_eq!(jobs[0].status, "failed");
+    until("the first run ends", || {
+        !f.state.transcript_queue.is_running()
+    })
+    .await;
+
+    fs::write(f.path("sub.vtt"), subtitle).unwrap();
+    until("the failure reaches the watch", || {
+        let id = &f.state.db.list_watches().unwrap()[0].id;
+        !f.state
+            .db
+            .list_watch_transcript_retries(id, 0)
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert_eq!(f.check().await.new_count, 0);
+    until("the transcript is saved", || status() == (Done, None)).await;
+}
+
+#[tokio::test]
+async fn queues_that_closing_the_app_interrupted_go_on() {
+    let mut f = Fixture::new();
+    let count = |f: &Fixture, status| {
+        let items = f.state.queue.list_items().unwrap();
+        items.iter().filter(|item| item.status == status).count()
+    };
+    let interrupt = |f: &mut Fixture| {
+        f.state.db.mark_queue_started(true).unwrap();
+        f.state.db.claim_next_queued_item().unwrap().unwrap();
+        f.state = AppState::initialize(f.work.path().join("data"), None).unwrap();
+        Arc::get_mut(&mut f.state.watch).unwrap().pause = Duration::ZERO;
+    };
+    let add = |f: &Fixture, id: &str| {
+        let request = QueueAddRequest {
+            url: format!("https://www.youtube.com/watch?v={id}"),
+            title: None,
+            options: None,
+        };
+        f.state.queue.add_item(request).unwrap();
+    };
+    f.list_ids(&["old"]);
+    let watch = f
+        .follow(PLAYLIST, WatchTarget::Video, WatchAction::Notify)
+        .await;
+    add(&f, "a");
+    add(&f, "b");
+    interrupt(&mut f);
+
+    // Nothing starts by itself for someone who only wants to be told about new videos.
+    f.state.watch.resume_interrupted().await.unwrap();
+    assert!(!f.state.queue.is_running());
+    assert_eq!(count(&f, QueueItemStatus::Queued), 2);
+
+    let mut config = watch.config.clone();
+    config.action = WatchAction::Download;
+    f.state.watch.update(&watch.id, config, true).unwrap();
+    f.state.watch.resume_interrupted().await.unwrap();
+    f.state.queue.wait_until_idle().await;
+    assert_eq!(count(&f, QueueItemStatus::Done), 2);
+
+    // The next video does not wait for the interrupted one, and starts it too.
+    add(&f, "c");
+    interrupt(&mut f);
+    f.list_ids(&["old", "d"]);
+    f.check().await;
+    f.state.queue.wait_until_idle().await;
+    assert_eq!(count(&f, QueueItemStatus::Done), 4);
+
+    // An item that the user added since then has not been started by anyone.
+    add(&f, "e");
+    interrupt(&mut f);
+    add(&f, "f");
+    f.state.watch.resume_interrupted().await.unwrap();
+    f.list_ids(&["old", "d", "g"]);
+    f.check().await;
+    assert!(!f.state.queue.is_running());
+    assert_eq!(count(&f, QueueItemStatus::Queued), 3);
 }
 
 #[tokio::test]

@@ -152,6 +152,18 @@ impl TranscriptQueueManager {
                 .unwrap_or(true)
     }
 
+    /// Whether starting the queue would also start something that the user left waiting.
+    pub fn is_parked(&self) -> AppResult<bool> {
+        Ok(!self.is_running() && self.db.has_parked_transcript_items()?)
+    }
+
+    /// Hands new items to the current run, which also goes on with them after a restart.
+    fn join_running_queue(&self) {
+        if self.runtime.lock().is_ok_and(|rt| rt.accepting_work) {
+            let _ = self.db.mark_transcript_queue_started(true);
+        }
+    }
+
     pub fn subscribe_broadcast(&self) -> broadcast::Receiver<TranscriptEvent> {
         self.events_tx.subscribe()
     }
@@ -325,6 +337,7 @@ impl TranscriptQueueManager {
             &req_json,
             TranscriptQueueStatus::Queued.as_str(),
         )?;
+        self.join_running_queue();
         let item = self.hydrate_record(record);
         self.emit(TranscriptEvent::ItemAdded {
             item: Box::new(item.clone()),
@@ -354,6 +367,7 @@ impl TranscriptQueueManager {
                 &req_json,
                 TranscriptQueueStatus::Queued.as_str(),
             )?;
+            self.join_running_queue();
             let item = self.hydrate_record(record);
             self.emit(TranscriptEvent::ItemAdded {
                 item: Box::new(item.clone()),
@@ -449,6 +463,7 @@ impl TranscriptQueueManager {
 
     pub fn retry_item(&self, item_id: &str) -> AppResult<TranscriptQueueItem> {
         let rec = self.db.retry_transcript_queue_item_atomic(item_id)?;
+        self.join_running_queue();
         let item = self.hydrate_record(rec);
         self.emit(TranscriptEvent::ItemStatusChanged {
             item_id: item.id.clone(),
@@ -461,6 +476,7 @@ impl TranscriptQueueManager {
 
     pub fn retry_failed(&self) -> AppResult<usize> {
         let reset = self.db.reset_failed_transcript_queue_items()?;
+        self.join_running_queue();
         let count = reset.len();
         for rec in reset {
             self.emit(TranscriptEvent::ItemStatusChanged {
@@ -526,6 +542,7 @@ impl TranscriptQueueManager {
             if rt.running {
                 rt.accepting_work = true;
                 drop(rt);
+                self.join_running_queue();
                 return self.summary();
             }
 
@@ -549,6 +566,7 @@ impl TranscriptQueueManager {
             let _ = self.running_watch_tx.send_replace(true);
         }
 
+        self.join_running_queue();
         self.emit(TranscriptEvent::QueueStarted { queued_count });
 
         let manager = Arc::clone(self);
@@ -585,6 +603,7 @@ impl TranscriptQueueManager {
         }
 
         let _ = running_rx.wait_for(|running| !*running).await;
+        self.db.mark_transcript_queue_started(false)?;
 
         let requeued = self
             .runtime
@@ -697,7 +716,8 @@ impl TranscriptQueueManager {
             let created_at = now_utc_iso();
             let result = self
                 .execute_request_with_events(&item.request, Some(item_id.clone()), item_token, None)
-                .await;
+                .await
+                .and_then(reject_failed_run);
 
             // Finalize DB status and clear `active_item_id` atomically under `runtime` lock
             // so `cancel_item` / `remove_item` / `clear` can never observe a stale `'running'` row.
@@ -1077,6 +1097,28 @@ impl TranscriptQueueManager {
 
 fn now_utc_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// A run records the problem of each video and goes on. If that left nothing at all, the item
+/// failed, and the user can see why and try again.
+fn reject_failed_run(report: TranscriptReport) -> AppResult<TranscriptReport> {
+    if report.processed_count != Some(0) || report.existing_count.unwrap_or(0) > 0 {
+        return Ok(report);
+    }
+    let failed = report
+        .skipped
+        .iter()
+        .flatten()
+        .find(|item| matches!(item.reason.as_str(), "error" | "subtitle_download_failed"));
+    let Some(failed) = failed else {
+        return Ok(report);
+    };
+    let detail = failed
+        .error
+        .as_deref()
+        .unwrap_or("Subtitle download failed");
+    let detail = detail.strip_prefix("Process error: ").unwrap_or(detail);
+    Err(AppError::Process(detail.to_string()))
 }
 
 fn build_completed_job_record(

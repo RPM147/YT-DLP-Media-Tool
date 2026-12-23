@@ -61,6 +61,8 @@ pub struct ListedVideo {
     pub title: String,
     pub url: String,
     pub duration: Option<f64>,
+    /// The list does not say whether this is a stream that is still running. Not stored.
+    pub may_be_live: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -77,7 +79,7 @@ pub struct WatchVideo {
     pub wants_transcript: bool,
 }
 
-/// A transcript that had no subtitles yet when it was last tried.
+/// A transcript that could not be saved when it was last tried.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptRetry {
     pub video: WatchVideo,
@@ -321,12 +323,13 @@ impl Database {
         Ok(())
     }
 
-    pub fn finish_watch_transcript(&self, item_id: &str, no_subtitles: bool) -> AppResult<()> {
+    /// Forgets the queue item, or keeps it for another attempt.
+    pub fn finish_watch_transcript(&self, item_id: &str, try_again: bool) -> AppResult<()> {
         self.lock_conn()?.execute(
             "UPDATE watch_videos
              SET transcript_retry = ?2, transcript_item_id = CASE WHEN ?2 THEN ?1 END
              WHERE transcript_item_id = ?1",
-            params![item_id, no_subtitles],
+            params![item_id, try_again],
         )?;
         Ok(())
     }

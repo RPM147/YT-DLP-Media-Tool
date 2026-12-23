@@ -763,12 +763,25 @@ impl QueueManager {
             item: Box::new(item.clone()),
         });
         if should_notify_pool {
-            self.work_notify.notify_one();
+            self.join_running_queue();
         } else if !self.is_running() {
             self.refresh_idle_taskbar();
         }
 
         Ok(item)
+    }
+
+    /// Hands waiting items to the current run, which also goes on with them after a restart.
+    fn join_running_queue(&self) {
+        let _ = self.db.mark_queue_started(true);
+        self.work_notify.notify_one();
+    }
+
+    /// Whether starting the queue would also start something that the user left waiting.
+    pub fn is_parked(&self) -> AppResult<bool> {
+        Ok(!self.is_running()
+            && (self.db.has_parked_queue_items()?
+                || (self.schedule_status().active && self.db.has_queued_items()?)))
     }
 
     pub fn add_items(&self, requests: Vec<QueueAddRequest>) -> AppResult<Vec<QueueItem>> {
@@ -1041,7 +1054,7 @@ impl QueueManager {
         });
 
         if should_notify {
-            self.work_notify.notify_one();
+            self.join_running_queue();
         } else if !self.is_running() {
             self.refresh_idle_taskbar();
         }
@@ -1089,7 +1102,7 @@ impl QueueManager {
         }
 
         if should_notify {
-            self.work_notify.notify_one();
+            self.join_running_queue();
         } else if !self.is_running() {
             self.refresh_idle_taskbar();
         }
@@ -1265,6 +1278,8 @@ impl QueueManager {
             (state.current_run_id, bar_update)
         };
 
+        // From here on, new items mark themselves.
+        let _ = self.db.mark_queue_started(true);
         self.running_flag.store(true, Ordering::Release);
         let _ = self.running_watch_tx.send_replace(true);
         self.apply_taskbar_update(initial_taskbar);
@@ -1305,6 +1320,7 @@ impl QueueManager {
         }
 
         self.wait_until_idle().await;
+        self.db.mark_queue_started(false)?;
 
         let requeued = self
             .runtime
@@ -3761,7 +3777,38 @@ mod tests {
         let item = queue.db.get_queue_item(&id).unwrap().unwrap();
         assert_eq!((item.status.as_str(), item.retry_at), ("cancelled", None));
 
-        // So does removing it.
+        // Only the user's stop leaves the items waiting for the user. Quitting does not.
+        let left = add_url(&queue, "always-flaky-3");
+        assert!(queue.is_parked().unwrap());
+        for quit in [true, false] {
+            queue.start().await.unwrap();
+            wait_for_retry(&mut events).await;
+            let during = add_url(&queue, "always-flaky-4");
+            wait_for_retry(&mut events).await;
+            assert!(!queue.is_parked().unwrap());
+            if quit {
+                queue.cancel_all_nonblocking();
+                finish(&queue).await;
+            } else {
+                queue.stop().await.unwrap();
+            }
+            assert!(queue.db.has_queued_items().unwrap());
+            assert_eq!(queue.is_parked().unwrap(), !quit);
+            queue.remove_item(&during).await.unwrap();
+        }
+        // An interrupted queue still keeps to a start time that the user has set.
+        queue.db.mark_queue_started(true).unwrap();
+        assert!(!queue.is_parked().unwrap());
+        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+        queue
+            .schedule_at_utc(later, "later".into(), "later".into())
+            .unwrap();
+        assert!(queue.is_parked().unwrap());
+        queue.cancel_schedule();
+        queue.remove_item(&left).await.unwrap();
+        assert!(!queue.is_parked().unwrap());
+
+        // Removing the last waiting item ends the run too.
         let removed = add_url(&queue, "always-flaky-2");
         queue.start().await.unwrap();
         wait_for_retry(&mut events).await;

@@ -3,7 +3,7 @@
 
 mod listing;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -30,9 +30,11 @@ use crate::transcripts::service::validate_transcript_request;
 use crate::tray::{OsIntegrationSink, format_new_videos_notification};
 use crate::ytdlp::ResolvedYtDlpRuntime;
 use crate::ytdlp::args::{YtDlpRuntimePaths, build_download_args};
-use crate::ytdlp::models::DownloadOptions;
+use crate::ytdlp::models::{CookieSource, DownloadOptions};
 
-use listing::{ERR_DUPLICATE, fetch_listing, normalize_watch_url};
+use listing::{
+    ERR_DUPLICATE, Listing, fetch_listing, find_channel, is_running_stream, normalize_watch_url,
+};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 const STARTUP_DELAY: Duration = Duration::from_secs(30);
@@ -357,10 +359,35 @@ impl WatchManager {
                     _ = manager.shutdown.cancelled() => return,
                     _ = tokio::time::sleep(delay) => {}
                 }
+                if delay == STARTUP_DELAY {
+                    // On failure the items stay queued, and the page says that they wait.
+                    let _ = manager.resume_interrupted().await;
+                }
                 manager.check_due(Utc::now().timestamp_millis()).await;
                 delay = TICK;
             }
         });
+    }
+
+    /// Goes on with queues that closing the app interrupted, if a watch downloads on its own.
+    /// Without such a watch the user is there to start them again.
+    async fn resume_interrupted(&self) -> AppResult<()> {
+        let automatic = self.db.list_watches()?.iter().any(|watch| {
+            watch.enabled
+                && serde_json::from_str::<WatchConfig>(&watch.config_json)
+                    .is_ok_and(|config| config.action == WatchAction::Download)
+        });
+        if !automatic {
+            return Ok(());
+        }
+        // Starting an empty queue does nothing.
+        if !self.transcripts.is_parked()? {
+            self.transcripts.start().await?;
+        }
+        if !self.queue.is_parked()? {
+            self.queue.start().await?;
+        }
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -436,26 +463,37 @@ impl WatchManager {
 
     /// Reads the list once and remembers it. Only videos that appear later count as new.
     pub async fn add(&self, request: WatchAddRequest) -> AppResult<Watch> {
-        let target = normalize_watch_url(&request.url, request.tab)?;
+        let mut target = normalize_watch_url(&request.url, request.tab)?;
         let mut config = request.config;
         config.sanitize();
         config.validate(&target.url, &self.settings()?)?;
         self.reject_duplicate(&target.url)?;
 
         let _active = self.active.begin();
+        let runtime = (self.runtime)()?;
+        let cookies = &config.options.cookie_source;
+        if target.may_be_channel
+            && let Some(channel) =
+                find_channel(&target.url, cookies, &runtime, self.shutdown.child_token()).await?
+        {
+            target = normalize_watch_url(&channel, request.tab)?;
+        }
         let limit = if target.newest_first {
             CHANNEL_WIDE_LIMIT
         } else {
             PLAYLIST_LIMIT
         };
-        let listing = fetch_listing(
+        let mut listing = fetch_listing(
             &target.url,
             limit,
-            &config.options.cookie_source,
-            &(self.runtime)()?,
+            cookies,
+            &runtime,
             self.shutdown.child_token(),
         )
         .await?;
+        // Only the newest entry can be a stream that is still running.
+        self.drop_running_streams(&mut listing, &HashSet::new(), 1, cookies, &runtime)
+            .await?;
         // The same address may have been added while the list was loading.
         self.reject_duplicate(&target.url)?;
         let record = self.db.insert_watch(
@@ -594,14 +632,26 @@ impl WatchManager {
     }
 
     async fn check_watch(&self, watch: &WatchRecord) -> AppResult<Vec<WatchVideo>> {
-        let newest_first = normalize_watch_url(&watch.url, None)?.newest_first;
+        let target = normalize_watch_url(&watch.url, None)?;
+        let newest_first = target.newest_first;
         let runtime = (self.runtime)()?;
         let config: WatchConfig = serde_json::from_str(&watch.config_json)?;
+        let cookies = &config.options.cookie_source;
+        let known = self.db.known_watch_video_ids(&watch.id)?;
+        // Version 3.6.0 accepted such an address without finding a single video in it.
+        if target.may_be_channel
+            && known.is_empty()
+            && find_channel(&watch.url, cookies, &runtime, self.shutdown.child_token())
+                .await?
+                .is_some()
+        {
+            return Err(AppError::Validation(listing::ERR_ONLY_LISTS.into()));
+        }
         let list = |limit| {
             fetch_listing(
                 &watch.url,
                 limit,
-                &config.options.cookie_source,
+                cookies,
                 &runtime,
                 self.shutdown.child_token(),
             )
@@ -611,13 +661,15 @@ impl WatchManager {
         } else {
             list(PLAYLIST_LIMIT).await?
         };
-        if newest_first && listing.videos.len() > 1 {
-            let known = self.db.known_watch_video_ids(&watch.id)?;
-            // Nothing familiar: the app was closed for long, so older new videos may follow.
-            if !listing.videos.iter().any(|v| known.contains(&v.video_id)) {
-                listing = list(CHANNEL_WIDE_LIMIT).await?;
-            }
+        // Nothing familiar: the app was closed for long, so older new videos may follow.
+        if newest_first
+            && listing.videos.len() > 1
+            && !listing.videos.iter().any(|v| known.contains(&v.video_id))
+        {
+            listing = list(CHANNEL_WIDE_LIMIT).await?;
         }
+        self.drop_running_streams(&mut listing, &known, MAX_AUTOMATIC, cookies, &runtime)
+            .await?;
 
         // The user may have edited or removed the watch in the meantime.
         let Ok(current) = self.find(&watch.id) else {
@@ -638,6 +690,31 @@ impl WatchManager {
                 .record_watch_error(&watch.id, now, &err.to_string())?;
         }
         Ok(found)
+    }
+
+    /// Leaves out streams that have not ended, so that a later check finds the whole recording.
+    /// Asks the site about the first `limit` unknown videos if the list itself does not tell.
+    async fn drop_running_streams(
+        &self,
+        listing: &mut Listing,
+        known: &HashSet<String>,
+        limit: usize,
+        cookies: &CookieSource,
+        runtime: &ResolvedYtDlpRuntime,
+    ) -> AppResult<()> {
+        let unsure: Vec<String> = listing
+            .videos
+            .iter()
+            .filter(|video| video.may_be_live && !known.contains(&video.video_id))
+            .take(limit)
+            .map(|video| video.url.clone())
+            .collect();
+        for url in unsure {
+            if is_running_stream(&url, cookies, runtime, self.shutdown.child_token()).await? {
+                listing.videos.retain(|video| video.url != url);
+            }
+        }
+        Ok(())
     }
 
     /// Queues what the watch asks for after a check.
@@ -721,9 +798,8 @@ impl WatchManager {
     ) -> AppResult<WatchVideoResult> {
         let settings = self.settings()?;
         // Never start what the user left waiting in a stopped queue.
-        let downloads_parked = !self.queue.is_running() && self.db.has_queued_items()?;
-        let transcripts_parked =
-            !self.transcripts.is_running() && self.db.has_queued_transcript_items()?;
+        let downloads_parked = self.queue.is_parked()?;
+        let transcripts_parked = self.transcripts.is_parked()?;
         let mut pending: Vec<String> = self
             .queue
             .list_items()?
@@ -807,7 +883,7 @@ impl WatchManager {
         retries: &[TranscriptRetry],
     ) -> AppResult<()> {
         let settings = self.settings()?;
-        let parked = !self.transcripts.is_running() && self.db.has_queued_transcript_items()?;
+        let parked = self.transcripts.is_parked()?;
         for retry in retries {
             // Reuse the finished queue item. It is gone when the user cleared the queue.
             let reused = retry
@@ -830,26 +906,24 @@ impl WatchManager {
     }
 
     fn on_transcript_event(&self, event: &TranscriptEvent) {
-        let TranscriptEvent::ItemCompleted {
-            item_id: Some(id),
-            report,
-            ..
-        } = event
-        else {
-            return;
+        let (id, try_again) = match event {
+            TranscriptEvent::ItemCompleted {
+                item_id: Some(id),
+                report,
+                ..
+            } => (id, has_no_transcript(report)),
+            TranscriptEvent::ItemFailed {
+                item_id: Some(id), ..
+            } => (id, true),
+            _ => return,
         };
-        let _ = self.db.finish_watch_transcript(id, lacks_subtitles(report));
+        let _ = self.db.finish_watch_transcript(id, try_again);
     }
 }
 
-/// True when nothing was saved only because the video has no matching subtitles yet.
-fn lacks_subtitles(report: &TranscriptReport) -> bool {
-    report.processed_count == Some(0)
-        && report.skipped.as_ref().is_some_and(|skipped| {
-            skipped
-                .iter()
-                .any(|item| item.reason.starts_with("no_") && item.reason.ends_with("_subtitles"))
-        })
+/// True when nothing was saved, most often because the video has no matching subtitles yet.
+fn has_no_transcript(report: &TranscriptReport) -> bool {
+    report.processed_count == Some(0) && report.existing_count.unwrap_or(0) == 0
 }
 
 #[cfg(test)]

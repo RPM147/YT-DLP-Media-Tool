@@ -5,6 +5,7 @@ const ERRORS = {
   WATCH_NOT_A_LIST: "watch.error.notAList",
   WATCH_MIX: "watch.error.mix",
   WATCH_EMPTY: "watch.error.empty",
+  WATCH_ONLY_LISTS: "watch.error.onlyLists",
   WATCH_DUPLICATE: "watch.error.duplicate",
   COOKIE_DB_LOCKED: "watch.error.cookiesLocked",
 } as const;
@@ -23,7 +24,7 @@ export function youtubeChannelTab(raw: string): WatchTab | null {
   } catch {
     return null;
   }
-  if (!/^(www\.|m\.)?youtube\.com$/i.test(url.hostname) || url.searchParams.has("list")) return null;
+  if (!/^(www\.|m\.|music\.)?youtube\.com$/i.test(url.hostname) || url.searchParams.has("list")) return null;
   const match = url.pathname.match(/^\/(?:@[^/]+|(?:channel|c|user)\/[^/]+)(?:\/([^/]+))?/);
   if (!match) return null;
   const tab = match[1]?.toLowerCase();

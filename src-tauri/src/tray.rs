@@ -698,6 +698,9 @@ mod tests {
         assert!(!is_hidden_start(["app.exe"]));
         assert!(!is_hidden_start(["--hidden"]));
         assert!(!is_hidden_start(["app.exe", "--hidden-x"]));
+        // The installer writes the entry again after an update.
+        let command = format!(r#"$INSTDIR\${{MAINBINARYNAME}}.exe" {HIDDEN_START_ARG}'"#);
+        assert!(include_str!("../installer/hooks.nsh").contains(&command));
     }
 
     #[test]

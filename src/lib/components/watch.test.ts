@@ -106,12 +106,14 @@ describe("following channels and playlists", () => {
     expect(youtubeChannelTab("https://www.youtube.com/@demo")).toBe("videos");
     expect(youtubeChannelTab("https://m.youtube.com/channel/UC1/shorts?x=1")).toBe("shorts");
     expect(youtubeChannelTab("https://www.youtube.com/c/demo/streams/")).toBe("streams");
+    expect(youtubeChannelTab("https://music.youtube.com/channel/UC1")).toBe("videos");
     for (const url of [
       "https://www.youtube.com/watch?v=a", "https://www.youtube.com/playlist?list=PL1",
       "https://www.youtube.com/@demo?list=PL1", "https://soundcloud.com/@demo", "not a url",
     ]) expect(youtubeChannelTab(url), url).toBeNull();
     expect(watchErrorText("Validation error: WATCH_DUPLICATE")).toBe("You already follow this address.");
     expect(watchErrorText("COOKIE_DB_LOCKED: chrome (locked)")).toContain("The browser is using its cookies");
+    expect(watchErrorText("Validation error: WATCH_ONLY_LISTS")).toContain("only other lists");
     expect(watchErrorText("Validation error: WATCH_OTHER")).toBeNull();
     expect(watchErrorText("HTTP Error 500")).toBeNull();
   });
@@ -262,6 +264,32 @@ describe("following channels and playlists", () => {
     choose("Check for new videos", "24");
     await vi.waitFor(() => expect(settingsStore.data.watch_interval_hours).toBe(24));
     await unmount(page);
+  });
+
+  it("says when a stopped queue holds up automatic downloads, and starts it", async () => {
+    const demo = watch("demo");
+    demo.config.action = "download";
+    demo.config.target = "both";
+    replies.subscribe_watch_events = { watches: [demo], videos: [] };
+    replies.start_queue = { ...queueStore.summary, running: true, queued: 1 };
+    mount(WatchPage, { target: document.body });
+    await watchesStore.init();
+    const waits = () => document.body.textContent!.match(/Items are waiting in the \w+ queue/g) ?? [];
+    flushSync();
+    expect(waits()).toEqual([]);
+
+    queueStore.summary = { ...queueStore.summary, queued: 1 };
+    transcriptsStore.summary = { ...transcriptsStore.summary, queued: 2 };
+    flushSync();
+    expect(waits()).toHaveLength(2);
+    button("Start Queue").click();
+    await vi.waitFor(() => { flushSync(); expect(waits()).toEqual(["Items are waiting in the transcript queue"]); });
+    expect(sent("start_queue")).toHaveLength(1);
+
+    // It is no surprise to someone who starts the queue anyway.
+    watchesStore.watches = [{ ...demo, config: { ...demo.config, action: "queue" } }];
+    flushSync();
+    expect(waits()).toEqual([]);
   });
 
   it("opens from a playlist, and Escape closes only the topmost dialog", async () => {

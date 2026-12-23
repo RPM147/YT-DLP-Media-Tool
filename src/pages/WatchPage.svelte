@@ -3,7 +3,7 @@
   import ErrorNotice from "../lib/components/ErrorNotice.svelte";
   import Icon from "../lib/components/Icon.svelte";
   import { t } from "../lib/i18n/index.svelte";
-  import { settingsStore, watchesStore } from "../lib/stores";
+  import { queueStore, settingsStore, transcriptsStore, watchesStore } from "../lib/stores";
   import { formatDuration, formatIsoTimestamp } from "../lib/utils/format";
   import { watchErrorText } from "../lib/utils/watch";
 
@@ -20,6 +20,14 @@
   let toDownload = $derived(chosen.filter((video) => video.wants_video));
   let toTranscribe = $derived(chosen.filter((video) => video.wants_transcript));
   let allSelected = $derived(chosen.length > 0 && chosen.length === watchesStore.videos.length);
+
+  let automatic = $derived(
+    watchesStore.watches.filter((watch) => watch.enabled && watch.config.action === "download")
+  );
+  let downloadsWait = $derived(automatic.some((watch) => watch.config.target !== "transcript") &&
+    !queueStore.summary.running && queueStore.summary.queued > 0);
+  let transcriptsWait = $derived(automatic.some((watch) => watch.config.target !== "video") &&
+    !transcriptsStore.summary.running && transcriptsStore.summary.queued > 0);
 
   function follow(event: SubmitEvent) {
     event.preventDefault();
@@ -83,6 +91,20 @@
       </button>
     </div>
   </section>
+
+  {#each [
+    { waits: downloadsWait, text: t("watch.downloadsWait"), start: () => queueStore.start() },
+    { waits: transcriptsWait, text: t("watch.transcriptsWait"), start: () => transcriptsStore.startQueue() },
+  ] as queue (queue.text)}
+    {#if queue.waits}
+      <div role="status" class="panel-card flex flex-wrap items-center justify-between gap-3 p-3.5 text-xs">
+        <span class="min-w-0 flex-1" style="color: var(--yellow);">{queue.text}</span>
+        <button type="button" class="btn-secondary px-3 py-1.5 text-xs" onclick={() => void queue.start()}>
+          {t("queue.start")}
+        </button>
+      </div>
+    {/if}
+  {/each}
 
   {#if watchesStore.videos.length}
     <section class="panel-card space-y-3 p-4" aria-labelledby="watch-new-title">

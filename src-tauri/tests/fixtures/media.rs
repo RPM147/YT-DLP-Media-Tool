@@ -260,6 +260,18 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
                 let Ok(entries) = fs::read_to_string(files[0]) else {
                     fail("Unable to download webpage: HTTP Error 500");
                 };
+                // The old form of a channel address leads to its tabs.
+                let tabs = Path::new(files[0]).with_extension("txt.tabs").exists();
+                if tabs && url.ends_with("/DemoChannel") {
+                    println!(r#"{{"channel_id":"UCdemo","entries":[{{"entries":[]}}]}}"#);
+                    return Ok(());
+                }
+                // A single video from the list. Its page tells more than the list does.
+                let quoted = format!(r#""url":"{url}""#);
+                if let Some(entry) = entries.lines().find(|line| line.contains(&quoted)) {
+                    println!("{}", entry.replace("page_live_status", "live_status"));
+                    return Ok(());
+                }
                 if entries == "slow" {
                     thread::sleep(super::SLEEP);
                 }
@@ -269,6 +281,9 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
                 return Ok(());
             }
             if has("--write-subs") || has("--write-auto-subs") {
+                if !Path::new(files[2]).exists() {
+                    fail("Unable to download video subtitles for 'en': HTTP Error 429: Too Many Requests");
+                }
                 let output = args.windows(2).find(|pair| pair[0] == "-o").unwrap();
                 fs::copy(files[2], Path::new(&output[1]).with_file_name("new1.en.vtt"))?;
                 return Ok(());

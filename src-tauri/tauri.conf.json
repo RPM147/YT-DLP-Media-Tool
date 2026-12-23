@@ -47,6 +47,7 @@
         "uninstallerIcon": "icons/icon.ico",
         "languages": ["English", "Turkish"],
         "displayLanguageSelector": true,
+        "installerHooks": "installer/hooks.nsh",
         "compression": "lzma"
       }
     },
