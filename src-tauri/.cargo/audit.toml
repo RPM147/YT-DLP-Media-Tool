@@ -1,0 +1,9 @@
+# Read by `cargo audit`. Ignore only what cannot reach the Windows x64 build, one id at a time.
+[advisories]
+ignore = [
+    # zbus is a Linux D-Bus client. The notification, opener and single-instance plugins list it for
+    # Linux only, and their latest versions still require the affected zbus 5.
+    # Check: cargo tree --target x86_64-pc-windows-msvc -i zbus@5.19.0 (prints no tree)
+    # Remove this entry once the plugins use zbus 6.9.0 or later.
+    "RUSTSEC-2026-0724",
+]
