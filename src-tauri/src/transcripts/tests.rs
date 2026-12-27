@@ -2210,7 +2210,10 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
     tokio::time::timeout(Duration::from_secs(3), ch1_started.notified())
         .await
         .expect("ch1 restarted");
-    let requeued = tq.stop().await.expect("stop");
+    assert!(tq.start_unattended(&[]).await.unwrap());
+    let (requeued, unattended) = tokio::join!(biased; tq.stop(), tq.start_unattended(&[]));
+    let requeued = requeued.expect("stop");
+    assert!(!unattended.unwrap());
     assert_eq!(requeued, 1);
     let after_stop = tq.list_items().expect("after stop");
     assert_eq!(
@@ -2219,8 +2222,17 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
     );
 
     // The user stopped it, so it waits for the user. Quitting the app does not have that meaning.
-    assert!(tq.is_parked().unwrap());
-    tq.start().await.expect("start again");
+    assert!(!tq.start_unattended(&[]).await.unwrap());
+    assert!(
+        !tq.start_unattended(std::slice::from_ref(&i2.id))
+            .await
+            .unwrap()
+    );
+    assert!(
+        tq.start_unattended(std::slice::from_ref(&i1.id))
+            .await
+            .unwrap()
+    );
     tokio::time::timeout(Duration::from_secs(3), ch1_started.notified())
         .await
         .expect("ch1 started again");
@@ -2237,7 +2249,7 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
     }
     let queued = tq.summary().unwrap().queued;
     assert_eq!((tq.is_running(), queued), (false, 2));
-    assert!(!tq.is_parked().unwrap());
+    assert!(!db.has_parked_transcript_items(&[]).unwrap());
     assert!(tq.remove_item(&i3.id).await.unwrap());
 
     // Simulate crash while an item is 'running' -> reopen recovers to 'queued'

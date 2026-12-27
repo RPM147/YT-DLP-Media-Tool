@@ -19,6 +19,7 @@ import { errorSummary } from "../utils/errorHints";
 import { watchErrorText } from "../utils/watch";
 import { logsStore } from "./logs.svelte";
 import { toastStore } from "./toast.svelte";
+import { uiStore } from "./ui.svelte";
 
 /** `watch` is set when an existing watch is edited. */
 export type WatchEditor = { url: string; watch: Watch | null };
@@ -92,6 +93,27 @@ class WatchesStore {
     await this.run(() => updateWatch(watch.id, watch.config, enabled));
   }
 
+  async retryWithSelectedCookies(watch: Watch): Promise<void> {
+    let saved = false;
+    await this.run(async () => {
+      const cookie_source = { ...uiStore.cookieSource };
+      const config = {
+        ...watch.config,
+        options: { ...watch.config.options, cookie_source },
+        transcript: { ...watch.config.transcript, cookie_source },
+      };
+      await updateWatch(watch.id, config, watch.enabled);
+      saved = true;
+    });
+    if (!saved) return;
+    // Not `check()`, which does nothing while another check runs. The page stays usable meanwhile.
+    try {
+      await this.checkAndReport(watch.id);
+    } catch (err) {
+      this.report(err);
+    }
+  }
+
   async remove(watch: Watch): Promise<void> {
     await this.run(() => removeWatch(watch.id));
   }
@@ -100,15 +122,19 @@ class WatchesStore {
     if (this.checking) return;
     this.checking = true;
     try {
-      const { new_count, failed } = await checkWatches(id);
-      if (failed) toastStore.warning(t("watch.checkFailedToast", { count: failed }));
-      else if (new_count) toastStore.success(t("watch.foundToast", { count: new_count }));
-      else toastStore.info(t("watch.nothingNewToast"));
+      await this.checkAndReport(id);
     } catch (err) {
       this.report(err);
     } finally {
       this.checking = false;
     }
+  }
+
+  private async checkAndReport(id: string | null): Promise<void> {
+    const { new_count, failed } = await checkWatches(id);
+    if (failed) toastStore.warning(t("watch.checkFailedToast", { count: failed }));
+    else if (new_count) toastStore.success(t("watch.foundToast", { count: new_count }));
+    else toastStore.info(t("watch.nothingNewToast"));
   }
 
   async handle(videos: WatchVideo[], action: WatchVideoAction): Promise<void> {

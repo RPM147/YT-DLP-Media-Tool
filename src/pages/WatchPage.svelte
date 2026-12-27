@@ -215,7 +215,11 @@
             {#if text}
               <p class="badge-red rounded-xl px-3.5 py-2.5 text-xs">{text}</p>
             {:else}
-              <ErrorNotice message={watch.last_error} />
+              <ErrorNotice
+                message={watch.last_error}
+                itemCookies={watch.config.options.cookie_source}
+                onRetryWithCookies={() => watchesStore.retryWithSelectedCookies(watch)}
+              />
             {/if}
           {/if}
         </article>

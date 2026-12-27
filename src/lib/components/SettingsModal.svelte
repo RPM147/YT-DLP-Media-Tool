@@ -69,16 +69,20 @@
   let autostart = $state(false);
 
   let autostartRead: symbol | null = null;
+  let autostartReset = false;
 
   // Read once each time the window opens, so that switching tabs keeps an unsaved change.
   $effect(() => {
     if (!open) {
       autostartRead = null;
       savedAutostart = null;
-    } else if (activeTab === "general" && !autostartRead && isTauriRuntime()) {
+      autostartReset = false;
+    } else if (!autostartRead && isTauriRuntime()) {
       const read = (autostartRead = Symbol());
       void getAutostart().then((enabled) => {
-        if (read === autostartRead) savedAutostart = autostart = enabled;
+        if (read !== autostartRead || savedAutostart !== null) return;
+        savedAutostart = enabled;
+        if (!autostartReset) autostart = enabled;
       }).catch((err) => {
         logsStore.append("app", "warn", `Startup entry could not be read: ${parseAppError(err).message}`);
       });
@@ -333,7 +337,7 @@
       toastStore.warning(t("options.selectCategory"));
       return;
     }
-    if (savedAutostart !== null && autostart !== savedAutostart) {
+    if (savedAutostart === null ? autostartReset : autostart !== savedAutostart) {
       try {
         await setAutostart(autostart);
         savedAutostart = autostart;
@@ -361,6 +365,7 @@
       download_path: draft.download_path || defaults.download_path,
       transcript_output_path: draft.transcript_output_path || defaults.transcript_output_path,
     };
+    autostartReset = autostartRead !== null;
     autostart = false;
     previewVisuals();
   }

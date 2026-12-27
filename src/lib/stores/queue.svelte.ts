@@ -233,6 +233,13 @@ class QueueStore {
         break;
 
       case "queue_started":
+        for (const item of this.items) {
+          if (item.status === "queued" && (item.retry_at != null || item.retry_count)) {
+            item.retry_count = 0;
+            item.retry_at = null;
+            item.error_msg = null;
+          }
+        }
         this.summary = {
           ...this.summary,
           running: true,

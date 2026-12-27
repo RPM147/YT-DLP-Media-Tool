@@ -20,7 +20,7 @@ use crate::queue::{QueueAddRequest, QueueItemStatus, QueueManager, normalize_que
 use crate::storage::AppSettings;
 use crate::storage::db::Database;
 pub use crate::storage::watches::WatchVideo;
-use crate::storage::watches::{TranscriptRetry, WatchRecord};
+use crate::storage::watches::{TranscriptRetry, WatchRecord, WatchRetry};
 use crate::tools::ToolSearchConfig;
 use crate::transcripts::models::{
     TranscriptEvent, TranscriptQueueAddRequest, TranscriptReport, TranscriptRequest,
@@ -363,7 +363,7 @@ impl WatchManager {
                     // On failure the items stay queued, and the page says that they wait.
                     let _ = manager.resume_interrupted().await;
                 }
-                manager.check_due(Utc::now().timestamp_millis()).await;
+                manager.check_due(|| Utc::now().timestamp_millis()).await;
                 delay = TICK;
             }
         });
@@ -381,12 +381,8 @@ impl WatchManager {
             return Ok(());
         }
         // Starting an empty queue does nothing.
-        if !self.transcripts.is_parked()? {
-            self.transcripts.start().await?;
-        }
-        if !self.queue.is_parked()? {
-            self.queue.start().await?;
-        }
+        self.transcripts.start_unattended(&[]).await?;
+        self.queue.start_unattended(&[]).await?;
         Ok(())
     }
 
@@ -520,9 +516,7 @@ impl WatchManager {
 
     fn find(&self, id: &str) -> AppResult<WatchRecord> {
         self.db
-            .list_watches()?
-            .into_iter()
-            .find(|watch| watch.id == id)
+            .get_watch(id)?
             .ok_or_else(|| AppError::Validation(format!("Watch not found: '{id}'")))
     }
 
@@ -556,11 +550,12 @@ impl WatchManager {
                 .filter(|watch| watch.enabled)
                 .collect(),
         };
-        Ok(self.check_all(watches).await.0)
+        Ok(self.check_all(watches, id.is_some()).await.0)
     }
 
-    async fn check_due(&self, now: i64) {
+    async fn check_due(&self, clock: impl FnOnce() -> i64) {
         let _guard = self.check_lock.lock().await;
+        let now = clock();
         let Ok(settings) = self.settings() else {
             return;
         };
@@ -586,7 +581,7 @@ impl WatchManager {
         if due.is_empty() {
             return;
         }
-        let (_, titles) = self.check_all(due).await;
+        let (_, titles) = self.check_all(due, false).await;
         if !titles.is_empty() {
             let (title, body) = format_new_videos_notification(settings.language, &titles);
             let sink = self
@@ -598,7 +593,11 @@ impl WatchManager {
         }
     }
 
-    async fn check_all(&self, watches: Vec<WatchRecord>) -> (WatchCheckSummary, Vec<String>) {
+    async fn check_all(
+        &self,
+        watches: Vec<WatchRecord>,
+        allow_paused: bool,
+    ) -> (WatchCheckSummary, Vec<String>) {
         let _active = self.active.begin();
         let mut summary = WatchCheckSummary::default();
         let mut titles = Vec::new();
@@ -609,8 +608,16 @@ impl WatchManager {
                     _ = tokio::time::sleep(self.pause) => {}
                 }
             }
-            self.set_checking(Some(&watch.id));
-            match self.check_watch(watch).await {
+            let result = match self.db.get_watch(&watch.id) {
+                Ok(None) => continue,
+                Ok(Some(current)) if !allow_paused && !current.enabled => continue,
+                Ok(Some(current)) => {
+                    self.set_checking(Some(&current.id));
+                    self.check_watch(&current, allow_paused).await
+                }
+                Err(err) => Err(err),
+            };
+            match result {
                 Ok(found) => {
                     summary.new_count += found.len();
                     titles.extend(found.into_iter().map(|video| video.title));
@@ -631,7 +638,11 @@ impl WatchManager {
         (summary, titles)
     }
 
-    async fn check_watch(&self, watch: &WatchRecord) -> AppResult<Vec<WatchVideo>> {
+    async fn check_watch(
+        &self,
+        watch: &WatchRecord,
+        allow_paused: bool,
+    ) -> AppResult<Vec<WatchVideo>> {
         let target = normalize_watch_url(&watch.url, None)?;
         let newest_first = target.newest_first;
         let runtime = (self.runtime)()?;
@@ -672,9 +683,12 @@ impl WatchManager {
             .await?;
 
         // The user may have edited or removed the watch in the meantime.
-        let Ok(current) = self.find(&watch.id) else {
+        let Some(current) = self.db.get_watch(&watch.id)? else {
             return Ok(Vec::new());
         };
+        if !allow_paused && !current.enabled {
+            return Ok(Vec::new());
+        }
         let config: WatchConfig = serde_json::from_str(&current.config_json)?;
         let now = Utc::now().timestamp_millis();
         let found = self.db.record_watch_check(
@@ -797,9 +811,6 @@ impl WatchManager {
         start: bool,
     ) -> AppResult<WatchVideoResult> {
         let settings = self.settings()?;
-        // Never start what the user left waiting in a stopped queue.
-        let downloads_parked = self.queue.is_parked()?;
-        let transcripts_parked = self.transcripts.is_parked()?;
         let mut pending: Vec<String> = self
             .queue
             .list_items()?
@@ -813,7 +824,7 @@ impl WatchManager {
             .map(|item| normalize_queue_url(&item.url))
             .collect();
 
-        let (mut downloads, mut transcripts) = (false, false);
+        let (mut downloads, mut transcripts) = (Vec::new(), Vec::new());
         let mut added = 0;
         let mut failure = None;
         for delivery in deliveries {
@@ -822,20 +833,19 @@ impl WatchManager {
                 if delivery.download {
                     let key = normalize_queue_url(&video.url);
                     if !pending.contains(&key) {
-                        self.queue.add_item(QueueAddRequest {
+                        let item = self.queue.add_item(QueueAddRequest {
                             url: video.url.clone(),
                             title: Some(video.title.clone()),
                             options: Some(delivery.config.download_options(&video.url, &settings)),
                         })?;
                         pending.push(key);
-                        downloads = true;
+                        downloads.push(item.id);
                     }
                     self.db
                         .settle_watch_video(&video.watch_id, &video.video_id, true, false)?;
                 }
                 if delivery.transcript {
-                    self.queue_transcript(delivery.config, video, &settings)?;
-                    transcripts = true;
+                    transcripts.push(self.queue_transcript(delivery.config, video, &settings)?);
                 }
                 Ok(())
             })();
@@ -845,20 +855,18 @@ impl WatchManager {
             }
         }
 
-        if start && downloads && !downloads_parked {
-            self.queue.start().await?;
+        let mut waiting = false;
+        if start && !downloads.is_empty() {
+            waiting = !self.queue.start_unattended(&downloads).await?;
         }
-        if start && transcripts && !transcripts_parked {
-            self.transcripts.start().await?;
+        if start && !transcripts.is_empty() {
+            waiting |= !self.transcripts.start_unattended(&transcripts).await?;
         }
         // Videos that could not be added stay in the list.
         if let Some(err) = failure {
             return Err(err);
         }
-        Ok(WatchVideoResult {
-            added,
-            waiting: (downloads && downloads_parked) || (transcripts && transcripts_parked),
-        })
+        Ok(WatchVideoResult { added, waiting })
     }
 
     fn queue_transcript(
@@ -866,15 +874,17 @@ impl WatchManager {
         config: &WatchConfig,
         video: &WatchVideo,
         settings: &AppSettings,
-    ) -> AppResult<()> {
-        let item = self.transcripts.add_item(TranscriptQueueAddRequest {
-            url: video.url.clone(),
-            request: Some(config.transcript_request(&video.url, settings)),
-        })?;
+    ) -> AppResult<String> {
+        let item = self.transcripts.add_item_with_watch(
+            TranscriptQueueAddRequest {
+                url: video.url.clone(),
+                request: Some(config.transcript_request(&video.url, settings)),
+            },
+            Some(video),
+        )?;
         self.db
-            .set_watch_transcript_item(&video.watch_id, &video.video_id, &item.id)?;
-        self.db
-            .settle_watch_video(&video.watch_id, &video.video_id, false, true)
+            .settle_watch_video(&video.watch_id, &video.video_id, false, true)?;
+        Ok(item.id)
     }
 
     async fn retry_transcripts(
@@ -883,24 +893,21 @@ impl WatchManager {
         retries: &[TranscriptRetry],
     ) -> AppResult<()> {
         let settings = self.settings()?;
-        let parked = self.transcripts.is_parked()?;
+        let mut added = Vec::new();
         for retry in retries {
-            // Reuse the finished queue item. It is gone when the user cleared the queue.
-            let reused = retry
-                .item_id
-                .as_deref()
-                .filter(|id| self.transcripts.retry_item(id).is_ok());
-            match reused {
-                Some(id) => self.db.set_watch_transcript_item(
-                    &retry.video.watch_id,
-                    &retry.video.video_id,
-                    id,
-                )?,
-                None => self.queue_transcript(config, &retry.video, &settings)?,
+            match self.db.retry_watch_transcript(retry)? {
+                WatchRetry::Pending => {}
+                WatchRetry::Requeued(id) => {
+                    self.transcripts.item_requeued(&id);
+                    added.push(id);
+                }
+                WatchRetry::Missing => {
+                    added.push(self.queue_transcript(config, &retry.video, &settings)?);
+                }
             }
         }
-        if config.action != WatchAction::Queue && !parked {
-            self.transcripts.start().await?;
+        if config.action != WatchAction::Queue && !added.is_empty() {
+            self.transcripts.start_unattended(&added).await?;
         }
         Ok(())
     }

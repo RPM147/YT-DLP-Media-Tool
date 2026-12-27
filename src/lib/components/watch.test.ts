@@ -179,6 +179,70 @@ describe("following channels and playlists", () => {
     await unmount(modal);
   });
 
+  it("selects changed cookies while adding a list and respects subsequent choices", async () => {
+    uiStore.cookieSource = { kind: "file", path: "D:/one/cookies.txt" };
+    watchesStore.openAdd("https://example.org/list");
+    const modal = mount(WatchModal, { target: document.body, props: { editor: watchesStore.editor! } });
+    flushSync();
+    const cookies = select("Cookies");
+    expect(cookies.value).toBe("start");
+    uiStore.cookieSource = { kind: "file", path: "D:/two/cookies.txt" };
+    flushSync();
+    expect(cookies.value).toBe("current");
+    expect(Array.from(cookies.options, (option) => option.textContent).slice(1))
+      .toEqual(["D:/one/cookies.txt", "D:/two/cookies.txt"]);
+    choose("Cookies", "none");
+    uiStore.cookieSource = { ...uiStore.cookieSource };
+    flushSync();
+    expect(cookies.value).toBe("none");
+    uiStore.cookieSource = { kind: "browser", browser: "firefox", profile: null };
+    flushSync();
+    expect(cookies.value).toBe("current");
+    uiStore.cookieSource = { kind: "none" };
+    flushSync();
+    expect(cookies.value).toBe("none");
+    uiStore.cookieSource = { kind: "file", path: "D:/one/cookies.txt" };
+    flushSync();
+    expect(cookies.value).toBe("start");
+    expect(cookies.options).toHaveLength(2);
+    await unmount(modal);
+  });
+
+  it("saves both cookie sources before checking a paused list and reports a failed save", async () => {
+    const demo = watch("demo", { enabled: false, last_error: "ERROR: Private video. Sign in if you have access" });
+    demo.config.options.cookie_source = { kind: "file", path: "D:/old/cookies.txt" };
+    const cookie_source = { kind: "file" as const, path: "D:/new/cookies.txt" };
+    uiStore.cookieSource = cookie_source;
+    watchesStore.applySnapshot({ watches: [demo], videos: [] });
+    const page = mount(WatchPage, { target: document.body });
+    flushSync();
+    const retry = button("Retry with cookies.txt cookies");
+    replies.update_watch = new Error("save failed");
+    retry.click();
+    await vi.waitFor(() => expect(toastStore.items.at(-1)?.message).toContain("save failed"));
+    expect(sent("check_watches")).toEqual([]);
+    expect(sent("update_watch")).toEqual([{
+      id: demo.id, enabled: false,
+      config: {
+        ...demo.config,
+        options: { ...demo.config.options, cookie_source },
+        transcript: { ...demo.config.transcript, cookie_source },
+      },
+    }]);
+    let saved!: () => void;
+    replies.update_watch = new Promise<void>((done) => { saved = done; });
+    flushSync();
+    retry.click();
+    expect(sent("check_watches")).toEqual([]);
+    // A check already in progress must not swallow the retry after the save.
+    watchesStore.checking = true;
+    saved();
+    await vi.waitFor(() => expect(sent("check_watches")).toEqual([{ id: demo.id }]));
+    expect(watchesStore.checking).toBe(true);
+    expect(sent("update_watch")).toHaveLength(2);
+    await unmount(page);
+  });
+
   it("edits a watch without touching settings that were not changed", async () => {
     const demo = watch("demo");
     demo.config.options.cookie_source = { kind: "file", path: "D:/cookies.txt" };
@@ -397,6 +461,31 @@ describe("automatic retries", () => {
     });
     expect(sent("retry_queue_item")).toEqual([{ itemId: "one" }]);
     await unmount(page);
+  });
+
+  it.each([true, false])("resets startup from another tab (save before read: %s)", async (saveEarly) => {
+    let resolve!: (enabled: boolean) => void;
+    replies.get_autostart = new Promise<boolean>((done) => { resolve = done; });
+    uiStore.openSettings("advanced");
+    const comp = mount(SettingsModal, { target: document.body });
+    flushSync();
+    expect(sent("get_autostart")).toHaveLength(1);
+    button("Reset Defaults").click();
+    if (!saveEarly) {
+      uiStore.openSettings("general");
+      flushSync();
+      resolve(true);
+      const box = Array.from(document.querySelectorAll("label"))
+        .find((node) => node.textContent?.includes("Start with Windows"))!.querySelector("input")!;
+      await vi.waitFor(() => { flushSync(); expect(box.disabled).toBe(false); });
+      expect(box.checked).toBe(false);
+    }
+    button("Save").click();
+    if (saveEarly) resolve(true);
+    await vi.waitFor(() => expect(uiStore.settingsOpen).toBe(false));
+    expect(sent("get_autostart")).toHaveLength(1);
+    expect(sent("set_autostart")).toEqual([{ enabled: false }]);
+    await unmount(comp);
   });
 
   it("reads and changes the Windows startup entry", async () => {

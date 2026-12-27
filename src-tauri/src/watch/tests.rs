@@ -371,9 +371,27 @@ async fn automatic_downloads_respect_a_stopped_queue_and_the_current_proxy() {
             options: None,
         })
         .unwrap();
-    f.list_ids(&["old", "a", "b", "c", "d"]);
+    let mut config = watch.config.clone();
+    config.action = WatchAction::Notify;
+    f.state.watch.update(&watch.id, config, true).unwrap();
+    f.list_ids(&["old", "a", "b", "c", "d", "e"]);
     f.check().await;
-    assert_eq!(f.state.queue.list_items().unwrap().len(), 2);
+    let refs = ["d", "e"].map(|id| WatchVideoRef {
+        watch_id: watch.id.clone(),
+        video_id: id.into(),
+    });
+    let result = f
+        .state
+        .watch
+        .handle_videos(refs.into(), WatchVideoAction::Download)
+        .await
+        .unwrap();
+    assert!(result.waiting);
+    let items = f.state.queue.list_items().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[1].status, QueueItemStatus::Queued);
+    assert_eq!(items[2].status, QueueItemStatus::Queued);
+    assert!(!f.state.queue.is_running());
     assert!(f.new_ids().is_empty());
 }
 
@@ -435,6 +453,49 @@ fn write_info(path: &Path, subtitles: &str) {
         ),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn watch_retries_link_pending_transcripts_and_only_replace_missing_ones() {
+    let f = Fixture::new();
+    f.list_ids(&["old"]);
+    let watch = f
+        .follow(PLAYLIST, WatchTarget::Transcript, WatchAction::Queue)
+        .await;
+    f.list_ids(&["old", "new"]);
+    f.check().await;
+    let db = &f.state.db;
+    let queue = &f.state.transcript_queue;
+    let id = queue.list_items().unwrap()[0].id.clone();
+    let retry = || db.list_watch_transcript_retries(&watch.id, 0).unwrap();
+    for status in ["queued", "running", "error"] {
+        db.update_transcript_queue_item_status(&id, status, Some("original"))
+            .unwrap();
+        let before = db.get_transcript_queue_item(&id).unwrap().unwrap();
+        db.finish_watch_transcript(&id, true).unwrap();
+        assert_eq!(retry().len(), 1);
+        f.check().await;
+        assert!(retry().is_empty());
+        assert!(!queue.is_running());
+        assert_eq!(queue.list_items().unwrap().len(), 1);
+        let after = db.get_transcript_queue_item(&id).unwrap().unwrap();
+        if status == "error" {
+            assert_eq!(after.status, "queued");
+            assert!(after.error_msg.is_none());
+        } else {
+            assert_eq!(after, before);
+        }
+    }
+    db.finish_watch_transcript(&id, true).unwrap();
+    queue.remove_item(&id).await.unwrap();
+    f.check().await;
+    let items = queue.list_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_ne!(items[0].id, id);
+    assert!(!queue.is_running());
+    assert!(retry().is_empty());
+    db.finish_watch_transcript(&items[0].id, true).unwrap();
+    assert_eq!(retry().len(), 1);
 }
 
 #[tokio::test]
@@ -599,6 +660,45 @@ async fn queues_that_closing_the_app_interrupted_go_on() {
 }
 
 #[tokio::test]
+async fn batch_checks_skip_removed_and_paused_watches_even_after_listing() {
+    let f = Fixture::new();
+    f.list_ids(&["old"]);
+    let paused = f
+        .follow(PLAYLIST, WatchTarget::Video, WatchAction::Queue)
+        .await;
+    let gone = f
+        .follow(CHANNEL, WatchTarget::Video, WatchAction::Notify)
+        .await;
+    let stale = f.state.db.list_watches().unwrap();
+    let manager = &f.state.watch;
+    manager
+        .update(&paused.id, paused.config.clone(), false)
+        .unwrap();
+    manager.remove(&gone.id).unwrap();
+    f.list_ids(&["old", "new"]);
+    let (summary, _) = manager.check_all(stale.clone(), false).await;
+    assert_eq!(
+        (summary.checked, summary.failed, f.limits().len()),
+        (0, 0, 2)
+    );
+    let before = manager.find(&paused.id).unwrap();
+    assert!(
+        manager
+            .check_watch(&stale[0], false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(manager.find(&paused.id).unwrap(), before);
+    assert!(f.state.queue.list_items().unwrap().is_empty());
+    assert_eq!(f.check().await.checked, 0);
+    let one = manager.check_now(Some(&paused.id)).await.unwrap();
+    assert_eq!((one.checked, one.new_count), (1, 1));
+    assert_eq!(f.state.queue.list_items().unwrap().len(), 1);
+    assert!(!manager.find(&paused.id).unwrap().enabled);
+}
+
+#[tokio::test]
 async fn the_timer_checks_what_is_due_and_notifies_once() {
     let f = Fixture::new();
     let sink = Arc::new(RecordingSink::default());
@@ -611,10 +711,16 @@ async fn the_timer_checks_what_is_due_and_notifies_once() {
         .await;
     f.list_ids(&["old", "a", "b"]);
     let now = Utc::now().timestamp_millis();
-    f.state.watch.check_due(now + 5 * HOUR_MS).await;
+    f.state
+        .watch
+        .check_due(|| {
+            assert!(f.state.watch.check_lock.try_lock().is_err());
+            now + 5 * HOUR_MS
+        })
+        .await;
     assert_eq!(f.limits().len(), 2, "six hours have not passed");
 
-    f.state.watch.check_due(now + 7 * HOUR_MS).await;
+    f.state.watch.check_due(|| now + 7 * HOUR_MS).await;
     let notes = sink.0.lock().unwrap().clone();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].0, "4 new videos");
@@ -626,12 +732,12 @@ async fn the_timer_checks_what_is_due_and_notifies_once() {
     f.state.watch.update(&first.id, config, false).unwrap();
     fs::remove_file(f.path("list.txt")).unwrap();
     let calls = f.limits().len();
-    f.state.watch.check_due(now - HOUR_MS).await;
+    f.state.watch.check_due(|| now - HOUR_MS).await;
     assert_eq!(f.limits().len(), calls + 1);
     let now = Utc::now().timestamp_millis();
-    f.state.watch.check_due(now + HOUR_MS / 2).await;
+    f.state.watch.check_due(|| now + HOUR_MS / 2).await;
     assert_eq!(f.limits().len(), calls + 1);
-    f.state.watch.check_due(now + 2 * HOUR_MS).await;
+    f.state.watch.check_due(|| now + 2 * HOUR_MS).await;
     assert_eq!(f.limits().len(), calls + 2);
     assert_eq!(sink.0.lock().unwrap().len(), 1);
 }

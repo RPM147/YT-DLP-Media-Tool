@@ -342,14 +342,14 @@ describe("Svelte 5 component rendering and user interactions", () => {
       release_url: "https://example.org", update_available: true };
     toolsStore.verifiedAppUpdate = { path: "setup.exe", version: "3.6.2", sha256: "ab".repeat(32),
       installer_name: "setup.exe", latest_tag: "v3.6.2", size_bytes: 1024 };
-    const invoke = vi.fn().mockResolvedValue(undefined);
+    const invoke = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(undefined);
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
     uiStore.openSettings("tools");
     const comp = mount(SettingsModal, { target: document.body });
     flushSync();
     findButton("Launch Installer & Quit").click();
     flushSync();
-    expect(invoke).not.toHaveBeenCalled();
+    expect(invoke.mock.calls).toEqual([["get_autostart", undefined]]);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("Studio");
     findButton("Cancel Jobs & Install").click();
     expect(invoke).toHaveBeenCalledWith("launch_verified_app_update", undefined);
@@ -484,7 +484,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     toolsStore.appUpdate = { current_version: "3.6.1", latest_version: result.version, latest_tag: result.latest_tag,
       release_url: "https://example.org", update_available: true, installer_url: "https://example.org/setup.exe" };
     let resolve!: (value: typeof result) => void;
-    const invoke = vi.fn().mockRejectedValueOnce(new Error("Bad digest"))
+    const invoke = vi.fn().mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("Bad digest"))
       .mockReturnValueOnce(new Promise<typeof result>((done) => (resolve = done))).mockResolvedValue(undefined);
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
     const openLocalPath = vi.fn();
@@ -500,7 +500,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     download.click();
     await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("Bad digest"));
     download.click();
-    const channel = invoke.mock.calls[1][1].onEvent;
+    const channel = invoke.mock.calls[2][1].onEvent;
     channel.onmessage({ event: "progress", percent: 50, downloaded_bytes: 512, total_bytes: 1024 });
     flushSync();
     expect(download.disabled).toBe(true);
@@ -519,7 +519,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     flushSync();
     findButton("Launch Installer & Quit").click();
     flushSync();
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(3);
     expect(document.querySelector('[role="alert"]')?.textContent).toContain("will be cancelled");
     findButton("Cancel").click();
     flushSync();
@@ -540,7 +540,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     queueStore.summary.downloading = work === "queue" ? 1 : 0;
     transcriptsStore.runningSingle = work === "single transcript";
     transcriptsStore.summary.running = work === "transcript queue";
-    const invoke = vi.fn().mockResolvedValue(undefined);
+    const invoke = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(undefined);
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
     uiStore.openSettings("tools");
     const comp = mount(SettingsModal, { target: document.body });
@@ -551,7 +551,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     if (work === "idle") {
       expect(invoke).toHaveBeenCalledWith("launch_verified_app_update", undefined);
     } else {
-      expect(invoke).not.toHaveBeenCalled();
+      expect(invoke.mock.calls).toEqual([["get_autostart", undefined]]);
       expect(document.querySelector('[role="alert"]')?.textContent).toContain("will be cancelled");
     }
     await unmount(comp);
@@ -864,7 +864,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
       installer_url: "https://example.com/setup.exe", checksum_url: "https://example.com/setup.sha256",
       installer_sha256: "ab".repeat(32),
     };
-    const invoke = vi.fn().mockResolvedValueOnce(release)
+    const invoke = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(release)
       .mockResolvedValueOnce({ ...release, latest_version: "3.6.1", latest_tag: "v3.6.1", update_available: false })
       .mockRejectedValueOnce({ code: "NETWORK_ERROR", message: "Offline" });
     const openExternalUrl = vi.fn();
@@ -880,7 +880,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const button = (text: string) => Array.from(target.querySelectorAll("button"))
       .find((b) => b.textContent?.trim() === text)!;
     expect(target.textContent).toContain("v3.6.1");
-    expect(invoke).not.toHaveBeenCalled();
+    expect(invoke.mock.calls).toEqual([["get_autostart", undefined]]);
     button("Check for Updates").click();
     await vi.waitFor(() => expect(target.textContent).toContain(release.latest_tag));
     expect(invoke).toHaveBeenCalledWith("check_app_update", undefined);

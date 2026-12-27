@@ -152,14 +152,11 @@ impl TranscriptQueueManager {
                 .unwrap_or(true)
     }
 
-    /// Whether starting the queue would also start something that the user left waiting.
-    pub fn is_parked(&self) -> AppResult<bool> {
-        Ok(!self.is_running() && self.db.has_parked_transcript_items()?)
-    }
-
     /// Hands new items to the current run, which also goes on with them after a restart.
     fn join_running_queue(&self) {
-        if self.runtime.lock().is_ok_and(|rt| rt.accepting_work) {
+        if let Ok(rt) = self.runtime.lock()
+            && rt.accepting_work
+        {
             let _ = self.db.mark_transcript_queue_started(true);
         }
     }
@@ -330,12 +327,21 @@ impl TranscriptQueueManager {
     }
 
     pub fn add_item(&self, add_req: TranscriptQueueAddRequest) -> AppResult<TranscriptQueueItem> {
+        self.add_item_with_watch(add_req, None)
+    }
+
+    pub(crate) fn add_item_with_watch(
+        &self,
+        add_req: TranscriptQueueAddRequest,
+        watch: Option<&crate::storage::watches::WatchVideo>,
+    ) -> AppResult<TranscriptQueueItem> {
         let req = self.prepare_request(&add_req.url, add_req.request)?;
         let req_json = serde_json::to_string(&req)?;
         let record = self.db.append_transcript_queue_item(
             &req.url,
             &req_json,
             TranscriptQueueStatus::Queued.as_str(),
+            watch,
         )?;
         self.join_running_queue();
         let item = self.hydrate_record(record);
@@ -366,6 +372,7 @@ impl TranscriptQueueManager {
                 &url,
                 &req_json,
                 TranscriptQueueStatus::Queued.as_str(),
+                None,
             )?;
             self.join_running_queue();
             let item = self.hydrate_record(record);
@@ -463,15 +470,18 @@ impl TranscriptQueueManager {
 
     pub fn retry_item(&self, item_id: &str) -> AppResult<TranscriptQueueItem> {
         let rec = self.db.retry_transcript_queue_item_atomic(item_id)?;
+        self.item_requeued(item_id);
+        Ok(self.hydrate_record(rec))
+    }
+
+    pub(crate) fn item_requeued(&self, item_id: &str) {
         self.join_running_queue();
-        let item = self.hydrate_record(rec);
         self.emit(TranscriptEvent::ItemStatusChanged {
-            item_id: item.id.clone(),
+            item_id: item_id.to_string(),
             status: TranscriptQueueStatus::Queued,
             error_code: None,
             error_msg: None,
         });
-        Ok(item)
     }
 
     pub fn retry_failed(&self) -> AppResult<usize> {
@@ -525,7 +535,27 @@ impl TranscriptQueueManager {
     /// Starts sequential execution of all `queued` items in `transcript_queue`.
     pub async fn start(self: &Arc<Self>) -> AppResult<TranscriptQueueSummary> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.start_locked()
+    }
 
+    /// Only start a new run if it leaves no user-held work outside this batch.
+    pub async fn start_unattended(self: &Arc<Self>, added: &[String]) -> AppResult<bool> {
+        let _guard = self.lifecycle_lock.lock().await;
+        if self
+            .runtime
+            .lock()
+            .is_ok_and(|rt| rt.running && rt.accepting_work)
+        {
+            return Ok(true);
+        }
+        if self.db.has_parked_transcript_items(added)? {
+            return Ok(false);
+        }
+        self.start_locked()?;
+        Ok(true)
+    }
+
+    fn start_locked(self: &Arc<Self>) -> AppResult<TranscriptQueueSummary> {
         let queued_count = {
             let items = self.list_items()?;
             items

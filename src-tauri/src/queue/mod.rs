@@ -773,15 +773,15 @@ impl QueueManager {
 
     /// Hands waiting items to the current run, which also goes on with them after a restart.
     fn join_running_queue(&self) {
+        let Ok(state) = self.runtime.lock() else {
+            return;
+        };
+        if !state.accepting_work {
+            return;
+        }
         let _ = self.db.mark_queue_started(true);
+        drop(state);
         self.work_notify.notify_one();
-    }
-
-    /// Whether starting the queue would also start something that the user left waiting.
-    pub fn is_parked(&self) -> AppResult<bool> {
-        Ok(!self.is_running()
-            && (self.db.has_parked_queue_items()?
-                || (self.schedule_status().active && self.db.has_queued_items()?)))
     }
 
     pub fn add_items(&self, requests: Vec<QueueAddRequest>) -> AppResult<Vec<QueueItem>> {
@@ -1200,7 +1200,30 @@ impl QueueManager {
     /// Idempotent when already running or when no `queued` items exist.
     pub async fn start(self: &Arc<Self>) -> AppResult<QueueSummary> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.start_locked().await
+    }
 
+    /// Only start a new run if it leaves no user-held work outside this batch.
+    pub async fn start_unattended(self: &Arc<Self>, added: &[String]) -> AppResult<bool> {
+        let _guard = self.lifecycle_lock.lock().await;
+        if self
+            .runtime
+            .lock()
+            .is_ok_and(|rt| rt.running && rt.accepting_work)
+        {
+            return Ok(true);
+        }
+        if self
+            .db
+            .has_parked_queue_items(added, self.schedule_status().active)?
+        {
+            return Ok(false);
+        }
+        self.start_locked().await?;
+        Ok(true)
+    }
+
+    async fn start_locked(self: &Arc<Self>) -> AppResult<QueueSummary> {
         let (already_accepting, draining) = self
             .runtime
             .lock()
@@ -2012,32 +2035,35 @@ impl QueueManager {
             .timestamp_millis()
             .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
         let error_msg = err.to_string();
-        if !self
-            .db
-            .schedule_queue_item_retry(&record.id, retry_count, retry_at, &error_msg)
-            .unwrap_or(false)
-        {
-            return false;
-        }
-
-        let (overall, bar_update, cancel_requested) = {
+        let (bar_update, cancel_requested) = {
             let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if state.removed_ids.contains(&record.id) {
+                return true;
+            }
+            match self
+                .db
+                .schedule_queue_item_retry(&record.id, retry_count, retry_at, &error_msg)
+            {
+                Ok(true) => {}
+                Ok(false) => return true, // Removed while the worker was finishing.
+                Err(_) => return false,
+            }
             state.run_progress.insert(record.id.clone(), 0.0);
             let overall = state.overall_run_progress();
             let bar =
                 compute_taskbar_progress(state.running, overall, state.run_progress.len(), false);
             // A cancel that arrived while the row still said `downloading`.
             let cancel_requested = state.pending_cancellations.remove(&record.id);
-            (overall, state.take_taskbar_update(bar), cancel_requested)
+            self.emit(QueueEvent::ItemRetryScheduled {
+                item_id: record.id.clone(),
+                retry_count,
+                retry_at,
+                error_msg,
+                overall_progress_pct: overall,
+            });
+            (state.take_taskbar_update(bar), cancel_requested)
         };
         self.apply_taskbar_update(bar_update);
-        self.emit(QueueEvent::ItemRetryScheduled {
-            item_id: record.id.clone(),
-            retry_count,
-            retry_at,
-            error_msg,
-            overall_progress_pct: overall,
-        });
         if cancel_requested {
             let _ = self.cancel_item(&record.id);
         }
@@ -3681,6 +3707,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unattended_start_waits_for_stop_and_excludes_only_its_own_items() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        let left = add_url(&queue, "always-flaky");
+        let mut events = queue.subscribe_broadcast();
+        queue.start().await.unwrap();
+        wait_for_retry(&mut events).await;
+        let (stopped, started) = tokio::join!(biased;
+            queue.stop(),
+            queue.start_unattended(&[]),
+        );
+        stopped.unwrap();
+        assert!(!started.unwrap());
+        assert!(!queue.is_running());
+        queue.join_running_queue();
+        let added = [add_url(&queue, "steady")];
+        assert!(!queue.start_unattended(&added).await.unwrap());
+        assert!(
+            queue
+                .db
+                .get_queue_item(&left)
+                .unwrap()
+                .unwrap()
+                .retry_at
+                .is_some()
+        );
+        queue.db.mark_queue_started(true).unwrap();
+        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+        queue
+            .schedule_at_utc(later, "later".into(), "later".into())
+            .unwrap();
+        assert!(!queue.start_unattended(&added).await.unwrap());
+        queue.remove_item(&left).await.unwrap();
+        assert!(queue.start_unattended(&added).await.unwrap());
+        finish(&queue).await;
+        queue.cancel_schedule();
+        assert_eq!(
+            queue.db.get_queue_item(&added[0]).unwrap().unwrap().status,
+            "done"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_ignores_removal_and_pending_cancel_has_the_last_event() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        let err = AppError::Process("HTTP Error 503".into());
+        let id = add_url(&queue, "removed");
+        let record = queue.db.claim_next_queued_item().unwrap().unwrap();
+        queue.remove_item(&id).await.unwrap();
+        let mut events = queue.subscribe_broadcast();
+        assert!(queue.schedule_retry(&record, &err));
+        assert!(!queue.runtime.lock().unwrap().run_progress.contains_key(&id));
+        assert!(matches!(
+            events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let id = add_url(&queue, "cancelled");
+        let record = queue.db.claim_next_queued_item().unwrap().unwrap();
+        queue
+            .runtime
+            .lock()
+            .unwrap()
+            .pending_cancellations
+            .insert(id.clone());
+        let mut events = queue.subscribe_broadcast();
+        assert!(queue.schedule_retry(&record, &err));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(QueueEvent::ItemRetryScheduled { .. })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(QueueEvent::ItemStatusChanged {
+                status: QueueItemStatus::Cancelled,
+                ..
+            })
+        ));
+        assert_eq!(
+            queue.db.get_queue_item(&id).unwrap().unwrap().status,
+            "cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn database_error_scheduling_a_retry_is_a_final_failure() {
+        let work = tempdir().unwrap();
+        let (mut queue, _, _) = flaky_queue(work.path());
+        let path = work.path().join("queue.db");
+        Arc::get_mut(&mut queue).unwrap().db = Database::open(&path).unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_retry BEFORE UPDATE OF retry_at ON queue_items
+             WHEN NEW.retry_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'retry failed'); END;",
+            )
+            .unwrap();
+        let id = add_url(&queue, "always-flaky");
+        queue.start().await.unwrap();
+        finish(&queue).await;
+        assert_eq!(
+            queue.db.get_queue_item(&id).unwrap().unwrap().status,
+            "error"
+        );
+        assert_eq!(queue.runtime.lock().unwrap().failed_in_run, 1);
+    }
+
+    #[tokio::test]
     async fn temporary_failures_retry_without_holding_up_other_items() {
         let work = tempdir().unwrap();
         let (mut queue, sink, calls) = flaky_queue(work.path());
@@ -3779,13 +3914,13 @@ mod tests {
 
         // Only the user's stop leaves the items waiting for the user. Quitting does not.
         let left = add_url(&queue, "always-flaky-3");
-        assert!(queue.is_parked().unwrap());
+        assert!(!queue.start_unattended(&[]).await.unwrap());
         for quit in [true, false] {
             queue.start().await.unwrap();
             wait_for_retry(&mut events).await;
             let during = add_url(&queue, "always-flaky-4");
             wait_for_retry(&mut events).await;
-            assert!(!queue.is_parked().unwrap());
+            assert!(queue.start_unattended(&[]).await.unwrap());
             if quit {
                 queue.cancel_all_nonblocking();
                 finish(&queue).await;
@@ -3793,20 +3928,20 @@ mod tests {
                 queue.stop().await.unwrap();
             }
             assert!(queue.db.has_queued_items().unwrap());
-            assert_eq!(queue.is_parked().unwrap(), !quit);
+            assert_eq!(queue.db.has_parked_queue_items(&[], false).unwrap(), !quit);
             queue.remove_item(&during).await.unwrap();
         }
         // An interrupted queue still keeps to a start time that the user has set.
         queue.db.mark_queue_started(true).unwrap();
-        assert!(!queue.is_parked().unwrap());
+        assert!(!queue.db.has_parked_queue_items(&[], false).unwrap());
         let later = chrono::Utc::now() + chrono::Duration::hours(1);
         queue
             .schedule_at_utc(later, "later".into(), "later".into())
             .unwrap();
-        assert!(queue.is_parked().unwrap());
+        assert!(!queue.start_unattended(&[]).await.unwrap());
         queue.cancel_schedule();
         queue.remove_item(&left).await.unwrap();
-        assert!(!queue.is_parked().unwrap());
+        assert!(queue.start_unattended(&[]).await.unwrap());
 
         // Removing the last waiting item ends the run too.
         let removed = add_url(&queue, "always-flaky-2");

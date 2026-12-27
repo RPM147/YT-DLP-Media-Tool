@@ -2,6 +2,7 @@
   import type { CookieSource } from "../api";
   import { t } from "../i18n/index.svelte";
   import { toolsStore, uiStore } from "../stores";
+  import { cookieKey } from "../utils/cookies";
   import { errorAction, explainError } from "../utils/errorHints";
 
   interface Props {
@@ -18,11 +19,6 @@
   let action = $derived(kind && errorAction(kind));
   let retrying = $state(false);
   let updating = $derived(toolsStore.isInstalling("yt-dlp"));
-
-  function cookieKey(source: CookieSource): string {
-    if (source.kind === "browser") return `browser:${source.browser}:${source.profile ?? ""}`;
-    return source.kind === "file" ? `file:${source.path}` : "none";
-  }
 
   async function retryWithCookies() {
     if (retrying) return;

@@ -160,6 +160,23 @@ describe("Svelte 5 Runes stores", () => {
     expect(uiStore.commandPaletteOpen).toBe(false);
   });
 
+  it("clears retry waits only on queued items when a run starts", () => {
+    const item: QueueItem = {
+      id: "a", status: "queued", url: "https://example.org", title: "A", options: createDefaultDownloadOptions(),
+      progress_pct: 0, sort_order: 0, created_at: "", updated_at: "", error_msg: "old",
+    };
+    queueStore.items = [
+      { ...item, retry_at: 123 }, { ...item, id: "b", retry_count: 1 },
+      { ...item, id: "c", status: "error", retry_count: 2 }, { ...item, id: "d" },
+    ];
+    queueStore.handleEvent({ event: "queue_started", max_concurrent: 2, queued_count: 3 });
+    for (const row of queueStore.items.slice(0, 2)) {
+      expect(row).toMatchObject({ retry_count: 0, retry_at: null, error_msg: null });
+    }
+    expect(queueStore.items[2]).toMatchObject({ retry_count: 2, error_msg: "old" });
+    expect(queueStore.items[3].error_msg).toBe("old");
+  });
+
   it("indexes current queue items and re-sums only active speeds synchronously", () => {
     const item: QueueItem = {
       id: "a", status: "queued", url: "https://example.org", title: "A", options: createDefaultDownloadOptions(),

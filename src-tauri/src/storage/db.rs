@@ -543,13 +543,17 @@ impl Database {
 
     /// Whether an item waits that was not part of a running queue. The queue that closing the app
     /// interrupted is not left waiting by the user.
-    pub fn has_parked_queue_items(&self) -> AppResult<bool> {
+    pub fn has_parked_queue_items(&self, added: &[String], scheduled: bool) -> AppResult<bool> {
         let parked = self
             .lock_conn()?
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued' AND started = 0)",
+                "SELECT EXISTS(SELECT 1 FROM queue_items
+                 WHERE status = 'queued' AND (started = 0 OR ?2)
+                 AND id NOT IN (SELECT value FROM json_each(?1)))",
             )?
-            .query_row([], |row| row.get(0))?;
+            .query_row(params![serde_json::to_string(added)?, scheduled], |row| {
+                row.get(0)
+            })?;
         Ok(parked)
     }
 
@@ -625,7 +629,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE queue_items
-             SET status = 'downloading', progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
+             SET status = 'downloading', started = 1, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![item.id, now],
         )?;
@@ -943,6 +947,7 @@ impl Database {
         url: &str,
         request_json: &str,
         status: &str,
+        watch: Option<&super::watches::WatchVideo>,
     ) -> AppResult<TranscriptQueueRecord> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -959,6 +964,9 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7)",
             params![id, url, request_json, status, sort_order, now, now],
         )?;
+        if let Some(video) = watch {
+            Self::link_transcript(&tx, &video.watch_id, &video.video_id, &id)?;
+        }
         tx.commit()?;
         Ok(TranscriptQueueRecord {
             id,
@@ -1000,13 +1008,15 @@ impl Database {
     }
 
     /// Same as `has_parked_queue_items`, for transcripts.
-    pub fn has_parked_transcript_items(&self) -> AppResult<bool> {
+    pub fn has_parked_transcript_items(&self, added: &[String]) -> AppResult<bool> {
         let parked = self
             .lock_conn()?
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM transcript_queue WHERE status = 'queued' AND started = 0)",
+                "SELECT EXISTS(SELECT 1 FROM transcript_queue
+                 WHERE status = 'queued' AND started = 0
+                 AND id NOT IN (SELECT value FROM json_each(?1)))",
             )?
-            .query_row([], |row| row.get(0))?;
+            .query_row(params![serde_json::to_string(added)?], |row| row.get(0))?;
         Ok(parked)
     }
 
@@ -1042,7 +1052,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE transcript_queue
-             SET status = 'running', error_msg = NULL, updated_at = ?2
+             SET status = 'running', started = 1, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![item.id, now],
         )?;
@@ -1107,12 +1117,7 @@ impl Database {
         }
 
         let now = now_utc_iso();
-        tx.execute(
-            "UPDATE transcript_queue
-             SET status = 'queued', started = 0, error_msg = NULL, updated_at = ?2
-             WHERE id = ?1",
-            params![id, now],
-        )?;
+        Self::requeue_transcript(&tx, id, &now)?;
         tx.commit()?;
 
         Ok(TranscriptQueueRecord {
@@ -1121,6 +1126,20 @@ impl Database {
             updated_at: now,
             ..existing
         })
+    }
+
+    pub(super) fn requeue_transcript(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        now: &str,
+    ) -> AppResult<()> {
+        tx.execute(
+            "UPDATE transcript_queue
+             SET status = 'queued', started = 0, error_msg = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![id, now],
+        )?;
+        Ok(())
     }
 
     pub fn reset_failed_transcript_queue_items(&self) -> AppResult<Vec<TranscriptQueueRecord>> {
@@ -1682,6 +1701,30 @@ mod tests {
     }
 
     #[test]
+    fn claiming_marks_items_started_even_before_they_join_the_run() {
+        let db = Database::open_in_memory().unwrap();
+        let download = db
+            .insert_queue_item("url", "title", "{}", "queued", 0)
+            .unwrap();
+        let transcript = db
+            .insert_transcript_queue_item("url", "{}", "queued", 0)
+            .unwrap();
+        db.claim_next_queued_item().unwrap().unwrap();
+        db.claim_next_queued_transcript_item().unwrap().unwrap();
+        assert!(
+            db.schedule_queue_item_retry(&download.id, 1, 123, "error")
+                .unwrap()
+        );
+        assert!(
+            db.update_transcript_queue_item_status(&transcript.id, "queued", None)
+                .unwrap()
+        );
+        assert!(!db.has_parked_queue_items(&[], false).unwrap());
+        assert!(!db.has_parked_transcript_items(&[]).unwrap());
+        assert!(db.has_parked_queue_items(&[], true).unwrap());
+    }
+
+    #[test]
     fn pending_indexes_are_installed_on_existing_v1_databases() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("existing.db");
@@ -1698,18 +1741,21 @@ mod tests {
         assert_eq!(db.applied_migrations().unwrap(), [1]);
         assert!(db.has_queued_items().unwrap());
         // Nothing tells whether an older version was running these, so they wait for the user.
-        assert!(db.has_parked_queue_items().unwrap() && db.has_parked_transcript_items().unwrap());
+        assert!(
+            db.has_parked_queue_items(&[], false).unwrap()
+                && db.has_parked_transcript_items(&[]).unwrap()
+        );
         assert_eq!(db.claim_next_queued_item().unwrap().unwrap().id, "a");
         assert_eq!(
             db.claim_next_queued_transcript_item().unwrap().unwrap().id,
             "b"
         );
-        assert!(!db.has_queued_items().unwrap() && !db.has_parked_transcript_items().unwrap());
+        assert!(!db.has_queued_items().unwrap() && !db.has_parked_transcript_items(&[]).unwrap());
         // Closing the app in the middle does not turn them into items that the user left waiting.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert!(db.has_queued_items().unwrap() && !db.has_parked_queue_items().unwrap());
-        assert!(!db.has_parked_transcript_items().unwrap());
+        assert!(db.has_queued_items().unwrap() && !db.has_parked_queue_items(&[], false).unwrap());
+        assert!(!db.has_parked_transcript_items(&[]).unwrap());
         assert!(db.claim_next_queued_transcript_item().unwrap().is_some());
     }
 

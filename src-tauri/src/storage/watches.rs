@@ -86,6 +86,12 @@ pub struct TranscriptRetry {
     pub item_id: Option<String>,
 }
 
+pub enum WatchRetry {
+    Missing,
+    Pending,
+    Requeued(String),
+}
+
 const VIDEO_COLUMNS: &str =
     "watch_id, video_id, title, url, duration, first_seen_at, wants_video, wants_transcript";
 
@@ -165,6 +171,15 @@ impl Database {
             .query_map([], map_watch)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_watch(&self, id: &str) -> AppResult<Option<WatchRecord>> {
+        Ok(self.lock_conn()?.query_row(
+            "SELECT id, url, title, config_json, enabled, created_at, last_checked_at, last_error
+             FROM watches WHERE id = ?1",
+            [id],
+            map_watch,
+        ).optional()?)
     }
 
     pub fn update_watch(&self, id: &str, config_json: &str, enabled: bool) -> AppResult<bool> {
@@ -315,12 +330,50 @@ impl Database {
         video_id: &str,
         item_id: &str,
     ) -> AppResult<()> {
-        self.lock_conn()?.execute(
+        let conn = self.lock_conn()?;
+        Self::link_transcript(&conn, watch_id, video_id, item_id)
+    }
+
+    pub(super) fn link_transcript(
+        conn: &rusqlite::Connection,
+        watch_id: &str,
+        video_id: &str,
+        item_id: &str,
+    ) -> AppResult<()> {
+        conn.execute(
             "UPDATE watch_videos SET transcript_item_id = ?3, transcript_retry = 0
              WHERE watch_id = ?1 AND video_id = ?2",
             [watch_id, video_id, item_id],
         )?;
         Ok(())
+    }
+
+    /// Link and reset together so the worker cannot report a new failure before we clear the old one.
+    pub fn retry_watch_transcript(&self, retry: &TranscriptRetry) -> AppResult<WatchRetry> {
+        let Some(id) = &retry.item_id else {
+            return Ok(WatchRetry::Missing);
+        };
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM transcript_queue WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(status) = status else {
+            return Ok(WatchRetry::Missing);
+        };
+        Self::link_transcript(&tx, &retry.video.watch_id, &retry.video.video_id, id)?;
+        let result = if matches!(status.as_str(), "queued" | "running") {
+            WatchRetry::Pending
+        } else {
+            Self::requeue_transcript(&tx, id, &now_utc_iso())?;
+            WatchRetry::Requeued(id.clone())
+        };
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Forgets the queue item, or keeps it for another attempt.

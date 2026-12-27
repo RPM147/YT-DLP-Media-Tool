@@ -4,6 +4,14 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Checking followed lists now respects stopped queues and skips paused lists during bulk checks. The timer no longer repeats a check that just finished.
+- Interrupted queues remember items added during a run. Transcript retries no longer duplicate pending jobs.
+- Removing or cancelling a download during a retry no longer leaves a false failure or a stale retry notice. Restarting the queue clears old retry times and errors.
+- You can retry a followed list with newly selected cookies and tell files with the same name apart.
+- **Reset Defaults** turns off **Start with Windows** from any settings tab.
+
 ## [3.6.1] - 2026-12-23
 
 ### Fixed

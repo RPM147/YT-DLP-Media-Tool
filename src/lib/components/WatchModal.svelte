@@ -6,6 +6,7 @@
   import { applyPresetToOptions, builtinPresets } from "../presets";
   import { downloadsStore, settingsStore, toastStore, transcriptsStore, uiStore, watchesStore } from "../stores";
   import type { WatchEditor } from "../stores/watches.svelte";
+  import { cookieKey } from "../utils/cookies";
   import { watchErrorText, youtubeChannelTab } from "../utils/watch";
   import ErrorNotice from "./ErrorNotice.svelte";
   import Icon from "./Icon.svelte";
@@ -30,6 +31,20 @@
   let folder = $state(startOptions.output_dir);
   let transcriptFolder = $state(startTranscript.output_dir);
   let cookies = $state<"start" | "current" | "none">(startCookies.kind === "none" ? "none" : "start");
+  const startKey = cookieKey(startCookies);
+  let previousKey = cookieKey(uiStore.cookieSource);
+  let currentKey = $derived(cookieKey(uiStore.cookieSource));
+  let showCurrent = $derived(uiStore.hasActiveCookies && currentKey !== startKey);
+  let sameLabel = $derived(showCurrent && uiStore.cookieLabel === cookieLabel(startCookies));
+
+  $effect(() => {
+    if (currentKey === previousKey) return;
+    previousKey = currentKey;
+    if (showCurrent) cookies = "current";
+    else if (uiStore.hasActiveCookies) cookies = "start";
+    else if (cookies === "current") cookies = "none";
+  });
+
   let saving = $derived(watchesStore.saving);
   let error = $state<string | null>(null);
 
@@ -179,10 +194,10 @@
         <select class="input-field w-full px-3 py-2" bind:value={cookies} disabled={saving}>
           <option value="none">{t("nav.cookiesNone")}</option>
           {#if startCookies.kind !== "none"}
-            <option value="start">{cookieLabel(startCookies)}</option>
+            <option value="start">{sameLabel && startCookies.kind === "file" ? startCookies.path : cookieLabel(startCookies)}</option>
           {/if}
-          {#if existing && uiStore.hasActiveCookies && uiStore.cookieLabel !== cookieLabel(startCookies)}
-            <option value="current">{uiStore.cookieLabel}</option>
+          {#if showCurrent}
+            <option value="current">{sameLabel && uiStore.cookieSource.kind === "file" ? uiStore.cookieSource.path : uiStore.cookieLabel}</option>
           {/if}
         </select>
         <span class="block" style="color: var(--text-muted);">{t("watch.cookiesDesc")}</span>
