@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.6.3] - 2026-12-27
+
 ### Fixed
 
 - Videos from followed lists no longer restart a queue you just stopped or start scheduled downloads early. Videos added at the same time no longer leave an empty queue waiting.
@@ -186,7 +188,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.2...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.3...HEAD
+[3.6.3]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.2...v3.6.3
 [3.6.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.1...v3.6.2
 [3.6.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.0...v3.6.1
 [3.6.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.5.2...v3.6.0

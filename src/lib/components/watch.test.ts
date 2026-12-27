@@ -382,7 +382,7 @@ describe("following channels and playlists", () => {
 });
 
 describe("app update notice", () => {
-  const update = { current_version: "3.6.2", latest_version: "3.7.0", latest_tag: "v3.7.0", update_available: true, release_url: "" };
+  const update = { current_version: "3.6.3", latest_version: "3.7.0", latest_tag: "v3.7.0", update_available: true, release_url: "" };
 
   it("appears after the daily check without starting anything", async () => {
     vi.useFakeTimers({ now: new Date("2026-12-23T08:00:00Z") });
@@ -397,13 +397,13 @@ describe("app update notice", () => {
 
     const comp = mount(ToolStatusBanner, { target: document.body });
     flushSync();
-    expect(document.body.textContent).toContain("Version 3.7.0 is available. You have 3.6.2.");
+    expect(document.body.textContent).toContain("Version 3.7.0 is available. You have 3.6.3.");
     settingsStore.data = { ...createDefaultSettings(), check_app_updates: false };
     flushSync();
     expect(document.body.textContent).not.toContain("3.7.0");
     settingsStore.data = createDefaultSettings();
     flushSync();
-    toolsStore.appUpdate = { ...update, latest_version: "3.6.2", update_available: false };
+    toolsStore.appUpdate = { ...update, latest_version: "3.6.3", update_available: false };
     button("Open update").click();
     expect(uiStore.settingsTab).toBe("tools");
     await vi.waitFor(() => expect(toolsStore.appUpdate?.latest_version).toBe("3.7.0"));
