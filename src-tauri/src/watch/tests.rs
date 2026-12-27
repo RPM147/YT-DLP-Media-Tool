@@ -396,6 +396,65 @@ async fn automatic_downloads_respect_a_stopped_queue_and_the_current_proxy() {
 }
 
 #[tokio::test]
+async fn unattended_delivery_starts_transcript_even_if_download_start_fails() {
+    let f = Fixture::new();
+    f.list_ids(&["old"]);
+    let watch = f
+        .follow(PLAYLIST, WatchTarget::Both, WatchAction::Notify)
+        .await;
+    f.list_ids(&["old", "new1"]);
+    assert_eq!(f.check().await.new_count, 1);
+    let video = f
+        .state
+        .db
+        .get_watch_video(&watch.id, "new1")
+        .unwrap()
+        .unwrap();
+    write_info(&f.path("info.json"), r#"{"en":[{"ext":"vtt"}]}"#);
+
+    // Let insertion succeed and fail only when start_locked clears retry waits.
+    rusqlite::Connection::open(f.path("data").join(crate::storage::DATABASE_FILENAME))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER seed_retry AFTER INSERT ON queue_items BEGIN
+                UPDATE queue_items SET retry_count = 1 WHERE id = NEW.id;
+             END;
+             CREATE TRIGGER reject_start BEFORE UPDATE OF retry_count ON queue_items
+             WHEN NEW.retry_count = 0 BEGIN SELECT RAISE(ABORT, 'start failed'); END;",
+        )
+        .unwrap();
+    let mut events = f.state.transcript_queue.subscribe_broadcast();
+    let delivery = Delivery {
+        config: &watch.config,
+        video: &video,
+        download: true,
+        transcript: true,
+    };
+    let err = f.state.watch.deliver(&[delivery], true).await.unwrap_err();
+    assert!(err.to_string().contains("start failed"), "{err}");
+    assert_eq!(f.state.queue.summary().unwrap().queued, 1);
+    assert!(!f.state.queue.is_running());
+    assert!(f.new_ids().is_empty());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let TranscriptEvent::QueueCompleted {
+                completed_count, ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(completed_count, 1);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        f.state.transcript_queue.list_jobs(None, None).unwrap()[0].processed_count,
+        1
+    );
+}
+
+#[tokio::test]
 async fn chosen_videos_stay_listed_until_every_part_is_handled() {
     let f = Fixture::new();
     f.list_ids(&["old"]);
@@ -660,6 +719,55 @@ async fn queues_that_closing_the_app_interrupted_go_on() {
 }
 
 #[tokio::test]
+async fn unattended_checks_skip_watches_paused_or_removed_during_fetch() {
+    for failing in [true, false] {
+        for remove in [false, true] {
+            let f = Fixture::new();
+            f.list_ids(&["old"]);
+            let watch = f
+                .follow(PLAYLIST, WatchTarget::Video, WatchAction::Queue)
+                .await;
+            if failing {
+                fs::remove_file(f.path("list.txt")).unwrap();
+            } else {
+                f.list_ids(&["old", "new"]);
+            }
+            let manager = &f.state.watch;
+            // Poll through the start of the fetch, then edit before the stub's result is consumed.
+            let (summary, ()) = tokio::join!(biased;
+                f.check(),
+                async {
+                    assert_eq!(manager.snapshot().unwrap().checking_id.as_ref(), Some(&watch.id));
+                    if remove {
+                        assert!(manager.remove(&watch.id).unwrap());
+                    } else {
+                        manager.update(&watch.id, watch.config.clone(), false).unwrap();
+                    }
+                },
+            );
+            assert_eq!(f.limits().len(), 2);
+            assert_eq!(
+                (summary.checked, summary.failed, summary.new_count),
+                (0, 0, 0)
+            );
+            assert!(f.state.queue.list_items().unwrap().is_empty());
+            if remove {
+                assert!(f.state.db.get_watch(&watch.id).unwrap().is_none());
+            } else {
+                let paused = manager.find(&watch.id).unwrap();
+                assert_eq!(paused.last_error, None);
+                assert_eq!(paused.last_checked_at, watch.last_checked_at);
+                if failing {
+                    let one = manager.check_now(Some(&watch.id)).await.unwrap();
+                    assert_eq!((one.checked, one.failed), (1, 1));
+                    assert!(manager.find(&watch.id).unwrap().last_error.is_some());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_checks_skip_removed_and_paused_watches_even_after_listing() {
     let f = Fixture::new();
     f.list_ids(&["old"]);
@@ -687,7 +795,7 @@ async fn batch_checks_skip_removed_and_paused_watches_even_after_listing() {
             .check_watch(&stale[0], false)
             .await
             .unwrap()
-            .is_empty()
+            .is_none()
     );
     assert_eq!(manager.find(&paused.id).unwrap(), before);
     assert!(f.state.queue.list_items().unwrap().is_empty());

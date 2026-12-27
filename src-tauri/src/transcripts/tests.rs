@@ -1860,6 +1860,117 @@ fn phase10_and_phase11_request_from_settings_preserves_all_defaults() {
     assert_eq!(req.delay, 0.25);
 }
 
+fn unattended_transcript_queue(work: &Path) -> Arc<TranscriptQueueManager> {
+    let list = work.join("list.json");
+    let meta = work.join("meta.json");
+    let sub = work.join("sub.vtt");
+    fs::write(
+        &list,
+        r#"{"channel":"Demo","entries":[{"id":"tv1","title":"Test","url":"tv1"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        &meta,
+        r#"{"id":"tv1","title":"Test","channel":"Demo","subtitles":{"en":[{"ext":"vtt"}]}}"#,
+    )
+    .unwrap();
+    fs::write(&sub, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n").unwrap();
+    let stub = crate::process::fixtures::media_stub(work, "transcript", &[&list, &sub, &meta]);
+    let mut settings = AppSettings::default();
+    settings.custom_tool_paths.insert(
+        crate::tools::ToolKind::YtDlp,
+        stub.to_string_lossy().into_owned(),
+    );
+    TranscriptQueueManager::new(
+        Database::open_in_memory().unwrap(),
+        Arc::new(RwLock::new(settings)),
+        work.join("bin"),
+        Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
+        Arc::new(RwLock::new(Arc::new(RecordingOsSink::default()))),
+    )
+}
+
+fn add_transcript(
+    queue: &TranscriptQueueManager,
+    work: &Path,
+    name: &str,
+) -> AppResult<Vec<String>> {
+    let item = queue.add_item(TranscriptQueueAddRequest {
+        url: format!("https://www.youtube.com/@{name}"),
+        request: Some(make_request(&work.join(name))),
+    })?;
+    Ok(vec![item.id])
+}
+
+#[tokio::test]
+async fn unattended_transcripts_serialize_with_stop_in_both_orders() {
+    let work = tempdir().unwrap();
+    let queue = unattended_transcript_queue(work.path());
+    let add = |name| add_transcript(&queue, work.path(), name);
+    add("first").unwrap();
+    queue.start().await.unwrap();
+    let (added, stopped) = tokio::join!(biased;
+        queue.add_unattended(|| add("during")),
+        queue.stop(),
+    );
+    assert!(added.unwrap());
+    stopped.unwrap();
+    assert!(!queue.is_running());
+    assert_eq!(queue.summary().unwrap().queued, 2);
+    assert!(!queue.resume_unattended().await.unwrap());
+
+    queue.start().await.unwrap();
+    let (stopped, added) = tokio::join!(biased;
+        queue.stop(),
+        queue.add_unattended(|| {
+            assert!(!queue.is_running());
+            add("after")
+        }),
+    );
+    stopped.unwrap();
+    assert!(!added.unwrap());
+    assert!(!queue.is_running());
+    assert_eq!(queue.summary().unwrap().queued, 3);
+}
+
+#[tokio::test]
+async fn unattended_transcripts_start_together_on_an_empty_queue() {
+    let work = tempdir().unwrap();
+    let queue = unattended_transcript_queue(work.path());
+    let add = |name| add_transcript(&queue, work.path(), name);
+    let mut events = queue.subscribe_broadcast();
+    let guard = queue.hold_lifecycle().await;
+    let (first, second, ()) = tokio::join!(biased;
+        queue.add_unattended(|| add("one")),
+        queue.add_unattended(|| add("two")),
+        async {
+            assert!(queue.list_items().unwrap().is_empty());
+            drop(guard);
+        },
+    );
+    assert!(first.unwrap() && second.unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let TranscriptEvent::QueueCompleted {
+                completed_count, ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(completed_count, 2);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let items = queue.list_items().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .all(|item| item.status == TranscriptQueueStatus::Done)
+    );
+}
+
 #[tokio::test]
 async fn transcript_queue_runs_sequentially_records_jobs_notifies_and_stays_independent_of_media_queue()
  {
@@ -2210,8 +2321,8 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
     tokio::time::timeout(Duration::from_secs(3), ch1_started.notified())
         .await
         .expect("ch1 restarted");
-    assert!(tq.start_unattended(&[]).await.unwrap());
-    let (requeued, unattended) = tokio::join!(biased; tq.stop(), tq.start_unattended(&[]));
+    assert!(tq.resume_unattended().await.unwrap());
+    let (requeued, unattended) = tokio::join!(biased; tq.stop(), tq.resume_unattended());
     let requeued = requeued.expect("stop");
     assert!(!unattended.unwrap());
     assert_eq!(requeued, 1);
@@ -2222,17 +2333,9 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
     );
 
     // The user stopped it, so it waits for the user. Quitting the app does not have that meaning.
-    assert!(!tq.start_unattended(&[]).await.unwrap());
-    assert!(
-        !tq.start_unattended(std::slice::from_ref(&i2.id))
-            .await
-            .unwrap()
-    );
-    assert!(
-        tq.start_unattended(std::slice::from_ref(&i1.id))
-            .await
-            .unwrap()
-    );
+    assert!(!tq.resume_unattended().await.unwrap());
+    assert!(!tq.add_unattended(|| Ok(vec![i2.id.clone()])).await.unwrap());
+    assert!(tq.add_unattended(|| Ok(vec![i1.id.clone()])).await.unwrap());
     tokio::time::timeout(Duration::from_secs(3), ch1_started.notified())
         .await
         .expect("ch1 started again");

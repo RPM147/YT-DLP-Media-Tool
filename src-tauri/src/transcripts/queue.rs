@@ -532,15 +532,38 @@ impl TranscriptQueueManager {
         Ok(false)
     }
 
+    #[cfg(test)]
+    pub(super) async fn hold_lifecycle(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lifecycle_lock.lock().await
+    }
+
     /// Starts sequential execution of all `queued` items in `transcript_queue`.
     pub async fn start(self: &Arc<Self>) -> AppResult<TranscriptQueueSummary> {
         let _guard = self.lifecycle_lock.lock().await;
         self.start_locked()
     }
 
-    /// Only start a new run if it leaves no user-held work outside this batch.
-    pub async fn start_unattended(self: &Arc<Self>, added: &[String]) -> AppResult<bool> {
+    /// Add and decide under one lifecycle lock so a stop cannot split the batch and
+    /// concurrent deliveries cannot mistake each other's new rows for parked work.
+    /// The synchronous callback must not call start or stop.
+    pub async fn add_unattended(
+        self: &Arc<Self>,
+        add: impl FnOnce() -> AppResult<Vec<String>> + Send,
+    ) -> AppResult<bool> {
         let _guard = self.lifecycle_lock.lock().await;
+        let added = add()?;
+        if added.is_empty() {
+            return Ok(true);
+        }
+        self.start_unattended_locked(&added)
+    }
+
+    pub async fn resume_unattended(self: &Arc<Self>) -> AppResult<bool> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.start_unattended_locked(&[])
+    }
+
+    fn start_unattended_locked(self: &Arc<Self>, added: &[String]) -> AppResult<bool> {
         if self
             .runtime
             .lock()

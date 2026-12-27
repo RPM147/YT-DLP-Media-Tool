@@ -4,6 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Videos from followed lists no longer restart a queue you just stopped or start scheduled downloads early. Videos added at the same time no longer leave an empty queue waiting.
+- When a video from a followed list cannot be downloaded because the queue fails to start, its transcript is still saved.
+- Pausing or removing a list during a bulk check now leaves it out of the results, even if the check fails.
+
 ## [3.6.2] - 2026-12-27
 
 ### Fixed

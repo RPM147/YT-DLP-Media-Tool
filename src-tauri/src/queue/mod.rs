@@ -1203,15 +1203,37 @@ impl QueueManager {
         self.start_locked().await
     }
 
-    /// Only start a new run if it leaves no user-held work outside this batch.
-    pub async fn start_unattended(self: &Arc<Self>, added: &[String]) -> AppResult<bool> {
+    /// Add and decide under one lifecycle lock so a stop cannot split the batch and
+    /// concurrent deliveries cannot mistake each other's new rows for parked work.
+    /// The synchronous callback must not call start or stop.
+    pub async fn add_unattended(
+        self: &Arc<Self>,
+        add: impl FnOnce() -> AppResult<Vec<String>> + Send,
+    ) -> AppResult<bool> {
         let _guard = self.lifecycle_lock.lock().await;
-        if self
+        let added = add()?;
+        if added.is_empty() {
+            return Ok(true);
+        }
+        self.start_unattended_locked(&added).await
+    }
+
+    pub async fn resume_unattended(self: &Arc<Self>) -> AppResult<bool> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.start_unattended_locked(&[]).await
+    }
+
+    async fn start_unattended_locked(self: &Arc<Self>, added: &[String]) -> AppResult<bool> {
+        let accepting = self
             .runtime
             .lock()
-            .is_ok_and(|rt| rt.running && rt.accepting_work)
-        {
-            return Ok(true);
+            .ok()
+            .filter(|rt| rt.running)
+            .map(|rt| rt.accepting_work);
+        match accepting {
+            Some(true) => return Ok(true),
+            Some(false) => self.wait_until_idle().await,
+            None => {}
         }
         if self
             .db
@@ -1497,17 +1519,14 @@ impl QueueManager {
 
             let Some(ready_at) = self.db.next_queued_ready_at().unwrap_or(None) else {
                 if workers.is_empty() {
-                    // Mark `accepting_work = false` BEFORE the final DB check so any concurrent
-                    // `add_item`/`retry_item` either lands before our check (and we keep running)
-                    // or observes `accepting_work == false` and will not assume this run handles it.
-                    if let Ok(mut state) = self.runtime.lock() {
-                        state.accepting_work = false;
-                    }
+                    // Like join_running_queue, hold runtime across the DB check. A continuing
+                    // run must never look like one that callers need to wait out.
+                    let state = self.runtime.lock();
                     if !run_cancel.is_cancelled() && self.db.has_queued_items().unwrap_or(false) {
-                        if let Ok(mut state) = self.runtime.lock() {
-                            state.accepting_work = true;
-                        }
                         continue;
+                    }
+                    if let Ok(mut state) = state {
+                        state.accepting_work = false;
                     }
                     break;
                 }
@@ -3707,6 +3726,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unattended_downloads_serialize_with_stop_in_both_orders() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        add_url(&queue, "first");
+        queue.start().await.unwrap();
+        // On this single-thread runtime the dispatcher cannot claim work before stop.
+        let (added, stopped) = tokio::join!(biased;
+            queue.add_unattended(|| Ok(vec![add_url(&queue, "during")])),
+            queue.stop(),
+        );
+        assert!(added.unwrap());
+        stopped.unwrap();
+        assert!(!queue.is_running());
+        assert_eq!(queue.summary().unwrap().queued, 2);
+        assert!(!queue.resume_unattended().await.unwrap());
+
+        queue.start().await.unwrap();
+        let (stopped, added) = tokio::join!(biased;
+            queue.stop(),
+            queue.add_unattended(|| {
+                assert!(!queue.is_running());
+                Ok(vec![add_url(&queue, "after")])
+            }),
+        );
+        stopped.unwrap();
+        assert!(!added.unwrap());
+        assert!(!queue.is_running());
+        assert_eq!(queue.summary().unwrap().queued, 3);
+    }
+
+    #[tokio::test]
+    async fn unattended_downloads_start_together_on_an_empty_queue() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        let guard = queue.lifecycle_lock.lock().await;
+        let (first, second, ()) = tokio::join!(biased;
+            queue.add_unattended(|| Ok(vec![add_url(&queue, "one")])),
+            queue.add_unattended(|| Ok(vec![add_url(&queue, "two")])),
+            async {
+                assert!(queue.list_items().unwrap().is_empty());
+                drop(guard);
+            },
+        );
+        assert!(first.unwrap() && second.unwrap());
+        finish(&queue).await;
+        let items = queue.list_items().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|item| item.status == QueueItemStatus::Done)
+        );
+    }
+
+    #[tokio::test]
+    async fn unattended_downloads_recheck_parked_items_and_schedule_after_draining() {
+        for schedule in [false, true] {
+            let work = tempdir().unwrap();
+            let (queue, _, _) = flaky_queue(work.path());
+            if schedule {
+                add_url(&queue, "interrupted");
+                queue.db.mark_queue_started(true).unwrap();
+            }
+            // Hold a run between the final DB check and RunExitGuard::drop.
+            queue.runtime.lock().unwrap().running = true;
+            queue.running_flag.store(true, Ordering::Release);
+            queue.running_watch_tx.send_replace(true);
+            let (started, ()) = tokio::join!(biased;
+                queue.add_unattended(|| Ok(vec![add_url(&queue, "new")])),
+                async {
+                    assert!(queue.lifecycle_lock.try_lock().is_err());
+                    assert_eq!(queue.running_watch_tx.receiver_count(), 1);
+                    if schedule {
+                        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+                        queue.schedule_at_utc(later, "later".into(), "later".into()).unwrap();
+                    } else {
+                        add_url(&queue, "parked");
+                    }
+                    queue.runtime.lock().unwrap().running = false;
+                    queue.running_flag.store(false, Ordering::Release);
+                    queue.running_watch_tx.send_replace(false);
+                },
+            );
+            assert!(!started.unwrap());
+            assert!(!queue.is_running());
+            assert_eq!(queue.summary().unwrap().queued, 2);
+            assert_eq!(queue.cancel_schedule(), schedule);
+        }
+    }
+
+    #[tokio::test]
     async fn unattended_start_waits_for_stop_and_excludes_only_its_own_items() {
         let work = tempdir().unwrap();
         let (queue, _, _) = flaky_queue(work.path());
@@ -3716,14 +3826,21 @@ mod tests {
         wait_for_retry(&mut events).await;
         let (stopped, started) = tokio::join!(biased;
             queue.stop(),
-            queue.start_unattended(&[]),
+            queue.resume_unattended(),
         );
         stopped.unwrap();
         assert!(!started.unwrap());
         assert!(!queue.is_running());
         queue.join_running_queue();
-        let added = [add_url(&queue, "steady")];
-        assert!(!queue.start_unattended(&added).await.unwrap());
+        let mut added = Vec::new();
+        let started = queue
+            .add_unattended(|| {
+                added.push(add_url(&queue, "steady"));
+                Ok(added.clone())
+            })
+            .await
+            .unwrap();
+        assert!(!started);
         assert!(
             queue
                 .db
@@ -3738,9 +3855,9 @@ mod tests {
         queue
             .schedule_at_utc(later, "later".into(), "later".into())
             .unwrap();
-        assert!(!queue.start_unattended(&added).await.unwrap());
+        assert!(!queue.add_unattended(|| Ok(added.clone())).await.unwrap());
         queue.remove_item(&left).await.unwrap();
-        assert!(queue.start_unattended(&added).await.unwrap());
+        assert!(queue.add_unattended(|| Ok(added.clone())).await.unwrap());
         finish(&queue).await;
         queue.cancel_schedule();
         assert_eq!(
@@ -3914,13 +4031,13 @@ mod tests {
 
         // Only the user's stop leaves the items waiting for the user. Quitting does not.
         let left = add_url(&queue, "always-flaky-3");
-        assert!(!queue.start_unattended(&[]).await.unwrap());
+        assert!(!queue.resume_unattended().await.unwrap());
         for quit in [true, false] {
             queue.start().await.unwrap();
             wait_for_retry(&mut events).await;
             let during = add_url(&queue, "always-flaky-4");
             wait_for_retry(&mut events).await;
-            assert!(queue.start_unattended(&[]).await.unwrap());
+            assert!(queue.resume_unattended().await.unwrap());
             if quit {
                 queue.cancel_all_nonblocking();
                 finish(&queue).await;
@@ -3938,10 +4055,10 @@ mod tests {
         queue
             .schedule_at_utc(later, "later".into(), "later".into())
             .unwrap();
-        assert!(!queue.start_unattended(&[]).await.unwrap());
+        assert!(!queue.resume_unattended().await.unwrap());
         queue.cancel_schedule();
         queue.remove_item(&left).await.unwrap();
-        assert!(queue.start_unattended(&[]).await.unwrap());
+        assert!(queue.resume_unattended().await.unwrap());
 
         // Removing the last waiting item ends the run too.
         let removed = add_url(&queue, "always-flaky-2");
