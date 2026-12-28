@@ -20,6 +20,9 @@ pub enum AppError {
     #[error("COOKIE_DB_LOCKED: {browser} ({detail})")]
     CookieDbLocked { browser: String, detail: String },
 
+    #[error("Speech recognition is not installed. Download a model in Settings.")]
+    SpeechNotInstalled,
+
     #[error("Operation cancelled")]
     Cancelled,
 
@@ -63,6 +66,7 @@ impl AppError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::CookieDbLocked { .. } => "COOKIE_DB_LOCKED",
+            Self::SpeechNotInstalled => "SPEECH_NOT_INSTALLED",
             Self::Cancelled => "CANCELLED",
             Self::ToolMissing { .. } => "TOOL_MISSING",
             Self::ChecksumMismatch { .. } => "CHECKSUM_MISMATCH",

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import SpeechFallback from "../lib/components/SpeechFallback.svelte";
+  import { speechStore } from "../lib/stores/speech.svelte";
   import {
     MAX_CUSTOM_PROMPT_RECIPES,
     TRANSCRIPT_OUTPUT_FORMATS,
@@ -8,6 +11,7 @@
     pickFile,
     STUDIO_MEDIA_EXTENSIONS,
     saveFile,
+    type TranscriptProgress,
     type TranscriptPreviewResult,
     type TranscriptQueueStatus,
     type TranscriptSearchMatch,
@@ -24,8 +28,27 @@
     uiStore,
     type TranscriptSubTab,
   } from "../lib/stores";
+  import { errorSummary } from "../lib/utils/errorHints";
   import { formatBytes, formatSecondsTimestamp, formatIsoTimestamp } from "../lib/utils/format";
   import { parseTranscriptLineTimestamp, findMatchingLocalMediaForTranscript, estimateTokenCount, formatTranscriptForLlm, getBuiltinPromptRecipes } from "../lib/utils/transcriptLlm";
+
+  onMount(() => { void speechStore.refresh(); });
+
+  function progressText({ action, message }: TranscriptProgress): string {
+    if (action === "speech_audio") return t("speech.audio");
+    if (action === "speech_wait") return t("speech.wait");
+    if (action === "speech") return t("speech.progress", { percent: message.replace("%", "") });
+    if (action === "saved" && message.startsWith("speech, ")) return t("speech.source", { language: message.slice(8) });
+    if (message === "no_speech") return t("speech.none");
+    return action === "error" ? errorSummary(message) : message;
+  }
+
+  function progressPercent(progress: TranscriptProgress | null): number {
+    if (!progress || progress.total <= 0) return 0;
+    if (progress.action === "speech") return parseInt(progress.message, 10);
+    if (progress.action.startsWith("speech_")) return 0;
+    return Math.min(100, (progress.index / progress.total) * 100);
+  }
 
   let queueBatchText = $state<string>("");
   let confirmClearJobs = $state<boolean>(false);
@@ -539,6 +562,7 @@
             <span>{t("transcripts.keepCues")}</span>
           </label>
         </div>
+        <SpeechFallback bind:checked={transcriptsStore.request.speech_fallback} disabled={transcriptsStore.runningSingle} />
       </div>
 
       <!-- Range & Throttling Controls -->
@@ -660,7 +684,7 @@
     <!-- Live Standalone Progress -->
     {#if transcriptsStore.runningSingle || transcriptsStore.singleProgress}
       {@const prog = transcriptsStore.singleProgress}
-      {@const pct = prog && prog.total > 0 ? Math.min(100, (prog.index / prog.total) * 100) : 0}
+      {@const pct = progressPercent(prog)}
       <section class="panel-card space-y-2.5 p-4">
         <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div class="flex items-center gap-2">
@@ -669,7 +693,7 @@
             </span>
             {#if prog}
               <span class="badge-accent rounded-full px-2 py-0.5 text-[11px] font-semibold">
-                {prog.action}
+                {prog.action.startsWith("speech") ? t("speech.title") : prog.action}
               </span>
             {/if}
           </div>
@@ -690,7 +714,7 @@
 
         {#if prog}
           <div class="text-xs" style="color: var(--text-secondary);">
-            <strong style="color: var(--text-primary);">{prog.title}</strong> — {prog.message}
+            <strong style="color: var(--text-primary);">{prog.title}</strong> — {progressText(prog)}
           </div>
         {/if}
 
@@ -795,6 +819,18 @@
           {/if}
         </div>
 
+        <div class="max-h-40 space-y-1 overflow-y-auto text-xs">
+          {#each rep.processed?.filter(item => item.subtitle_type === "speech") ?? [] as item (item.index)}
+            <p>{item.title} — {t("speech.source", { language: item.subtitle_lang })}</p>
+          {/each}
+          {#each rep.skipped?.filter(item => item.reason === "no_speech" || item.error) ?? [] as item (item.index)}
+            {#if item.reason === "no_speech"}
+              <p>{item.title} — {t("speech.none")}</p>
+            {:else if item.error}
+              <p style="color: var(--red);">{item.title} — {errorSummary(item.error)}</p>
+            {/if}
+          {/each}
+        </div>
         <div class="flex flex-wrap gap-2 pt-1">
           {#if rep.output_path}
             <button
@@ -1036,7 +1072,7 @@
             {#if item.status === "running" && itemProg}
               <div class="space-y-1 text-xs">
                 <div class="flex justify-between" style="color: var(--text-secondary);">
-                  <span class="truncate">{itemProg.title} — {itemProg.message}</span>
+                  <span class="truncate">{itemProg.title} — {progressText(itemProg)}</span>
                   <span class="tabular-nums font-semibold" style="color: var(--accent);">
                     {itemProg.index}/{itemProg.total}
                   </span>
@@ -1044,7 +1080,7 @@
                 <div class="h-1.5 w-full overflow-hidden rounded-full" style="background-color: var(--bg-crust);">
                   <div
                     class="h-full rounded-full"
-                    style={`width: ${itemProg.total > 0 ? Math.min(100, (itemProg.index / itemProg.total) * 100) : 0}%; background-color: var(--accent);`}
+                    style={`width: ${progressPercent(itemProg)}%; background-color: var(--accent);`}
                   ></div>
                 </div>
               </div>

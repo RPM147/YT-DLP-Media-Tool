@@ -527,6 +527,7 @@ async fn phase6_live_transcript_matrix_resume_queue_and_turkish_preview() {
         force: false,
         manual_only: false,
         auto_fallback: true,
+        speech_fallback: false,
         keep_cues: false,
         start_index: None,
         end_index: None,

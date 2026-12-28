@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::error::{AppError, AppResult};
 use crate::power::{SleepGuard, SleepInhibitor};
 use crate::process::{OutputStream, ProcessSpec, run_command_streaming};
+use crate::speech::SpeechManager;
 use crate::ytdlp::models::ChapterInfo;
 use crate::ytdlp::{
     ActiveDownloadGuard as ActiveStudioJobGuard, ActiveDownloads as ActiveStudioJobs,
@@ -179,6 +180,15 @@ pub enum SubtitleApplyMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubtitleCreateRequest {
+    pub input_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SubtitleApplyRequest {
     pub input_path: String,
     pub subtitle_path: String,
@@ -219,6 +229,7 @@ pub enum StudioJobKind {
     CompressTarget,
     TrimClip,
     AudioExtract,
+    SubtitleCreate,
     SubtitleApply,
     ConcatClips,
 }
@@ -241,6 +252,8 @@ pub struct StudioJobResult {
     pub output_dir: String,
     pub outputs: Vec<StudioOutputFile>,
     pub total_output_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encoder_used: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +324,7 @@ fn encoder_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 pub struct StudioManager {
     encoder_cache: tokio::sync::Mutex<Option<EncoderCache>>,
     data_dir: PathBuf,
+    speech: Arc<SpeechManager>,
     sleep_inhibitor: Arc<SleepInhibitor>,
     active_jobs: ActiveStudioJobs,
 }
@@ -320,14 +334,20 @@ enum Work {
     Compress(CompressTargetRequest),
     TrimClip(TrimClipRequest),
     AudioExtract(AudioExtractRequest),
+    SubtitleCreate(SubtitleCreateRequest),
     SubtitleApply(SubtitleApplyRequest),
     ConcatClips(ConcatClipsRequest),
 }
 
 impl StudioManager {
-    pub fn new(data_dir: PathBuf, sleep_inhibitor: Arc<SleepInhibitor>) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        speech: Arc<SpeechManager>,
+        sleep_inhibitor: Arc<SleepInhibitor>,
+    ) -> Self {
         Self {
             data_dir,
+            speech,
             sleep_inhibitor,
             active_jobs: ActiveStudioJobs::default(),
             encoder_cache: tokio::sync::Mutex::new(None),
@@ -411,6 +431,17 @@ impl StudioManager {
             .await
     }
 
+    pub async fn create_media_subtitles(
+        &self,
+        ffprobe: &Path,
+        ffmpeg: &Path,
+        request: SubtitleCreateRequest,
+        emit: impl FnMut(StudioEvent) + Send,
+    ) -> AppResult<StudioJobResult> {
+        self.run(ffprobe, ffmpeg, Work::SubtitleCreate(request), emit)
+            .await
+    }
+
     pub async fn apply_media_subtitles(
         &self,
         ffprobe: &Path,
@@ -445,6 +476,7 @@ impl StudioManager {
             Work::Compress(r) => r.job_id.take(),
             Work::TrimClip(r) => r.job_id.take(),
             Work::AudioExtract(r) => r.job_id.take(),
+            Work::SubtitleCreate(r) => r.job_id.take(),
             Work::SubtitleApply(r) => r.job_id.take(),
             Work::ConcatClips(r) => r.job_id.take(),
         }
@@ -505,6 +537,12 @@ impl StudioManager {
                         measurement,
                     )
                     .await
+                }
+                Work::SubtitleCreate(r) => {
+                    self.speech.ready_model()?;
+                    let probe = job.probe(ffprobe, &r.input_path).await?;
+                    job.create_subtitles(probe, r.language.as_deref(), &self.speech)
+                        .await
                 }
                 Work::SubtitleApply(r) => {
                     let probe = job.probe(ffprobe, &r.input_path).await?;
@@ -612,6 +650,7 @@ impl Job<'_> {
             output_dir: dir.display().to_string(),
             outputs: Vec::with_capacity(total_count),
             total_output_bytes: 0,
+            detected_language: None,
             encoder_used: None,
             video_kbps: None,
             audio_kbps: None,
@@ -769,6 +808,59 @@ impl Job<'_> {
         let file = part.finish_excluding(&canonical_inputs, &stem, ext, None)?;
         result.total_output_bytes = file.size_bytes;
         result.outputs.push(file);
+        Ok(result)
+    }
+
+    async fn create_subtitles(
+        &mut self,
+        probe: MediaProbeInfo,
+        language: Option<&str>,
+        speech: &SpeechManager,
+    ) -> AppResult<StudioJobResult> {
+        if !probe.has_audio {
+            return Err(AppError::Validation(
+                "Subtitle creation requires an audio stream".into(),
+            ));
+        }
+        let input = Path::new(&probe.path);
+        let dir = parent(input)?;
+        let mut result = self.start(StudioJobKind::SubtitleCreate, 1, &probe, dir);
+        let mut progress = |stage: &str, percent: u8| {
+            (self.emit)(StudioEvent::Progress {
+                job_id: self.id.into(),
+                stage: stage.into(),
+                percent: percent.into(),
+                speed_text: None,
+                current_index: None,
+                total_count: None,
+                current_label: None,
+            });
+        };
+        if speech.busy() {
+            progress("subtitle_wait", 0);
+        }
+        let recognized = speech
+            .transcribe(input, language, self.ffmpeg, self.cancel.clone(), |p| {
+                progress("subtitle_create", p)
+            })
+            .await?;
+        self.check_cancelled()?;
+        let recognized =
+            recognized.ok_or_else(|| AppError::Validation("No speech was detected".into()))?;
+        let name = input.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = format!(
+            "{}.{}",
+            sanitize_windows_filename(&name, "Subtitles", 110),
+            sanitize_windows_filename(&recognized.language, "und", 12)
+        );
+        let part = PartFileGuard::new(dir, &stem, "srt")?;
+        let text = std::fs::read_to_string(&recognized.srt_path)?;
+        std::fs::write(&part.path, text.trim_start_matches('\u{feff}'))?;
+        self.check_cancelled()?;
+        let file = part.finish(input, &stem, "srt", None)?;
+        result.total_output_bytes = file.size_bytes;
+        result.outputs.push(file);
+        result.detected_language = Some(recognized.language);
         Ok(result)
     }
 

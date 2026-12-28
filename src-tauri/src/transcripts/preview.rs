@@ -1119,6 +1119,7 @@ mod tests {
                 "vid1",
                 "[00:00:01] İstanbul'da Rust programlama öğreniyoruz.\n[00:00:05] Rust bellek güvenliği harika.",
                 true,
+                false,
             ),
         )
         .expect("write md 1");
@@ -1140,6 +1141,7 @@ mod tests {
                 "Demo Channel",
                 "vid2",
                 "Hello world from episode two.",
+                false,
                 false,
             ),
         )

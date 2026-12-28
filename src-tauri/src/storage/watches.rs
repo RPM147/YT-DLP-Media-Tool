@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS watches (
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     last_checked_at INTEGER,
-    last_error TEXT
+    last_error TEXT,
+    needs_baseline INTEGER NOT NULL DEFAULT 0
 );
 
 -- A video is listed as new while the user still has something to do with it.
@@ -52,6 +53,14 @@ pub struct WatchRecord {
     /// Unix milliseconds.
     pub last_checked_at: Option<i64>,
     pub last_error: Option<String>,
+    pub needs_baseline: bool,
+}
+
+pub(crate) struct ImportedWatch {
+    pub url: String,
+    pub title: String,
+    pub enabled: bool,
+    pub config_json: String,
 }
 
 /// A video as it appears in a channel or playlist.
@@ -105,6 +114,7 @@ fn map_watch(row: &Row<'_>) -> rusqlite::Result<WatchRecord> {
         created_at: row.get(5)?,
         last_checked_at: row.get(6)?,
         last_error: row.get(7)?,
+        needs_baseline: row.get(8)?,
     })
 }
 
@@ -121,7 +131,86 @@ fn map_video(row: &Row<'_>) -> rusqlite::Result<WatchVideo> {
     })
 }
 
+// SQLite NOCASE matches eq_ignore_ascii_case for channel handles. Playlist IDs are case-sensitive.
+fn watch_exists(conn: &rusqlite::Connection, url: &str) -> AppResult<bool> {
+    let sql = if url.contains("/@") {
+        "SELECT EXISTS(SELECT 1 FROM watches WHERE url = ?1 COLLATE NOCASE)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM watches WHERE url = ?1)"
+    };
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_row([url], |row| row.get(0))?)
+}
+
+fn insert_baseline(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    now: i64,
+    videos: &[ListedVideo],
+) -> AppResult<()> {
+    let mut stmt = tx.prepare(
+        "INSERT OR IGNORE INTO watch_videos (watch_id, video_id, first_seen_at)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    for video in videos {
+        stmt.execute(params![id, video.video_id, now])?;
+    }
+    Ok(())
+}
+
 impl Database {
+    pub(crate) fn follows_url(&self, url: &str) -> AppResult<bool> {
+        let conn = self.lock_conn()?;
+        watch_exists(&conn, url)
+    }
+
+    pub(crate) fn import_watches(&self, watches: &[ImportedWatch]) -> AppResult<usize> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut added = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO watches (id, url, title, config_json, enabled, created_at, needs_baseline)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+            )?;
+            for watch in watches {
+                if !watch_exists(&tx, &watch.url)? {
+                    added += stmt.execute(params![
+                        Uuid::new_v4().to_string(),
+                        watch.url,
+                        watch.title,
+                        watch.config_json,
+                        watch.enabled,
+                        now_utc_iso()
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    pub(crate) fn finish_watch_baseline(
+        &self,
+        id: &str,
+        now: i64,
+        videos: &[ListedVideo],
+    ) -> AppResult<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "UPDATE watches SET last_checked_at = ?2, last_error = NULL, needs_baseline = 0
+             WHERE id = ?1 AND needs_baseline = 1",
+            params![id, now],
+        )? > 0
+        {
+            insert_baseline(&tx, id, now, videos)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Stores a new watch. Everything already in the list counts as seen.
     pub fn insert_watch(
         &self,
@@ -130,9 +219,13 @@ impl Database {
         config_json: &str,
         now: i64,
         baseline: &[ListedVideo],
-    ) -> AppResult<WatchRecord> {
+    ) -> AppResult<Option<WatchRecord>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another add or an import may have finished while the listing was loading.
+        if watch_exists(&tx, url)? {
+            return Ok(None);
+        }
         let record = WatchRecord {
             id: Uuid::new_v4().to_string(),
             url: url.to_string(),
@@ -142,29 +235,22 @@ impl Database {
             created_at: now_utc_iso(),
             last_checked_at: Some(now),
             last_error: None,
+            needs_baseline: false,
         };
         tx.execute(
             "INSERT INTO watches (id, url, title, config_json, enabled, created_at, last_checked_at)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
             params![record.id, url, title, config_json, record.created_at, now],
         )?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO watch_videos (watch_id, video_id, first_seen_at)
-                 VALUES (?1, ?2, ?3)",
-            )?;
-            for video in baseline {
-                stmt.execute(params![record.id, video.video_id, now])?;
-            }
-        }
+        insert_baseline(&tx, &record.id, now, baseline)?;
         tx.commit()?;
-        Ok(record)
+        Ok(Some(record))
     }
 
     pub fn list_watches(&self) -> AppResult<Vec<WatchRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, url, title, config_json, enabled, created_at, last_checked_at, last_error
+            "SELECT id, url, title, config_json, enabled, created_at, last_checked_at, last_error, needs_baseline
              FROM watches ORDER BY created_at ASC, rowid ASC",
         )?;
         let rows = stmt
@@ -175,7 +261,7 @@ impl Database {
 
     pub fn get_watch(&self, id: &str) -> AppResult<Option<WatchRecord>> {
         Ok(self.lock_conn()?.query_row(
-            "SELECT id, url, title, config_json, enabled, created_at, last_checked_at, last_error
+            "SELECT id, url, title, config_json, enabled, created_at, last_checked_at, last_error, needs_baseline
              FROM watches WHERE id = ?1",
             [id],
             map_watch,
@@ -349,7 +435,11 @@ impl Database {
     }
 
     /// Link and reset together so the worker cannot report a new failure before we clear the old one.
-    pub fn retry_watch_transcript(&self, retry: &TranscriptRetry) -> AppResult<WatchRetry> {
+    pub fn retry_watch_transcript(
+        &self,
+        retry: &TranscriptRetry,
+        speech_fallback: bool,
+    ) -> AppResult<WatchRetry> {
         let Some(id) = &retry.item_id else {
             return Ok(WatchRetry::Missing);
         };
@@ -369,6 +459,11 @@ impl Database {
         let result = if matches!(status.as_str(), "queued" | "running") {
             WatchRetry::Pending
         } else {
+            // Only the watch-linked row is eligible. Preserve the rest of its original request.
+            tx.execute(
+                "UPDATE transcript_queue SET request_json = json_set(request_json, '$.speech_fallback', json(?2)) WHERE id = ?1",
+                params![id, speech_fallback.to_string()],
+            )?;
             Self::requeue_transcript(&tx, id, &now_utc_iso())?;
             WatchRetry::Requeued(id.clone())
         };

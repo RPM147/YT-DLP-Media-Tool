@@ -5,7 +5,7 @@ use crate::error::AppResult;
 use crate::studio::{
     AudioExtractRequest, ChapterSplitRequest, CompressTargetRequest, ConcatClipsRequest,
     HardwareEncoderInfo, MediaProbeInfo, StudioEvent, StudioJobResult, SubtitleApplyRequest,
-    TrimClipRequest,
+    SubtitleCreateRequest, TrimClipRequest,
 };
 
 #[tauri::command]
@@ -77,6 +77,19 @@ pub async fn run_studio_audio_extract(
 ) -> AppResult<StudioJobResult> {
     state
         .run_studio_audio_extract(request, move |event| {
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn run_studio_create_subtitles(
+    request: SubtitleCreateRequest,
+    on_event: Channel<StudioEvent>,
+    state: State<'_, AppState>,
+) -> AppResult<StudioJobResult> {
+    state
+        .run_studio_create_subtitles(request, move |event| {
             let _ = on_event.send(event);
         })
         .await

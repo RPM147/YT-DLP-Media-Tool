@@ -208,15 +208,18 @@ fn validate_cookie_source_runtime(cookie_source: &CookieSource) -> AppResult<()>
     Ok(())
 }
 
-fn summarize_ytdlp_error(output: &ProcessOutput) -> String {
-    if let Some(err_line) = output
-        .stderr
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| l.starts_with("ERROR:") || l.contains("ERROR:"))
-    {
-        return err_line.to_string();
+pub(crate) fn summarize_ytdlp_error(output: &ProcessOutput) -> String {
+    if let Some(index) = output.stderr.iter().rposition(|l| l.contains("ERROR:")) {
+        let line = output.stderr[index].trim();
+        // Some messages begin with a carriage return, so their text arrives as the next line.
+        let text = output.stderr[index + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| line.ends_with("ERROR:") && !l.is_empty());
+        return match text {
+            Some(text) => format!("{line} {text}"),
+            None => line.to_string(),
+        };
     }
     if let Some(last_err) = output
         .stderr
@@ -1308,6 +1311,24 @@ mod tests {
     use super::*;
     use crate::ytdlp::models::PostProcessStage;
     use tempfile::tempdir;
+
+    #[test]
+    fn error_text_after_a_carriage_return_is_kept() {
+        let output = |stderr: &[&str]| ProcessOutput {
+            exit_code: Some(1),
+            success: false,
+            stdout: Vec::new(),
+            stderr: stderr.iter().map(|l| l.to_string()).collect(),
+        };
+        let text = "[download] Got error: [SSL: INVALID_SESSION_ID] invalid session id (_ssl.c:1087). Giving up after 10 retries";
+        let summary = summarize_ytdlp_error(&output(&["ERROR: ", "", text]));
+        assert_eq!(summary, format!("ERROR: {text}"));
+        assert_eq!(
+            summarize_ytdlp_error(&output(&["ERROR: Video unavailable", "Traceback"])),
+            "ERROR: Video unavailable"
+        );
+        assert_eq!(summarize_ytdlp_error(&output(&["ERROR:"])), "ERROR:");
+    }
 
     #[test]
     fn chapters_filter_intervals_clean_titles_and_sort_by_both_times() {

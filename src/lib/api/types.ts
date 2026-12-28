@@ -76,6 +76,7 @@ export interface AppInfo {
 export type AppErrorCode =
   | "COOKIE_DB_LOCKED"
   | "CANCELLED"
+  | "SPEECH_NOT_INSTALLED"
   | "TOOL_MISSING"
   | "CHECKSUM_MISMATCH"
   | "VALIDATION_ERROR"
@@ -231,6 +232,7 @@ export interface SettingsBundleSummary {
   preset_count: number;
   recipe_count: number;
   routing_rule_count: number;
+  watch_count: number;
 }
 
 export interface SettingsBundleImportResult {
@@ -239,6 +241,24 @@ export interface SettingsBundleImportResult {
   presets_imported: number;
   recipes_imported: number;
   routing_rules_imported: number;
+  watches_imported: number;
+  watches_skipped: number;
+}
+
+export type SpeechModel = "large" | "small";
+
+export interface SpeechStatus {
+  engine_version: string;
+  models: { id: SpeechModel; size_bytes: number; installed: boolean }[];
+  runtime_missing: string[];
+  installing: SpeechModel | null;
+}
+
+export interface SpeechProgress {
+  file: string;
+  received: number;
+  total: number;
+  verifying: boolean;
 }
 
 export interface AppSettings extends AdvancedDownloadOptions {
@@ -265,11 +285,13 @@ export interface AppSettings extends AdvancedDownloadOptions {
   theme_accent: string;
   concurrent_fragments: number;
   transcript_output_path: string;
+  speech_model: SpeechModel;
   transcript_languages: string;
   transcript_output_format: string;
   transcript_timestamps: boolean;
   transcript_metadata_only: boolean;
   transcript_auto_fallback: boolean;
+  transcript_speech_fallback: boolean;
   transcript_manual_only: boolean;
   transcript_keep_cues: boolean;
   transcript_retries: number;
@@ -285,12 +307,15 @@ export interface AppSettings extends AdvancedDownloadOptions {
   check_app_updates: boolean;
   auto_retry_downloads: boolean;
   watch_interval_hours: number;
+  min_free_space_gb: number;
   cookie_source: CookieSource;
   custom_tool_paths: Partial<Record<ToolKind, string>>;
 }
 
+export type HistoryEntryId = string;
+
 export interface HistoryEntry {
-  id: string;
+  id: HistoryEntryId;
   title: string;
   url: string;
   ext: string;
@@ -545,6 +570,7 @@ export interface PostQueueCountdownStatus {
 }
 
 export interface QueueSnapshot {
+  waiting_for_space: string[];
   post_queue_action: PostQueueAction;
   post_queue_countdown: PostQueueCountdownStatus;
   summary: QueueSummary;
@@ -566,6 +592,7 @@ export interface BatchImportResponse {
 
 export type QueueEvent =
   | ({ event: "snapshot" } & QueueSnapshot)
+  | { event: "waiting_for_space"; item_ids: string[] }
   | { event: "post_queue_action_updated"; action: PostQueueAction }
   | { event: "post_queue_countdown"; countdown: PostQueueCountdownStatus }
   | {
@@ -764,7 +791,7 @@ export interface FfplayLaunchResult {
   window_title: string;
 }
 
-export type SubtitleType = "manual" | "auto";
+export type SubtitleType = "manual" | "auto" | "speech";
 export type VideoAction = "skip" | "repair" | "process";
 export type TranscriptQueueStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
@@ -774,6 +801,7 @@ export interface TranscriptRequest {
   languages: string[];
   manual_only: boolean;
   auto_fallback: boolean;
+  speech_fallback: boolean;
   keep_cues: boolean;
   dry_run: boolean;
   force: boolean;
@@ -1108,11 +1136,13 @@ export function createDefaultSettings(): AppSettings {
     theme_accent: "#89b4fa",
     concurrent_fragments: 4,
     transcript_output_path: "",
+    speech_model: "large",
     transcript_languages: "en,en-US,en-GB,en-orig",
     transcript_output_format: "both",
     transcript_timestamps: false,
     transcript_metadata_only: false,
     transcript_auto_fallback: true,
+    transcript_speech_fallback: false,
     transcript_manual_only: false,
     transcript_keep_cues: false,
     transcript_retries: 3,
@@ -1128,6 +1158,7 @@ export function createDefaultSettings(): AppSettings {
     check_app_updates: true,
     auto_retry_downloads: true,
     watch_interval_hours: 6,
+    min_free_space_gb: 10,
     cookie_source: { kind: "none" },
     custom_tool_paths: {},
   };
@@ -1182,6 +1213,7 @@ export function createDefaultTranscriptRequest(
     languages: langs.length > 0 ? langs : ["en", "en-US", "en-GB", "en-orig"],
     manual_only: settings?.transcript_manual_only ?? false,
     auto_fallback: settings?.transcript_auto_fallback ?? true,
+    speech_fallback: settings?.transcript_speech_fallback ?? false,
     keep_cues: settings?.transcript_keep_cues ?? false,
     dry_run: false,
     force: false,
@@ -1341,6 +1373,12 @@ export interface AudioExtractRequest {
 
 export type SubtitleApplyMode = "soft" | "hard";
 
+export interface SubtitleCreateRequest {
+  input_path: string;
+  language?: string;
+  job_id?: string;
+}
+
 export interface SubtitleApplyRequest {
   input_path: string;
   subtitle_path: string;
@@ -1366,6 +1404,7 @@ export type StudioJobKind =
   | "compress_target"
   | "trim_clip"
   | "audio_extract"
+  | "subtitle_create"
   | "subtitle_apply"
   | "concat_clips";
 
@@ -1384,6 +1423,7 @@ export interface StudioJobResult {
   output_dir: string;
   outputs: StudioOutputFile[];
   total_output_bytes: number;
+  detected_language?: string;
   encoder_used?: string;
   video_kbps?: number;
   audio_kbps?: number;

@@ -20,7 +20,7 @@ use crate::queue::{QueueAddRequest, QueueItemStatus, QueueManager, normalize_que
 use crate::storage::AppSettings;
 use crate::storage::db::Database;
 pub use crate::storage::watches::WatchVideo;
-use crate::storage::watches::{TranscriptRetry, WatchRecord, WatchRetry};
+use crate::storage::watches::{ImportedWatch, TranscriptRetry, WatchRecord, WatchRetry};
 use crate::tools::ToolSearchConfig;
 use crate::transcripts::models::{
     TranscriptEvent, TranscriptQueueAddRequest, TranscriptReport, TranscriptRequest,
@@ -29,7 +29,7 @@ use crate::transcripts::queue::TranscriptQueueManager;
 use crate::transcripts::service::validate_transcript_request;
 use crate::tray::{OsIntegrationSink, format_new_videos_notification};
 use crate::ytdlp::ResolvedYtDlpRuntime;
-use crate::ytdlp::args::{YtDlpRuntimePaths, build_download_args};
+use crate::ytdlp::args::{YtDlpRuntimePaths, build_download_args, validate_output_template};
 use crate::ytdlp::models::{CookieSource, DownloadOptions};
 
 use listing::{
@@ -48,8 +48,12 @@ const PLAYLIST_LIMIT: u32 = 5000;
 /// More new videos than this are only listed, whatever the watch asks for.
 const MAX_AUTOMATIC: usize = 20;
 /// Automatic subtitles can appear well after the video.
-const TRANSCRIPT_RETRY_MS: i64 = 3 * 24 * HOUR_MS;
+const DAY_MS: i64 = 24 * HOUR_MS;
+const TRANSCRIPT_RETRY_MS: i64 = 3 * DAY_MS;
+const SPEECH_RETRY_MS: i64 = 7 * DAY_MS;
 const SNAPSHOT_VIDEO_LIMIT: u32 = 500;
+const MAX_BACKUP_WATCHES: usize = 1000;
+const MAX_BACKUP_TITLE_CHARS: usize = 256;
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +141,43 @@ impl WatchConfig {
         transcript.job_id = None;
     }
 
+    /// Applied in both directions, including to the inactive half of the configuration.
+    fn strip_local_data(&mut self) {
+        self.sanitize();
+        let options = &mut self.options;
+        let transcript = &mut self.transcript;
+        options.output_dir.clear();
+        transcript.output_dir.clear();
+        options.cookie_source = CookieSource::None;
+        transcript.cookie_source = CookieSource::None;
+
+        // Only the output template can legitimately contain relative path separators.
+        let portable = |value: &str| !value.contains(['/', '\\', ':', '@']);
+        let defaults = DownloadOptions::default();
+        if !portable(&options.quality) {
+            options.quality = defaults.quality;
+        }
+        if !portable(&options.format) {
+            options.format = defaults.format;
+        }
+        if !portable(&options.audio_quality) {
+            options.audio_quality = defaults.audio_quality;
+        }
+        options.rate_limit = options.rate_limit.take().filter(|s| portable(s));
+        options.subtitle_format = options.subtitle_format.take().filter(|s| portable(s));
+        options.subtitle_langs.retain(|s| portable(s));
+        options.sponsorblock_categories.retain(|s| portable(s));
+        transcript.languages.retain(|s| portable(s));
+        // Colons inside yt-dlp expressions are legal, including in fallback text.
+        let template = &options.output_template;
+        if template.contains(":/") || template.contains(r":\") || template.contains(r"\\") {
+            options.output_template = defaults.output_template;
+        } else {
+            options.output_template =
+                validate_output_template(template).unwrap_or(defaults.output_template);
+        }
+    }
+
     fn download_options(&self, url: &str, settings: &AppSettings) -> DownloadOptions {
         let mut options = self.options.clone();
         options.url = url.to_string();
@@ -145,6 +186,10 @@ impl WatchConfig {
             options.output_dir = settings.download_path.clone();
         }
         options
+    }
+
+    fn speech_due(&self, video: &WatchVideo, now: i64) -> bool {
+        self.transcript.speech_fallback && video.first_seen_at <= now - DAY_MS
     }
 
     fn transcript_request(&self, url: &str, settings: &AppSettings) -> TranscriptRequest {
@@ -167,6 +212,69 @@ impl WatchConfig {
             validate_transcript_request(&self.transcript_request(url, settings))?;
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct WatchBackup {
+    url: String,
+    title: String,
+    enabled: bool,
+    config: WatchConfig,
+    uses_cookies: bool,
+}
+
+impl WatchBackup {
+    fn from_record(record: WatchRecord) -> AppResult<Self> {
+        let config: WatchConfig = serde_json::from_str(&record.config_json)?;
+        let uses_cookies = config.options.cookie_source != CookieSource::None
+            || config.transcript.cookie_source != CookieSource::None;
+        let mut backup = Self {
+            url: record.url,
+            title: record.title,
+            enabled: record.enabled,
+            config,
+            uses_cookies,
+        };
+        backup.strip_local_data();
+        Ok(backup)
+    }
+
+    fn strip_local_data(&mut self) {
+        self.config.strip_local_data();
+        // A title can itself be the address when the site supplied no title.
+        if let Ok(mut url) = url::Url::parse(&self.url)
+            && (!url.username().is_empty() || url.password().is_some())
+        {
+            let _ = url.set_password(None);
+            let _ = url.set_username("");
+            self.url = url.into();
+        }
+        let title = self.title.trim();
+        if title.contains(r":\") || title.contains(":/") || title.starts_with(['/', '\\']) {
+            self.title = self.url.clone();
+        }
+    }
+
+    fn into_imported(mut self, settings: &AppSettings) -> AppResult<ImportedWatch> {
+        self.strip_local_data();
+        let url = normalize_watch_url(&self.url, None)?.url;
+        if self.uses_cookies {
+            self.config.options.cookie_source = settings.cookie_source.clone();
+            self.config.transcript.cookie_source = settings.cookie_source.clone();
+        }
+        self.config.validate(&url, settings)?;
+        let title = self.title.trim();
+        Ok(ImportedWatch {
+            title: if title.is_empty() {
+                url.clone()
+            } else {
+                title.chars().take(MAX_BACKUP_TITLE_CHARS).collect()
+            },
+            url,
+            enabled: self.enabled,
+            config_json: serde_json::to_string(&self.config)?,
+        })
     }
 }
 
@@ -278,7 +386,9 @@ struct Delivery<'a> {
     config: &'a WatchConfig,
     video: &'a WatchVideo,
     download: bool,
+    automatic: bool,
     transcript: bool,
+    speech_fallback: bool,
 }
 
 pub struct WatchManager {
@@ -347,6 +457,21 @@ impl WatchManager {
                     Ok(event) => manager.on_transcript_event(&event),
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+
+        // A long sequence of network checks must not delay a disk-space recheck.
+        let manager = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut timer =
+                tokio::time::interval_at(tokio::time::Instant::now() + STARTUP_DELAY, TICK);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = manager.shutdown.cancelled() => return,
+                    _ = timer.tick() => { let _ = manager.queue.check_free_space().await; }
                 }
             }
         });
@@ -457,6 +582,40 @@ impl WatchManager {
 
     // ── Managing watches ────────────────────────────────────────────────────
 
+    pub(crate) fn export_backup(&self) -> AppResult<Vec<serde_json::Value>> {
+        self.db
+            .list_watches()?
+            .into_iter()
+            .map(|record| Ok(serde_json::to_value(WatchBackup::from_record(record)?)?))
+            .collect()
+    }
+
+    pub(crate) fn import_backup(
+        &self,
+        entries: Vec<serde_json::Value>,
+        settings: &AppSettings,
+    ) -> AppResult<(usize, usize)> {
+        let mut skipped = entries.len().saturating_sub(MAX_BACKUP_WATCHES);
+        let mut watches = Vec::new();
+        for entry in entries.into_iter().take(MAX_BACKUP_WATCHES) {
+            let parsed = serde_json::from_value::<WatchBackup>(entry)
+                .map_err(AppError::from)
+                .and_then(|backup| backup.into_imported(settings));
+            match parsed {
+                Ok(watch) => watches.push(watch),
+                Err(_) => skipped += 1,
+            }
+        }
+        if watches.is_empty() {
+            return Ok((0, skipped));
+        }
+        let added = self.db.import_watches(&watches)?;
+        if added > 0 {
+            self.changed();
+        }
+        Ok((added, skipped))
+    }
+
     /// Reads the list once and remembers it. Only videos that appear later count as new.
     pub async fn add(&self, request: WatchAddRequest) -> AppResult<Watch> {
         let mut target = normalize_watch_url(&request.url, request.tab)?;
@@ -474,6 +633,27 @@ impl WatchManager {
         {
             target = normalize_watch_url(&channel, request.tab)?;
         }
+        let listing = self.fetch_baseline(&target, cookies, &runtime).await?;
+        let record = self
+            .db
+            .insert_watch(
+                &target.url,
+                listing.title.as_deref().unwrap_or(&target.url),
+                &serde_json::to_string(&config)?,
+                Utc::now().timestamp_millis(),
+                &listing.videos,
+            )?
+            .ok_or_else(|| AppError::Validation(ERR_DUPLICATE.into()))?;
+        self.changed();
+        Ok(Watch::from_record(record, 0))
+    }
+
+    async fn fetch_baseline(
+        &self,
+        target: &listing::WatchUrl,
+        cookies: &CookieSource,
+        runtime: &ResolvedYtDlpRuntime,
+    ) -> AppResult<Listing> {
         let limit = if target.newest_first {
             CHANNEL_WIDE_LIMIT
         } else {
@@ -483,32 +663,18 @@ impl WatchManager {
             &target.url,
             limit,
             cookies,
-            &runtime,
+            runtime,
             self.shutdown.child_token(),
         )
         .await?;
         // Only the newest entry can be a stream that is still running.
-        self.drop_running_streams(&mut listing, &HashSet::new(), 1, cookies, &runtime)
+        self.drop_running_streams(&mut listing, &HashSet::new(), 1, cookies, runtime)
             .await?;
-        // The same address may have been added while the list was loading.
-        self.reject_duplicate(&target.url)?;
-        let record = self.db.insert_watch(
-            &target.url,
-            listing.title.as_deref().unwrap_or(&target.url),
-            &serde_json::to_string(&config)?,
-            Utc::now().timestamp_millis(),
-            &listing.videos,
-        )?;
-        self.changed();
-        Ok(Watch::from_record(record, 0))
+        Ok(listing)
     }
 
     fn reject_duplicate(&self, url: &str) -> AppResult<()> {
-        let same = |other: &str| {
-            // Channel names ignore case, playlist ids do not.
-            other == url || (url.contains("/@") && other.eq_ignore_ascii_case(url))
-        };
-        if self.db.list_watches()?.iter().any(|w| same(&w.url)) {
+        if self.db.follows_url(url)? {
             return Err(AppError::Validation(ERR_DUPLICATE.into()));
         }
         Ok(())
@@ -655,6 +821,21 @@ impl WatchManager {
         let runtime = (self.runtime)()?;
         let config: WatchConfig = serde_json::from_str(&watch.config_json)?;
         let cookies = &config.options.cookie_source;
+        if watch.needs_baseline {
+            let listing = self.fetch_baseline(&target, cookies, &runtime).await?;
+            if self.shutdown.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            if self.watch_for_check(&watch.id, allow_paused)?.is_none() {
+                return Ok(None);
+            }
+            self.db.finish_watch_baseline(
+                &watch.id,
+                Utc::now().timestamp_millis(),
+                &listing.videos,
+            )?;
+            return Ok(Some(Vec::new()));
+        }
         let known = self.db.known_watch_video_ids(&watch.id)?;
         // Version 3.6.0 accepted such an address without finding a single video in it.
         if target.may_be_channel
@@ -743,11 +924,16 @@ impl WatchManager {
         found: &[WatchVideo],
         now: i64,
     ) -> AppResult<()> {
+        let window = if config.transcript.speech_fallback {
+            SPEECH_RETRY_MS
+        } else {
+            TRANSCRIPT_RETRY_MS
+        };
         let retries = self
             .db
-            .list_watch_transcript_retries(watch_id, now - TRANSCRIPT_RETRY_MS)?;
+            .list_watch_transcript_retries(watch_id, now - window)?;
         if !retries.is_empty() {
-            self.retry_transcripts(config, &retries).await?;
+            self.retry_transcripts(config, &retries, now).await?;
         }
         if config.action != WatchAction::Notify && found.len() <= MAX_AUTOMATIC {
             let deliveries: Vec<_> = found
@@ -756,7 +942,9 @@ impl WatchManager {
                     config,
                     video,
                     download: video.wants_video,
+                    automatic: config.action == WatchAction::Download,
                     transcript: video.wants_transcript,
+                    speech_fallback: config.speech_due(video, now),
                 })
                 .collect();
             self.deliver(&deliveries, config.action == WatchAction::Download)
@@ -796,10 +984,13 @@ impl WatchManager {
             .filter_map(|video| {
                 let download = action == WatchVideoAction::Download && video.wants_video;
                 let transcript = action == WatchVideoAction::Transcript && video.wants_transcript;
+                let config = configs.get(&video.watch_id)?;
                 (download || transcript).then_some(Delivery {
-                    config: configs.get(&video.watch_id)?,
+                    config,
+                    speech_fallback: config.transcript.speech_fallback,
                     video,
                     download,
+                    automatic: false,
                     transcript,
                 })
             })
@@ -876,7 +1067,12 @@ impl WatchManager {
             let mut add = || {
                 let mut ids = Vec::new();
                 for delivery in &transcripts {
-                    match self.queue_transcript(delivery.config, delivery.video, &settings) {
+                    match self.queue_transcript(
+                        delivery.config,
+                        delivery.video,
+                        &settings,
+                        delivery.speech_fallback,
+                    ) {
                         Ok(id) => {
                             ids.push(id);
                             added += 1;
@@ -917,11 +1113,14 @@ impl WatchManager {
         let video = delivery.video;
         let key = normalize_queue_url(&video.url);
         if !pending.contains(&key) {
-            let item = self.queue.add_item(QueueAddRequest {
-                url: video.url.clone(),
-                title: Some(video.title.clone()),
-                options: Some(delivery.config.download_options(&video.url, settings)),
-            })?;
+            let item = self.queue.add_item_with_origin(
+                QueueAddRequest {
+                    url: video.url.clone(),
+                    title: Some(video.title.clone()),
+                    options: Some(delivery.config.download_options(&video.url, settings)),
+                },
+                delivery.automatic,
+            )?;
             pending.insert(key);
             ids.push(item.id);
         }
@@ -934,11 +1133,14 @@ impl WatchManager {
         config: &WatchConfig,
         video: &WatchVideo,
         settings: &AppSettings,
+        speech_fallback: bool,
     ) -> AppResult<String> {
+        let mut request = config.transcript_request(&video.url, settings);
+        request.speech_fallback = speech_fallback;
         let item = self.transcripts.add_item_with_watch(
             TranscriptQueueAddRequest {
                 url: video.url.clone(),
-                request: Some(config.transcript_request(&video.url, settings)),
+                request: Some(request),
             },
             Some(video),
         )?;
@@ -951,19 +1153,26 @@ impl WatchManager {
         &self,
         config: &WatchConfig,
         retries: &[TranscriptRetry],
+        now: i64,
     ) -> AppResult<()> {
         let settings = self.settings()?;
         let add = || {
             let mut added = Vec::new();
             for retry in retries {
-                match self.db.retry_watch_transcript(retry)? {
+                let speech = config.speech_due(&retry.video, now);
+                match self.db.retry_watch_transcript(retry, speech)? {
                     WatchRetry::Pending => {}
                     WatchRetry::Requeued(id) => {
                         self.transcripts.item_requeued(&id);
                         added.push(id);
                     }
                     WatchRetry::Missing => {
-                        added.push(self.queue_transcript(config, &retry.video, &settings)?);
+                        added.push(self.queue_transcript(
+                            config,
+                            &retry.video,
+                            &settings,
+                            speech,
+                        )?);
                     }
                 }
             }
@@ -995,7 +1204,13 @@ impl WatchManager {
 
 /// True when nothing was saved, most often because the video has no matching subtitles yet.
 fn has_no_transcript(report: &TranscriptReport) -> bool {
-    report.processed_count == Some(0) && report.existing_count.unwrap_or(0) == 0
+    report.processed_count == Some(0)
+        && report.existing_count.unwrap_or(0) == 0
+        && !report
+            .skipped
+            .iter()
+            .flatten()
+            .any(|s| s.reason == "no_speech")
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ import {
   type EventChannelLike,
 } from "../lib/api";
 import { setLanguage } from "../lib/i18n/index.svelte";
+import { speechStore } from "../lib/stores/speech.svelte";
 import {
   clipboardStore,
   downloadsStore,
@@ -58,6 +59,8 @@ function resetAll() {
   historyStore.reset();
   toolsStore.reset();
   studioStore.reset();
+  speechStore.status = null;
+  speechStore.error = "";
   settingsStore.reset();
   uiStore.reset();
   logsStore.reset();
@@ -266,9 +269,96 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     flushSync();
   }
 
+  it("refreshes speech settings on opening Subtitles and allows audio-only creation", async () => {
+    const invoke = vi.fn().mockResolvedValueOnce({ models: [], runtime_missing: [] })
+      .mockResolvedValue({ models: [{ installed: true }], runtime_missing: [] });
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    const page = mount(StudioPage, { target: document.body });
+    const create = () => action("Create from speech");
+    action("Subtitles").click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Download a speech model"));
+    expect(create().disabled).toBe(true);
+    action("Settings → Transcripts").click();
+    expect(uiStore.settingsTab).toBe("transcripts");
+    action("Chapter Splitter").click();
+    flushSync();
+    action("Subtitles").click();
+    await vi.waitFor(() => expect(speechStore.hasModel).toBe(true));
+    expect(invoke.mock.calls.map(([cmd]) => cmd)).toEqual(["get_speech_status", "get_speech_status"]);
+    expect(create().disabled).toBe(true);
+    studioStore.probeInfo = { ...media, has_audio: false };
+    flushSync();
+    expect(create().disabled).toBe(true);
+    studioStore.probeInfo = { ...media, has_video: false };
+    flushSync();
+    expect(create().disabled).toBe(false);
+    expect(action("Apply Subtitles").disabled).toBe(true);
+    speechStore.status!.runtime_missing = ["VCOMP140.dll"];
+    flushSync();
+    expect(create().disabled).toBe(true);
+    expect(document.body.textContent).toContain("VCOMP140.dll");
+    await unmount(page);
+  });
+
+  it("selects the generated SRT for the same source, preserves edits and localizes silence", async () => {
+    const output = { path: "C:/demo.tr (2).srt", file_name: "demo.tr (2).srt", size_bytes: 10 };
+    const result = { kind: "subtitle_create", detected_language: "tr", input_path: media.path,
+      outputs: [output], input_size_bytes: 1000, total_output_bytes: 10, output_dir: "C:/" };
+    const invoke = vi.fn().mockResolvedValueOnce({ models: [{ installed: true }], runtime_missing: [] })
+      .mockResolvedValue(result);
+    setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
+    studioStore.sourcePath = media.path;
+    studioStore.probeInfo = media;
+    studioStore.activeTab = "subtitles";
+    studioStore.subtitleOutputName = "film";
+    studioStore.subtitleMode = "hard";
+    const page = mount(StudioPage, { target: document.body });
+    await vi.waitFor(() => expect(action("Create from speech").disabled).toBe(false));
+    action("Create from speech").click();
+    flushSync();
+    expect(action("Create from speech").disabled).toBe(true);
+    const [cmd, { request, onEvent }] = invoke.mock.calls.at(-1)!;
+    expect(cmd).toBe("run_studio_create_subtitles");
+    expect(request).toEqual({ input_path: media.path, job_id: studioStore.activeJobId });
+    for (const [stage, label] of [["subtitle_wait", "Waiting for another recognition"],
+      ["subtitle_create", "Creating subtitles from speech"]]) {
+      onEvent.onmessage({ event: "progress", job_id: request.job_id, stage, percent: 0 });
+      flushSync();
+      expect(document.body.textContent).toContain(label);
+    }
+    onEvent.onmessage({ event: "completed", job_id: request.job_id, result });
+    flushSync();
+    expect(studioStore.subtitlePath).toBe(output.path);
+    expect(studioStore.subtitleLanguage).toBe("tr");
+    expect(studioStore.subtitleMode).toBe("hard");
+    expect(studioStore.subtitleOutputName).toBe("film");
+    expect(action("Apply Subtitles").disabled).toBe(false);
+    studioStore.subtitleLanguage = "eng";
+    await studioStore.runCreateSubtitles();
+    expect(studioStore.subtitleLanguage).toBe("eng");
+    studioStore.subtitleLanguage = "";
+    invoke.mockResolvedValueOnce({ ...result, detected_language: "tr-TR" });
+    await studioStore.runCreateSubtitles();
+    expect(studioStore.subtitleLanguage).toBe("");
+    const pending = studioStore.runCreateSubtitles();
+    studioStore.sourcePath = "C:/other.mp4";
+    studioStore.subtitlePath = "other.srt";
+    await pending;
+    expect(studioStore.subtitlePath).toBe("other.srt");
+    expect(studioStore.subtitleLanguage).toBe("");
+    setLanguage("tr");
+    invoke.mockRejectedValueOnce({ code: "VALIDATION_ERROR", message: "Validation error: No speech was detected" });
+    await studioStore.runCreateSubtitles();
+    flushSync();
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Konuşma algılanmadı");
+    expect(document.body.textContent).not.toContain("No speech was detected");
+    await unmount(page);
+  });
+
   it("edits a handed-off range across the six Studio tabs and sends the chosen export options", async () => {
     const invoke = vi.fn().mockImplementation(async (cmd, args) => {
       if (cmd === "probe_media_file") return media;
+      if (cmd === "get_speech_status") return { models: [], runtime_missing: [] };
       return { job_id: args.request.job_id, outputs: [], input_size_bytes: 100, total_output_bytes: 50 };
     });
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
@@ -482,6 +572,55 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     await unmount(comp);
   });
 
+  it("marks missing files and offers one inline History confirmation at a time", async () => {
+    const invoke = vi.fn().mockResolvedValue(true);
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    historyStore.entries = [row, { ...row, id: "2", file_path: "C:/other.mp4" }];
+    const comp = mount(HistoryPage, { target: document.body });
+    flushSync();
+    historyStore.missingIds.add(row.id);
+    flushSync();
+    const [missing, present] = document.querySelectorAll("article");
+    expect(missing.textContent).toContain("File not found");
+    expect(missing.textContent).toContain("Open Folder");
+    for (const label of ["Studio", "Open File", "Show in Folder"]) {
+      expect(missing.textContent).not.toContain(label);
+      expect(present.textContent).toContain(label);
+    }
+    expect(missing.querySelector('[aria-label="Play in ffplay"]')).toBeNull();
+    expect(missing.querySelector('[aria-label="Copy URL"]')).toBeTruthy();
+    expect(missing.querySelector('[aria-label="Queue Again"]')).toBeTruthy();
+    function open(article: Element) {
+      article.querySelector<HTMLButtonElement>('[aria-label="Remove from history"]')!.click();
+      flushSync();
+    }
+    open(missing);
+    expect(missing.textContent).toContain("Remove from list");
+    expect(missing.textContent).not.toContain("Recycle Bin");
+    expect(missing.textContent).not.toContain("Subtitle and description");
+    open(present);
+    expect(missing.textContent).not.toContain("Remove from list");
+    expect(present.textContent).toContain("Subtitle and description");
+    expect(present.textContent).toContain("Remove and move the file to the Recycle Bin");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    flushSync();
+    expect(present.textContent).not.toContain("Remove from list");
+    open(present);
+    action("Cancel").click();
+    flushSync();
+    expect(present.textContent).not.toContain("Remove from list");
+    expect(invoke).not.toHaveBeenCalled();
+    open(present);
+    action("Remove and move the file to the Recycle Bin").click();
+    expect(invoke).toHaveBeenCalledWith("remove_history_entry", { id: "2", trashFile: true });
+    await vi.waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(1));
+    open(missing);
+    action("Remove from list").click();
+    expect(invoke).toHaveBeenCalledWith("remove_history_entry", { id: row.id, trashFile: false });
+    await vi.waitFor(() => expect(document.querySelectorAll("article")).toHaveLength(0));
+    await unmount(comp);
+  });
+
   it("opens supported History files in Studio", async () => {
     historyStore.entries = [row, { ...row, id: "2", file_path: "text.vtt" }];
     const comp = mount(HistoryPage, { target: document.body });
@@ -543,6 +682,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
         return { summary: { ...transcriptsStore.summary }, items: [], recent_jobs: [] };
       if (cmd === "subscribe_watch_events") return { watches: [], videos: [] };
       if (cmd === "probe_media_file") return media;
+      if (cmd === "get_speech_status") return { models: [], runtime_missing: [] };
       return [];
     });
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
@@ -583,7 +723,9 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     const copyToClipboard = vi.fn().mockResolvedValue(true);
     const openLocalPath = vi.fn();
     setNativeBridge({ saveFile, copyToClipboard, openLocalPath });
-    const invoke = vi.fn().mockResolvedValue({ path: "out.md", video_count: 1, total_words: 1, estimated_tokens: 2 });
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ models: [] })
+      .mockResolvedValue({ path: "out.md", video_count: 1, total_words: 1, estimated_tokens: 2 });
     setApiTransport({ invoke, createChannel: (onmessage) => ({ onmessage }), isRuntimeAvailable: () => true });
     const comp = mount(TranscriptPage, { target: document.body });
     flushSync();
@@ -608,7 +750,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
     flushSync();
     merge.click();
     await Promise.resolve();
-    expect(invoke).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("get_speech_status", undefined);
     expect(saveFile).toHaveBeenCalledWith("Export Combined Markdown", [{ name: "Markdown", extensions: ["md"] }], "transcripts.md");
     merge.click();
     await vi.waitFor(() => expect(toastStore.items.at(-1)?.action).toBeDefined());
@@ -976,7 +1118,7 @@ describe("7 Main Pages & Global Drag-and-Drop Workflows", () => {
   it("QueuePage keeps the waiting action selected and editable across snapshots and events", async () => {
     const countdown = { active: false, waiting: true, action: "sleep_system" as const, remaining_seconds: 0, total_seconds: 0 };
     queueStore.applySnapshot({ summary: queueStore.summary, items: [], schedule: { active: false },
-      post_queue_action: "sleep_system", post_queue_countdown: countdown });
+      post_queue_action: "sleep_system", waiting_for_space: [], post_queue_countdown: countdown });
     const comp = mount(QueuePage, { target: document.body });
     flushSync();
     const select = document.querySelector('option[value="sleep_system"]')!.closest("select")!;

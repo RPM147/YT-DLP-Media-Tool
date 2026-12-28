@@ -15,6 +15,7 @@ import {
   importQueueDrop,
   isTauriRuntime,
   parseAppError,
+  releaseQueueItem,
   removeQueueItem,
   reorderQueue,
   retryFailedQueueItems,
@@ -128,6 +129,7 @@ class QueueStore {
   private cancellingAction = false;
   summary = $state<QueueSummary>({ ...EMPTY_SUMMARY });
   items = $state<QueueItem[]>([]);
+  waitingForSpace = $state.raw<ReadonlySet<string>>(new Set());
   // Track identity and status separately from high-frequency progress fields.
   private readonly byId = $derived.by(() => {
     const index = new Map<string, QueueItem>();
@@ -197,6 +199,7 @@ class QueueStore {
   applySnapshot(snapshot: QueueSnapshot): void {
     this.summary = snapshot.summary;
     this.items = snapshot.items;
+    this.waitingForSpace = new Set(snapshot.waiting_for_space);
     this.schedule = snapshot.schedule;
     this.postQueueAction = snapshot.post_queue_action ?? "none";
     this.postQueueCountdown = snapshot.post_queue_countdown ?? { ...EMPTY_COUNTDOWN };
@@ -218,6 +221,10 @@ class QueueStore {
 
   handleEvent(event: QueueEvent): void {
     switch (event.event) {
+      case "waiting_for_space":
+        this.waitingForSpace = new Set(event.item_ids);
+        break;
+
       case "snapshot":
         this.applySnapshot(event);
         break;
@@ -679,6 +686,14 @@ class QueueStore {
     await this.reorder(ids);
   }
 
+  async releaseItem(itemId: string): Promise<void> {
+    try {
+      if (await releaseQueueItem(itemId)) toastStore.info(t("queue.releaseWaiting"));
+    } catch (err) {
+      toastStore.error(parseAppError(err).message);
+    }
+  }
+
   async retryItem(itemId: string): Promise<QueueItem | null> {
     try {
       const updated = await retryQueueItem(itemId);
@@ -845,6 +860,7 @@ class QueueStore {
     }
     this.summary = { ...EMPTY_SUMMARY };
     this.items = [];
+    this.waitingForSpace = new Set();
     this.schedule = { ...EMPTY_SCHEDULE };
     this.postQueueAction = "none";
     this.postQueueCountdown = { ...EMPTY_COUNTDOWN };

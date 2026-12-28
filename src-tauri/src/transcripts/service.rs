@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 use crate::process::{ProcessOutput, ProcessSpec};
+use crate::speech::SpeechManager;
 use crate::transcripts::io::{
     self, ProgressSnapshot, ResumeIndex, atomic_write_json, atomic_write_text_with_replacer,
     build_cumulative_report, build_md_content, build_metadata_payload, build_metadata_videos_list,
@@ -29,13 +30,13 @@ use crate::transcripts::models::{
 use crate::transcripts::subtitle_parser::{
     find_subtitle_file, parse_subtitle_file, pick_subtitle, subtitle_skip_reason,
 };
-use crate::ytdlp::ResolvedYtDlpRuntime;
 use crate::ytdlp::args::{
     YtDlpRuntimePaths, append_cookie_args, append_proxy_args, append_runtime_args, push_flag_value,
     validate_media_url,
 };
 use crate::ytdlp::cookies::detect_cookie_db_locked;
 use crate::ytdlp::models::CookieSource;
+use crate::ytdlp::{ResolvedYtDlpRuntime, summarize_ytdlp_error};
 
 pub const TRANSCRIPT_LIST_TIMEOUT: Duration = Duration::from_secs(180);
 pub const TRANSCRIPT_METADATA_TIMEOUT: Duration = Duration::from_secs(90);
@@ -75,6 +76,20 @@ pub trait TranscriptYtDlpAdapter: Send + Sync {
         cookie_source: &CookieSource,
         cancel: Option<CancellationToken>,
     ) -> AppResult<Option<PathBuf>>;
+
+    fn ffmpeg(&self) -> Option<&Path> {
+        None
+    }
+
+    async fn download_audio(
+        &self,
+        _video_url: &str,
+        _out_dir: &Path,
+        _cookies: &CookieSource,
+        _cancel: Option<CancellationToken>,
+    ) -> AppResult<PathBuf> {
+        Err(AppError::Internal("Audio download unavailable".into()))
+    }
 }
 
 /// Production `yt-dlp` CLI adapter backed by `ResolvedYtDlpRuntime` and `crate::process`.
@@ -193,6 +208,11 @@ pub fn build_transcript_download_subtitle_args(
     ];
 
     match sub_type {
+        SubtitleType::Speech => {
+            return Err(AppError::Validation(
+                "Speech is not a subtitle track".into(),
+            ));
+        }
         SubtitleType::Manual => {
             args.push("--write-subs".to_string());
             args.push("--no-write-auto-subs".to_string());
@@ -256,6 +276,21 @@ fn read_str(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn live_or_upcoming(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("is_live") == Some(&Value::Bool(true))
+        || obj.get("is_upcoming") == Some(&Value::Bool(true))
+        || matches!(
+            obj.get("live_status").and_then(Value::as_str),
+            Some("is_live" | "is_upcoming" | "post_live")
+        )
+}
+
+fn over_speech_limit(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("duration")
+        .and_then(Value::as_f64)
+        .is_some_and(|s| s > 12.0 * 3600.0)
+}
+
 fn collect_flat_entries(entries: &[Value], videos: &mut Vec<RawVideoEntry>) {
     for entry in entries {
         let Some(entry_obj) = entry.as_object() else {
@@ -277,6 +312,8 @@ fn collect_flat_entries(entries: &[Value], videos: &mut Vec<RawVideoEntry>) {
         let url = resolve_video_url(webpage_url.as_deref(), url_field.as_deref(), &video_id);
         let upload_date = read_str(entry_obj, "upload_date");
         videos.push(RawVideoEntry {
+            live_or_upcoming: live_or_upcoming(entry_obj),
+            over_speech_limit: over_speech_limit(entry_obj),
             id: video_id,
             title,
             url,
@@ -310,6 +347,8 @@ pub fn parse_list_videos_json(raw: &str) -> AppResult<(String, Vec<RawVideoEntry
         let url = resolve_video_url(webpage_url.as_deref(), url_field.as_deref(), &video_id);
         let upload_date = read_str(obj, "upload_date");
         videos.push(RawVideoEntry {
+            live_or_upcoming: live_or_upcoming(obj),
+            over_speech_limit: over_speech_limit(obj),
             id: video_id,
             title,
             url,
@@ -343,6 +382,9 @@ pub fn parse_video_subtitle_metadata_json(raw: &str) -> AppResult<VideoSubtitleM
         .ok_or_else(|| AppError::Process("yt-dlp JSON root is not an object".to_string()))?;
 
     Ok(VideoSubtitleMetadata {
+        language: read_str(obj, "language"),
+        live_or_upcoming: live_or_upcoming(obj),
+        over_speech_limit: over_speech_limit(obj),
         id: read_str(obj, "id").unwrap_or_default(),
         title: read_str(obj, "title"),
         channel: read_str(obj, "channel"),
@@ -351,37 +393,6 @@ pub fn parse_video_subtitle_metadata_json(raw: &str) -> AppResult<VideoSubtitleM
         subtitles: extract_language_keys(obj, "subtitles"),
         automatic_captions: extract_language_keys(obj, "automatic_captions"),
     })
-}
-
-fn summarize_process_error(output: &ProcessOutput) -> String {
-    if let Some(err_line) = output
-        .stderr
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| l.starts_with("ERROR:") || l.contains("ERROR:"))
-    {
-        return err_line.to_string();
-    }
-    if let Some(last_err) = output
-        .stderr
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-    {
-        return last_err.to_string();
-    }
-    if let Some(last_out) = output
-        .stdout
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty())
-    {
-        return last_out.to_string();
-    }
-    format!("yt-dlp exited unsuccessfully (code {:?})", output.exit_code)
 }
 
 fn map_transcript_process_failure(
@@ -396,7 +407,7 @@ fn map_transcript_process_failure(
     if let Some(cookie_err) = detect_cookie_db_locked(&stdout, cookie_source) {
         return cookie_err;
     }
-    AppError::Process(summarize_process_error(output))
+    AppError::Process(summarize_ytdlp_error(output))
 }
 
 fn build_ytdlp_spec(
@@ -472,6 +483,51 @@ impl TranscriptYtDlpAdapter for CliYtDlpTranscriptAdapter {
         }
         Ok(find_subtitle_file(out_dir, video_id, lang))
     }
+
+    fn ffmpeg(&self) -> Option<&Path> {
+        self.runtime.paths.ffmpeg_location.as_deref()
+    }
+
+    async fn download_audio(
+        &self,
+        video_url: &str,
+        out_dir: &Path,
+        cookies: &CookieSource,
+        cancel: Option<CancellationToken>,
+    ) -> AppResult<PathBuf> {
+        validate_cookie_file_exists(cookies)?;
+        let path = out_dir.join("audio");
+        let mut args = [
+            "--ignore-config",
+            "--no-playlist",
+            "--no-progress",
+            "--quiet",
+            "--fixup",
+            "never",
+            "-f",
+            "ba/b",
+            "-S",
+            "lang,abr~64",
+        ]
+        .map(String::from)
+        .to_vec();
+        push_flag_value(&mut args, "-o", path.to_string_lossy().replace('%', "%%"));
+        let paths = &self.runtime.paths;
+        append_runtime_args(&mut args, paths);
+        append_proxy_args(&mut args, paths.proxy_url.as_deref())?;
+        append_cookie_args(&mut args, cookies)?;
+        args.push("--".into());
+        args.push(validate_media_url(video_url)?);
+        let spec = build_ytdlp_spec(&self.runtime, args, Duration::from_secs(2 * 3600));
+        let output = self.runtime.capture(&spec, cancel).await?;
+        if !output.success {
+            return Err(map_transcript_process_failure(&output, cookies));
+        }
+        if !path.is_file() {
+            return Err(AppError::Process("Audio file was not downloaded".into()));
+        }
+        Ok(path)
+    }
 }
 
 pub type ProgressCallbackFn = Arc<dyn Fn(TranscriptProgress) + Send + Sync>;
@@ -525,7 +581,13 @@ impl TranscriptServiceHooks {
                 message: message.to_string(),
             });
         }
-        if let Some(log_cb) = &self.on_log {
+        // The page renders speech events from structured progress. Avoid duplicating
+        // every percentage and non-localized status in its live log.
+        if !action.starts_with("speech")
+            && message != "no_speech"
+            && !message.starts_with("speech, ")
+            && let Some(log_cb) = &self.on_log
+        {
             log_cb(format!(
                 "[{index}/{total}] #{global_index} {title}: {message}"
             ));
@@ -704,6 +766,7 @@ impl Drop for ScopedTempDir {
 /// Core transcript archiving service with 100% behavioral parity with
 /// `legacy-python/core/transcripts/service.py`.
 pub struct TranscriptService {
+    speech: Option<Arc<SpeechManager>>,
     adapter: Arc<dyn TranscriptYtDlpAdapter>,
     sleeper: SleeperFn,
     atomic_replacer: Option<AtomicReplacerFn>,
@@ -713,6 +776,7 @@ impl TranscriptService {
     pub fn new(adapter: Arc<dyn TranscriptYtDlpAdapter>) -> Self {
         Self {
             adapter,
+            speech: None,
             sleeper: default_sleeper(),
             atomic_replacer: None,
         }
@@ -720,6 +784,11 @@ impl TranscriptService {
 
     pub fn from_runtime(runtime: ResolvedYtDlpRuntime) -> Self {
         Self::new(Arc::new(CliYtDlpTranscriptAdapter::new(runtime)))
+    }
+
+    pub fn with_speech(mut self, speech: Arc<SpeechManager>) -> Self {
+        self.speech = Some(speech);
+        self
     }
 
     pub fn with_sleeper(mut self, sleeper: SleeperFn) -> Self {
@@ -1060,21 +1129,29 @@ impl TranscriptService {
         let video_id = &video.video_id;
         let video_url = &video.url;
 
-        let metadata = retry_async(
-            req.retries,
-            req.retry_delay,
-            "Fetching video metadata",
-            &hooks.cancel,
-            &self.sleeper,
-            || {
-                self.adapter.fetch_metadata(
-                    video_url,
-                    &req.cookie_source,
-                    Some(hooks.cancel.clone()),
-                )
-            },
-        )
-        .await?;
+        // Upcoming premieres may not have a playable format for the metadata call yet.
+        let metadata = if req.speech_fallback && video.live_or_upcoming {
+            VideoSubtitleMetadata {
+                live_or_upcoming: true,
+                ..Default::default()
+            }
+        } else {
+            retry_async(
+                req.retries,
+                req.retry_delay,
+                "Fetching video metadata",
+                &hooks.cancel,
+                &self.sleeper,
+                || {
+                    self.adapter.fetch_metadata(
+                        video_url,
+                        &req.cookie_source,
+                        Some(hooks.cancel.clone()),
+                    )
+                },
+            )
+            .await?
+        };
 
         hooks.check_cancelled()?;
 
@@ -1098,72 +1175,18 @@ impl TranscriptService {
             .unwrap_or(channel_name)
             .to_string();
 
-        let Some((lang, sub_type)) = pick_subtitle(
-            &metadata.subtitles,
-            &metadata.automatic_captions,
-            &req.languages,
-            req.manual_only,
-            req.auto_fallback,
-        ) else {
-            skipped.push(TranscriptSkippedItem {
-                index: global_index,
-                video_id: video_id.clone(),
-                title: resolved_title.clone(),
-                url: video_url.clone(),
-                reason: subtitle_skip_reason(req.manual_only, Some(&req.languages)).to_string(),
-                error: None,
-                basename: None,
-                txt_file: None,
-                md_file: None,
-            });
+        let emit = |action: &str, message: &str| {
             hooks.emit(
                 position,
                 run_videos,
                 global_index,
                 video_id,
                 &resolved_title,
-                "skip",
-                "no subtitles",
+                action,
+                message,
             );
-            return Ok(());
         };
-
-        let tmp_dir = ScopedTempDir::create("rpm_sub_")?;
-        let tmp_path = tmp_dir.path().to_path_buf();
-
-        let sub_path = retry_async(
-            req.retries,
-            req.retry_delay,
-            "Downloading subtitles",
-            &hooks.cancel,
-            &self.sleeper,
-            || {
-                self.adapter.download_subtitle(
-                    video_url,
-                    video_id,
-                    &lang,
-                    sub_type,
-                    &tmp_path,
-                    &req.cookie_source,
-                    Some(hooks.cancel.clone()),
-                )
-            },
-        )
-        .await?;
-
-        hooks.check_cancelled()?;
-
-        let transcript = match &sub_path {
-            Some(path) => parse_subtitle_file(path, req.keep_cues, req.timestamps)?,
-            None => String::new(),
-        };
-
-        if sub_path.is_none() || transcript.trim().is_empty() {
-            let reason = if sub_path.is_some() {
-                "empty_transcript"
-            } else {
-                "subtitle_download_failed"
-            };
+        let mut skip = |reason: &str, message: &str| {
             skipped.push(TranscriptSkippedItem {
                 index: global_index,
                 video_id: video_id.clone(),
@@ -1175,17 +1198,90 @@ impl TranscriptService {
                 txt_file: None,
                 md_file: None,
             });
-            hooks.emit(
-                position,
-                run_videos,
-                global_index,
-                video_id,
-                &resolved_title,
-                "skip",
-                "empty transcript",
+            emit("skip", message);
+        };
+        if req.speech_fallback && metadata.live_or_upcoming {
+            skip(
+                subtitle_skip_reason(req.manual_only, Some(&req.languages)),
+                "no subtitles",
             );
             return Ok(());
         }
+        let track = pick_subtitle(
+            &metadata.subtitles,
+            &metadata.automatic_captions,
+            &req.languages,
+            req.manual_only,
+            req.auto_fallback,
+        );
+        let mut content = None;
+        if let Some((lang, sub_type)) = track {
+            let dir = ScopedTempDir::create("rpm_sub_")?;
+            let download = retry_async(
+                req.retries,
+                req.retry_delay,
+                "Downloading subtitles",
+                &hooks.cancel,
+                &self.sleeper,
+                || {
+                    self.adapter.download_subtitle(
+                        video_url,
+                        video_id,
+                        &lang,
+                        sub_type,
+                        dir.path(),
+                        &req.cookie_source,
+                        Some(hooks.cancel.clone()),
+                    )
+                },
+            )
+            .await;
+            hooks.check_cancelled()?;
+            let path = match download {
+                Ok(path) => path,
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(err @ AppError::CookieDbLocked { .. }) => return Err(err),
+                Err(err) if !req.speech_fallback => return Err(err),
+                Err(_) => None,
+            };
+            if let Some(path) = path {
+                let text = parse_subtitle_file(&path, req.keep_cues, req.timestamps)?;
+                if !text.trim().is_empty() {
+                    content = Some((lang, sub_type, text));
+                } else if !req.speech_fallback {
+                    skip("empty_transcript", "empty transcript");
+                    return Ok(());
+                }
+            } else if !req.speech_fallback {
+                skip("subtitle_download_failed", "empty transcript");
+                return Ok(());
+            }
+        } else if !req.speech_fallback {
+            skip(
+                subtitle_skip_reason(req.manual_only, Some(&req.languages)),
+                "no subtitles",
+            );
+            return Ok(());
+        }
+
+        let (lang, sub_type, transcript) = if let Some(content) = content {
+            content
+        } else {
+            if metadata.over_speech_limit || video.over_speech_limit {
+                return Err(AppError::Validation(
+                    "Audio longer than 12 hours is not supported".into(),
+                ));
+            }
+            let Some((lang, text)) = self
+                .transcribe_audio(req, video_url, metadata.language.as_deref(), hooks, emit)
+                .await?
+            else {
+                skip("no_speech", "no_speech");
+                return Ok(());
+            };
+            (lang, SubtitleType::Speech, text)
+        };
+        hooks.check_cancelled()?;
 
         if req.output_format.includes_txt() {
             self.write_text_atomic(&resolved.txt_path, &build_txt_content(&transcript))?;
@@ -1202,6 +1298,7 @@ impl TranscriptService {
                 video_id,
                 &transcript,
                 req.timestamps,
+                sub_type == SubtitleType::Speech,
             );
             self.write_text_atomic(&resolved.md_path, &md_body)?;
         }
@@ -1235,6 +1332,67 @@ impl TranscriptService {
             &format!("{sub_type}, {lang}"),
         );
         Ok(())
+    }
+
+    async fn transcribe_audio(
+        &self,
+        req: &TranscriptRequest,
+        video_url: &str,
+        language: Option<&str>,
+        hooks: &TranscriptServiceHooks,
+        emit: impl Fn(&str, &str) + Send,
+    ) -> AppResult<Option<(String, String)>> {
+        let speech = self.speech.as_ref().ok_or(AppError::SpeechNotInstalled)?;
+        speech.ready_model()?;
+        let ffmpeg = self
+            .adapter
+            .ffmpeg()
+            .filter(|p| p.is_file())
+            .ok_or_else(|| AppError::Validation("FFmpeg not found".into()))?;
+        let temp = ScopedTempDir::create("rpm_audio_")?;
+        emit("speech_audio", "downloading audio");
+        let audio = retry_async(
+            req.retries,
+            req.retry_delay,
+            "Downloading audio",
+            &hooks.cancel,
+            &self.sleeper,
+            || {
+                self.adapter.download_audio(
+                    video_url,
+                    temp.path(),
+                    &req.cookie_source,
+                    Some(hooks.cancel.clone()),
+                )
+            },
+        )
+        .await?;
+        hooks.check_cancelled()?;
+        if speech.busy() {
+            emit("speech_wait", "waiting for speech recognition");
+        }
+        let mut input = Some(temp);
+        let result = speech
+            .transcribe(
+                &audio,
+                language,
+                ffmpeg,
+                hooks.cancel.clone(),
+                move |percent| {
+                    // The engine has finished reading the input once conversion completes.
+                    if percent >= 10 {
+                        input.take();
+                    }
+                    emit("speech", &format!("{percent}%"));
+                },
+            )
+            .await?;
+        hooks.check_cancelled()?;
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        let text = parse_subtitle_file(&result.srt_path, req.keep_cues, req.timestamps)?;
+        Ok((!text.trim().is_empty()).then_some((result.language, text)))
     }
 
     #[allow(clippy::too_many_arguments)]

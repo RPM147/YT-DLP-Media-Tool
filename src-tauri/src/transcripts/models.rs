@@ -69,6 +69,7 @@ impl FromStr for TranscriptOutputFormat {
 pub enum SubtitleType {
     Manual,
     Auto,
+    Speech,
 }
 
 impl SubtitleType {
@@ -76,6 +77,7 @@ impl SubtitleType {
         match self {
             Self::Manual => "manual",
             Self::Auto => "auto",
+            Self::Speech => "speech",
         }
     }
 }
@@ -153,6 +155,8 @@ pub struct TranscriptRequest {
     pub languages: Vec<String>,
     pub manual_only: bool,
     pub auto_fallback: bool,
+    #[serde(default)]
+    pub speech_fallback: bool,
     pub keep_cues: bool,
     pub dry_run: bool,
     pub force: bool,
@@ -185,6 +189,7 @@ impl Default for TranscriptRequest {
                 .collect(),
             manual_only: false,
             auto_fallback: true,
+            speech_fallback: false,
             keep_cues: false,
             dry_run: false,
             force: false,
@@ -232,6 +237,7 @@ impl TranscriptRequest {
             languages,
             manual_only: settings.transcript_manual_only,
             auto_fallback: settings.transcript_auto_fallback,
+            speech_fallback: settings.transcript_speech_fallback,
             keep_cues: settings.transcript_keep_cues,
             dry_run: false,
             force: false,
@@ -270,6 +276,10 @@ impl TranscriptRequest {
 /// Raw video row returned by a `TranscriptYtDlpAdapter::list_videos` call.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RawVideoEntry {
+    #[serde(skip)]
+    pub live_or_upcoming: bool,
+    #[serde(skip)]
+    pub over_speech_limit: bool,
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -282,6 +292,10 @@ pub struct RawVideoEntry {
 /// Selected video row normalized for transcript processing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TranscriptVideo {
+    #[serde(skip)]
+    pub live_or_upcoming: bool,
+    #[serde(skip)]
+    pub over_speech_limit: bool,
     pub index: usize,
     #[serde(rename = "id")]
     pub video_id: String,
@@ -311,6 +325,8 @@ impl TranscriptVideo {
             title,
             url,
             upload_date: entry.upload_date.clone(),
+            live_or_upcoming: entry.live_or_upcoming,
+            over_speech_limit: entry.over_speech_limit,
         }
     }
 }
@@ -329,6 +345,12 @@ pub struct MetadataVideoRow {
 /// Available subtitle language catalogs and video metadata returned by `fetch_metadata`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct VideoSubtitleMetadata {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub live_or_upcoming: bool,
+    #[serde(default)]
+    pub over_speech_limit: bool,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,

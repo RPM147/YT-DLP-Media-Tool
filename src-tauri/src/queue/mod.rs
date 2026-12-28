@@ -147,6 +147,7 @@ struct PostQueueState {
 /// Full queue state snapshot returned to UI subscribers on initial load or reconnect.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueueSnapshot {
+    pub waiting_for_space: Vec<String>,
     pub summary: QueueSummary,
     pub items: Vec<QueueItem>,
     pub schedule: ScheduleStatus,
@@ -174,7 +175,11 @@ pub struct BatchImportResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum QueueEvent {
+    WaitingForSpace {
+        item_ids: Vec<String>,
+    },
     Snapshot {
+        waiting_for_space: Vec<String>,
         summary: QueueSummary,
         items: Vec<QueueItem>,
         schedule: ScheduleStatus,
@@ -352,6 +357,21 @@ impl QueuePoolState {
     }
 }
 
+type SpaceProbe = Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+
+struct SpaceState {
+    probe: SpaceProbe,
+    // Ordered by id, so reordering the queue does not cause a change event.
+    held: Vec<String>,
+}
+
+enum Dispatch {
+    Claim(Box<QueueItemRecord>),
+    RetryAt(i64),
+    WaitForWorker,
+    Finished,
+}
+
 /// Persistent SQLite-backed parallel download queue manager with per-item cancellation,
 /// configurable concurrency (`1..=4`), live `tauri::ipc::Channel` streaming, scheduling,
 /// and OS taskbar/notification integration.
@@ -365,6 +385,9 @@ pub struct QueueManager {
     /// Length of one second of retry delay, shortened by tests.
     retry_second: Duration,
     batch_lock: Mutex<()>,
+    // Serialize automatic inserts and space checks through claim. Lock before runtime,
+    // then DB. Never hold runtime or a DB connection while probing the filesystem.
+    space: Mutex<SpaceState>,
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
     active_downloads: ActiveDownloads,
@@ -407,6 +430,10 @@ impl QueueManager {
             countdown_tick: Duration::from_secs(1),
             retry_second: Duration::from_secs(1),
             batch_lock: Mutex::new(()),
+            space: Mutex::new(SpaceState {
+                probe: Box::new(crate::disk::free_space),
+                held: Vec::new(),
+            }),
             active_downloads,
             os_sink,
             events_tx,
@@ -645,6 +672,7 @@ impl QueueManager {
         let snapshot = self.snapshot()?;
         if channel
             .send(QueueEvent::Snapshot {
+                waiting_for_space: snapshot.waiting_for_space.clone(),
                 summary: snapshot.summary.clone(),
                 items: snapshot.items.clone(),
                 post_queue_action: snapshot.post_queue_action,
@@ -672,6 +700,7 @@ impl QueueManager {
                         if let Ok(fresh) = mgr.snapshot()
                             && channel
                                 .send(QueueEvent::Snapshot {
+                                    waiting_for_space: fresh.waiting_for_space,
                                     summary: fresh.summary,
                                     items: fresh.items,
                                     post_queue_action: fresh.post_queue_action,
@@ -718,11 +747,17 @@ impl QueueManager {
     }
 
     pub fn snapshot(&self) -> AppResult<QueueSnapshot> {
-        let items = self.list_items()?;
+        // The first subscriber after a restart can arrive before the watch timer.
+        let (items, waiting_for_space) = {
+            let mut space = self.space();
+            self.refresh_space(&mut space)?;
+            (self.list_items()?, space.held.clone())
+        };
         let summary = self.compute_summary_from_items(&items);
         let schedule = self.scheduler.status();
         let post = self.post_queue.lock().unwrap_or_else(|e| e.into_inner());
         Ok(QueueSnapshot {
+            waiting_for_space,
             post_queue_action: post.action,
             post_queue_countdown: post.countdown,
             summary,
@@ -732,18 +767,34 @@ impl QueueManager {
     }
 
     pub fn add_item(&self, request: QueueAddRequest) -> AppResult<QueueItem> {
+        self.add_item_with_origin(request, false)
+    }
+
+    pub(crate) fn add_item_with_origin(
+        &self,
+        request: QueueAddRequest,
+        automatic: bool,
+    ) -> AppResult<QueueItem> {
         let settings = self.read_settings()?;
         let (validated_url, title, options) = prepare_queue_item_input(&request, &settings)?;
         let options_json = serde_json::to_string(&options)?;
 
-        let record = self
-            .db
-            .append_queue_item(&validated_url, &title, &options_json, "queued")?;
+        let _space = automatic.then(|| self.space());
+        let record = self.db.append_queue_item_with_origin(
+            &validated_url,
+            &title,
+            &options_json,
+            "queued",
+            automatic,
+        )?;
         let item = hydrate_queue_item(record);
 
         let (should_notify_pool, taskbar_update) = if let Ok(mut state) = self.runtime.lock() {
             if state.accepting_work {
-                state.run_progress.insert(item.id.clone(), 0.0);
+                // Automatic items join progress after the disk check.
+                if !automatic {
+                    state.run_progress.insert(item.id.clone(), 0.0);
+                }
                 let update = compute_taskbar_progress(
                     true,
                     state.overall_run_progress(),
@@ -948,6 +999,9 @@ impl QueueManager {
         self.apply_taskbar_update(taskbar_update);
 
         let deleted = self.db.delete_queue_item(trimmed)?;
+        if deleted {
+            self.forget_held(trimmed);
+        }
 
         if let Some(token) = maybe_token {
             token.cancel();
@@ -974,7 +1028,17 @@ impl QueueManager {
             let _ = self.stop().await?;
         }
 
-        let removed_ids = self.db.clear_queue_items_returning_ids(only_finished)?;
+        let removed_ids = {
+            let mut space = self.space();
+            let ids = self.db.clear_queue_items_returning_ids(only_finished)?;
+            if !only_finished && !space.held.is_empty() {
+                space.held.clear();
+                self.emit(QueueEvent::WaitingForSpace {
+                    item_ids: Vec::new(),
+                });
+            }
+            ids
+        };
         let removed = removed_ids.len();
 
         let taskbar_update = if let Ok(mut state) = self.runtime.lock() {
@@ -1022,6 +1086,7 @@ impl QueueManager {
     pub fn retry_item(&self, item_id: &str) -> AppResult<QueueItem> {
         let trimmed = item_id.trim();
         let updated = self.db.retry_queue_item_atomic(trimmed)?;
+        self.forget_held(trimmed);
         let item = hydrate_queue_item(updated);
 
         let (should_notify, maybe_overall, taskbar_update) =
@@ -1136,6 +1201,7 @@ impl QueueManager {
         // Atomically transition from `queued` -> `cancelled` so we never overwrite an item
         // that the dispatcher concurrently claimed as `downloading`.
         if self.db.cancel_queued_item_if_queued(trimmed)? {
+            self.forget_held(trimmed);
             // The dispatcher may be sleeping until this item's next attempt.
             self.work_notify.notify_one();
             let (maybe_overall, taskbar_update) = if let Ok(mut state) = self.runtime.lock() {
@@ -1196,10 +1262,108 @@ impl QueueManager {
         Ok(false)
     }
 
+    fn space(&self) -> std::sync::MutexGuard<'_, SpaceState> {
+        self.space.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_free_space(
+        &self,
+        probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static,
+    ) {
+        self.space().probe = Box::new(probe);
+    }
+
+    fn forget_held(&self, id: &str) {
+        let mut space = self.space();
+        if let Ok(i) = space.held.binary_search_by(|item| item.as_str().cmp(id)) {
+            space.held.remove(i);
+            self.emit(QueueEvent::WaitingForSpace {
+                item_ids: space.held.clone(),
+            });
+        }
+    }
+
+    /// Returns whether an automatic item can proceed. Probe each distinct folder once.
+    fn refresh_space(&self, space: &mut SpaceState) -> AppResult<bool> {
+        let folders = self.db.automatic_queue_folders()?;
+        if folders.is_empty() && space.held.is_empty() {
+            return Ok(false);
+        }
+        let settings = self.read_settings()?;
+        let limit = u64::from(settings.min_free_space_gb) << 30;
+        let mut checked = HashMap::new();
+        let mut held = Vec::new();
+        for (id, folder) in &folders {
+            if limit != 0
+                && *checked.entry(folder).or_insert_with(|| {
+                    (space.probe)(Path::new(folder.trim())).is_some_and(|bytes| bytes < limit)
+                })
+            {
+                held.push(id.clone());
+            }
+        }
+
+        let ready = held.len() < folders.len();
+        if self.is_running() {
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if state.accepting_work {
+                for (id, _) in &folders {
+                    if held.binary_search(id).is_ok() {
+                        state.run_progress.remove(id);
+                    } else {
+                        state.run_progress.entry(id.clone()).or_insert(0.0);
+                    }
+                }
+            }
+        }
+        if held != space.held {
+            let notify = space.held.is_empty() && !held.is_empty();
+            space.held = held;
+            self.emit(QueueEvent::WaitingForSpace {
+                item_ids: space.held.clone(),
+            });
+            if notify {
+                let (title, body) = crate::tray::format_space_notification(
+                    settings.language,
+                    settings.min_free_space_gb,
+                );
+                self.sink().notify(&title, &body);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// Called by the watch timer, even if there are no lists due for a check.
+    pub async fn check_free_space(self: &Arc<Self>) -> AppResult<()> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let ready = self.refresh_space(&mut self.space())?;
+        if ready {
+            self.start_unattended_locked(&[]).await?;
+        }
+        Ok(())
+    }
+
+    /// True means the user still needs to start the queue.
+    pub async fn release_item(self: &Arc<Self>, item_id: &str) -> AppResult<bool> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let id = item_id.trim();
+        if self.db.release_automatic(Some(id))? == 0 {
+            return Ok(!self.is_running()
+                && self
+                    .db
+                    .has_parked_queue_items(&[], self.schedule_status().active)?);
+        }
+        self.forget_held(id);
+        Ok(!self.start_unattended_locked(&[]).await?)
+    }
+
     /// Starts the parallel download pool (`tokio::sync::Semaphore(max_concurrent_downloads)`).
     /// Idempotent when already running or when no `queued` items exist.
     pub async fn start(self: &Arc<Self>) -> AppResult<QueueSummary> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.db.release_automatic(None)?;
+        self.refresh_space(&mut self.space())?;
         self.start_locked().await
     }
 
@@ -1231,7 +1395,13 @@ impl QueueManager {
             .filter(|rt| rt.running)
             .map(|rt| rt.accepting_work);
         match accepting {
-            Some(true) => return Ok(true),
+            Some(true) => {
+                if !added.is_empty() {
+                    self.refresh_space(&mut self.space())?;
+                }
+                self.work_notify.notify_one();
+                return Ok(true);
+            }
             Some(false) => self.wait_until_idle().await,
             None => {}
         }
@@ -1239,6 +1409,7 @@ impl QueueManager {
             .db
             .has_parked_queue_items(added, self.schedule_status().active)?
         {
+            self.refresh_space(&mut self.space())?;
             return Ok(false);
         }
         self.start_locked().await?;
@@ -1258,6 +1429,7 @@ impl QueueManager {
             .unwrap_or((false, false));
 
         if already_accepting {
+            self.work_notify.notify_one();
             return self.summary();
         }
         if draining {
@@ -1266,14 +1438,25 @@ impl QueueManager {
             self.wait_until_idle().await;
         }
 
+        let held = {
+            let mut space = self.space();
+            self.refresh_space(&mut space)?;
+            space.held.clone()
+        };
         self.db.clear_queue_retry_waits()?;
         let all_items = self.db.list_queue_items()?;
         let queued_items: Vec<&QueueItemRecord> = all_items
             .iter()
-            .filter(|rec| QueueItemStatus::from_db_str(&rec.status) == QueueItemStatus::Queued)
+            .filter(|rec| {
+                QueueItemStatus::from_db_str(&rec.status) == QueueItemStatus::Queued
+                    && held.binary_search(&rec.id).is_err()
+            })
             .collect();
 
         if queued_items.is_empty() {
+            if !held.is_empty() {
+                self.db.mark_queue_started(true)?;
+            }
             return self.summary();
         }
 
@@ -1361,6 +1544,7 @@ impl QueueManager {
         };
 
         if !was_running {
+            self.db.mark_queue_started(false)?;
             return Ok(0);
         }
 
@@ -1456,7 +1640,33 @@ impl QueueManager {
         self.emit(QueueEvent::ScheduleUpdated {
             schedule: ScheduleStatus::default(),
         });
-        let _ = self.start().await;
+        let _guard = self.lifecycle_lock.lock().await;
+        let _ = self.start_locked().await;
+    }
+
+    fn next_dispatch(&self, workers_empty: bool) -> AppResult<Dispatch> {
+        let mut space = self.space();
+        self.refresh_space(&mut space)?;
+        let Some(ready_at) = self.db.next_queued_ready_at(&space.held)? else {
+            if !workers_empty {
+                return Ok(Dispatch::WaitForWorker);
+            }
+            // Pair with join_running_queue. Either the new work is visible here or
+            // its caller observes a draining run and waits for the next one.
+            let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if self.db.has_queued_items(&space.held)? {
+                return Ok(Dispatch::RetryAt(0));
+            }
+            state.accepting_work = false;
+            return Ok(Dispatch::Finished);
+        };
+        if ready_at > chrono::Utc::now().timestamp_millis() {
+            return Ok(Dispatch::RetryAt(ready_at));
+        }
+        Ok(match self.db.claim_next_queued_item(&space.held)? {
+            Some(record) => Dispatch::Claim(Box::new(record)),
+            None => Dispatch::RetryAt(0),
+        })
     }
 
     async fn run_dispatcher_loop(
@@ -1473,25 +1683,20 @@ impl QueueManager {
         }
         impl Drop for RunExitGuard {
             fn drop(&mut self) {
-                let is_current = if let Ok(mut state) = self.runtime.lock() {
-                    if state.current_run_id == self.run_id {
-                        state.running = false;
-                        state.accepting_work = false;
-                        state.run_cancel = None;
-                        state.item_tokens.clear();
-                        state.worker_done.clear();
-                        state.explicitly_cancelled.clear();
-                        state.pending_cancellations.clear();
-                        state.removed_ids.clear();
-                        state.run_progress.clear();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if is_current {
+                if let Ok(mut state) = self.runtime.lock()
+                    && state.current_run_id == self.run_id
+                {
+                    state.running = false;
+                    state.accepting_work = false;
+                    state.run_cancel = None;
+                    state.item_tokens.clear();
+                    state.worker_done.clear();
+                    state.explicitly_cancelled.clear();
+                    state.pending_cancellations.clear();
+                    state.removed_ids.clear();
+                    state.run_progress.clear();
+                    // Publish idle before a new start can observe running=false and
+                    // replace the watch value for the next run.
                     self.running_flag.store(false, Ordering::Release);
                     let _ = self.running_watch_tx.send_replace(false);
                 }
@@ -1517,42 +1722,7 @@ impl QueueManager {
             // Reap any workers that already finished without blocking.
             while workers.try_join_next().is_some() {}
 
-            let Some(ready_at) = self.db.next_queued_ready_at().unwrap_or(None) else {
-                if workers.is_empty() {
-                    // Like join_running_queue, hold runtime across the DB check. A continuing
-                    // run must never look like one that callers need to wait out.
-                    let state = self.runtime.lock();
-                    if !run_cancel.is_cancelled() && self.db.has_queued_items().unwrap_or(false) {
-                        continue;
-                    }
-                    if let Ok(mut state) = state {
-                        state.accepting_work = false;
-                    }
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    _ = run_cancel.cancelled() => break,
-                    _ = workers.join_next() => continue,
-                    _ = self.work_notify.notified() => continue,
-                }
-            };
-
-            let wait_ms = ready_at.saturating_sub(chrono::Utc::now().timestamp_millis());
-            if let Some(wait) = u64::try_from(wait_ms).ok().filter(|&ms| ms > 0) {
-                // Only items waiting for a retry are left. Look again at least once a minute, since
-                // the timer does not follow clock changes or time spent asleep.
-                let wait = Duration::from_millis(wait).min(Duration::from_secs(60));
-                tokio::select! {
-                    biased;
-                    _ = run_cancel.cancelled() => break,
-                    Some(_) = workers.join_next() => {}
-                    _ = self.work_notify.notified() => {}
-                    _ = tokio::time::sleep(wait) => {}
-                }
-                continue;
-            }
-
+            // Probe only after a slot is available. Space may change while workers run.
             let permit = tokio::select! {
                 biased;
                 _ = run_cancel.cancelled() => break,
@@ -1567,15 +1737,33 @@ impl QueueManager {
                 break;
             }
 
-            let claimed = match self.db.claim_next_queued_item() {
-                Ok(Some(rec)) => rec,
-                Ok(None) => {
+            let claimed = match self.next_dispatch(workers.is_empty()) {
+                Ok(Dispatch::Claim(record)) => *record,
+                Ok(Dispatch::Finished) | Err(_) => break,
+                Ok(Dispatch::WaitForWorker) => {
                     drop(permit);
-                    continue;
+                    tokio::select! {
+                        biased;
+                        _ = run_cancel.cancelled() => break,
+                        _ = workers.join_next() => continue,
+                        _ = self.work_notify.notified() => continue,
+                    }
                 }
-                Err(_) => {
+                Ok(Dispatch::RetryAt(ready_at)) => {
                     drop(permit);
-                    break;
+                    let wait_ms = ready_at.saturating_sub(chrono::Utc::now().timestamp_millis());
+                    if let Ok(ms) = u64::try_from(wait_ms) {
+                        // Recheck at least once a minute after clock changes or sleep.
+                        let wait = Duration::from_millis(ms).min(Duration::from_secs(60));
+                        tokio::select! {
+                            biased;
+                            _ = run_cancel.cancelled() => break,
+                            Some(_) = workers.join_next() => {}
+                            _ = self.work_notify.notified() => {}
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    }
+                    continue;
                 }
             };
 
@@ -1675,7 +1863,7 @@ impl QueueManager {
 
         let was_stopped = run_cancel.is_cancelled();
         let settings = self.read_settings().unwrap_or_default();
-        let remaining_queued = self.db.has_queued_items().unwrap_or(false);
+        let remaining_queued = self.db.has_queued_items(&[]).unwrap_or(false);
 
         let (completed, failed, cancelled, requeued, final_taskbar, last_dir) = {
             let mut state = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
@@ -2157,7 +2345,7 @@ impl QueueManager {
     }
 
     fn refresh_idle_taskbar(&self) {
-        let has_queued = self.db.has_queued_items().unwrap_or(false);
+        let has_queued = self.db.has_queued_items(&[]).unwrap_or(false);
         let idle_overall = self.compute_idle_overall_progress();
         let bar_update = if let Ok(mut state) = self.runtime.lock() {
             if state.running {
@@ -3702,6 +3890,297 @@ mod tests {
             .id
     }
 
+    fn automatic(queue: &QueueManager, folder: &str) -> String {
+        let url = format!("https://example.org/{folder}");
+        let mut options = default_options_from_settings(&queue.read_settings().unwrap(), &url);
+        options.output_dir = queue.data_dir.join(folder).to_string_lossy().into_owned();
+        queue
+            .add_item_with_origin(
+                QueueAddRequest {
+                    url,
+                    title: None,
+                    options: Some(options),
+                },
+                true,
+            )
+            .unwrap()
+            .id
+    }
+
+    async fn deliver_automatic(queue: &Arc<QueueManager>, folder: &str) -> String {
+        let mut ids = Vec::new();
+        assert!(
+            queue
+                .add_unattended(|| {
+                    ids.push(automatic(queue, folder));
+                    Ok(ids.clone())
+                })
+                .await
+                .unwrap()
+        );
+        ids.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn space_only_holds_automatic_items_and_does_not_block_completion() {
+        let work = tempdir().unwrap();
+        let (queue, sink, _) = flaky_queue(work.path());
+        queue.settings.write().unwrap().notify_on_complete = false;
+        queue.set_free_space(|path| {
+            Some(if path.ends_with("full") {
+                (10 << 30) - 1
+            } else {
+                10 << 30
+            })
+        });
+        let held = deliver_automatic(&queue, "full").await;
+        assert!(!queue.is_running());
+        assert!(!queue.db.has_parked_queue_items(&[], false).unwrap());
+        let mut events = queue.subscribe_broadcast();
+        assert!(queue.resume_unattended().await.unwrap());
+        assert!(events.try_recv().is_err());
+        queue
+            .set_post_queue_action(PostQueueAction::OpenFolder)
+            .unwrap();
+        queue
+            .add_unattended(|| Ok(vec![add_url(&queue, "manual"), automatic(&queue, "room")]))
+            .await
+            .unwrap();
+        finish(&queue).await;
+        let snap = queue.snapshot().unwrap();
+        assert_eq!(snap.waiting_for_space, [held.as_str()]);
+        assert_eq!((snap.summary.queued, snap.summary.done), (1, 2));
+        assert_eq!(
+            sink.folders.lock().unwrap().as_slice(),
+            &[work.path().join("room")]
+        );
+        assert_eq!(sink.notifications.lock().unwrap().len(), 1);
+        let mut progress = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                QueueEvent::QueueStarted { queued_count, .. } => assert_eq!(queued_count, 2),
+                QueueEvent::ItemStatusChanged {
+                    status: QueueItemStatus::Done,
+                    overall_progress_pct,
+                    ..
+                } => progress.push(overall_progress_pct),
+                _ => {}
+            }
+        }
+        assert_eq!(progress, [50., 100.]);
+        queue.set_free_space(|_| Some(10 << 30));
+        queue.check_free_space().await.unwrap();
+        finish(&queue).await;
+        assert_eq!(queue.summary().unwrap().done, 3);
+        assert!(queue.snapshot().unwrap().waiting_for_space.is_empty());
+    }
+
+    #[tokio::test]
+    async fn space_events_and_notifications_follow_episodes_without_starting_runs() {
+        let work = tempdir().unwrap();
+        let (queue, sink, calls) = flaky_queue(work.path());
+        queue.settings.write().unwrap().notify_on_complete = false;
+        queue.set_free_space(|_| Some(0));
+        let mut events = queue.subscribe_broadcast();
+        let a = deliver_automatic(&queue, "first").await;
+        let b = deliver_automatic(&queue, "second").await;
+        queue.check_free_space().await.unwrap();
+        assert_eq!(sink.notifications.lock().unwrap().len(), 1);
+        queue.cancel_item(&a).unwrap();
+        assert_eq!(queue.snapshot().unwrap().waiting_for_space, [b.as_str()]);
+        queue.remove_item(&b).await.unwrap();
+        assert!(queue.snapshot().unwrap().waiting_for_space.is_empty());
+        deliver_automatic(&queue, "third").await;
+        queue.clear(false).await.unwrap();
+        assert_eq!(sink.notifications.lock().unwrap().len(), 2);
+        assert!(!queue.is_running() && !calls.exists());
+        let mut sizes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                QueueEvent::WaitingForSpace { item_ids } => sizes.push(item_ids.len()),
+                QueueEvent::QueueStarted { .. } | QueueEvent::QueueCompleted { .. } => {
+                    panic!("unexpected run")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(sizes, [1, 2, 1, 0, 1, 0]);
+    }
+
+    #[tokio::test]
+    async fn space_overrides_and_retries_clear_only_the_requested_flags() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        queue.set_free_space(|_| Some(0));
+        let a = deliver_automatic(&queue, "a").await;
+        let b = deliver_automatic(&queue, "b").await;
+        assert!(!queue.release_item(&a).await.unwrap());
+        finish(&queue).await;
+        assert_eq!(queue.db.get_queue_item(&a).unwrap().unwrap().status, "done");
+        assert_eq!(queue.snapshot().unwrap().waiting_for_space, [b.as_str()]);
+        let c = deliver_automatic(&queue, "c").await;
+        queue.cancel_item(&c).unwrap();
+        assert_eq!(queue.retry_failed().unwrap(), 1);
+        queue.retry_item(&b).unwrap();
+        assert!(queue.db.automatic_queue_folders().unwrap().is_empty());
+        assert!(queue.snapshot().unwrap().waiting_for_space.is_empty());
+        queue.clear(false).await.unwrap();
+        deliver_automatic(&queue, "d").await;
+        queue.start().await.unwrap();
+        finish(&queue).await;
+        assert_eq!(queue.summary().unwrap().done, 1);
+    }
+
+    #[tokio::test]
+    async fn space_timer_respects_stop_parked_work_and_schedule() {
+        for scenario in ["stop", "idle-stop", "parked", "schedule"] {
+            let work = tempdir().unwrap();
+            let (queue, _, _) = flaky_queue(work.path());
+            queue.set_free_space(|_| Some(0));
+            let held = deliver_automatic(&queue, "held").await;
+            match scenario {
+                "idle-stop" => {
+                    queue.stop().await.unwrap();
+                }
+                "stop" => {
+                    queue
+                        .add_unattended(|| Ok(vec![add_url(&queue, "always-flaky")]))
+                        .await
+                        .unwrap();
+                    queue.stop().await.unwrap();
+                }
+                "parked" => {
+                    add_url(&queue, "parked");
+                }
+                _ => {
+                    queue.on_schedule_triggered("test".into()).await;
+                    assert!(!queue.is_running());
+                    assert_eq!(queue.snapshot().unwrap().waiting_for_space, [held.as_str()]);
+                    let later = chrono::Utc::now() + chrono::Duration::hours(1);
+                    queue
+                        .schedule_at_utc(later, "later".into(), "later".into())
+                        .unwrap();
+                }
+            }
+            queue.set_free_space(|_| Some(u64::MAX));
+            queue.check_free_space().await.unwrap();
+            assert!(!queue.is_running());
+            assert_eq!(
+                queue.db.get_queue_item(&held).unwrap().unwrap().status,
+                "queued"
+            );
+            assert!(queue.release_item(&held).await.unwrap());
+            assert!(!queue.is_running());
+            queue.cancel_schedule();
+        }
+    }
+
+    #[tokio::test]
+    async fn space_timer_cannot_bypass_a_schedule_on_an_initially_empty_queue() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        queue.set_free_space(|_| Some(0));
+        let later = chrono::Utc::now() + chrono::Duration::hours(1);
+        queue
+            .schedule_at_utc(later, "later".into(), "later".into())
+            .unwrap();
+        assert!(
+            !queue
+                .add_unattended(|| Ok(vec![automatic(&queue, "full")]))
+                .await
+                .unwrap()
+        );
+        assert_eq!(queue.snapshot().unwrap().waiting_for_space.len(), 1);
+        queue.settings.write().unwrap().min_free_space_gb = 0;
+        queue.check_free_space().await.unwrap();
+        assert!(!queue.is_running());
+        assert!(queue.cancel_schedule());
+        queue.check_free_space().await.unwrap();
+        finish(&queue).await;
+        assert_eq!(queue.summary().unwrap().done, 1);
+    }
+
+    #[tokio::test]
+    async fn space_unknown_or_disabled_never_blocks() {
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        queue.set_free_space(|_| None);
+        deliver_automatic(&queue, "unknown").await;
+        finish(&queue).await;
+        queue.settings.write().unwrap().min_free_space_gb = 0;
+        queue.set_free_space(|_| panic!("disabled probe"));
+        deliver_automatic(&queue, "disabled").await;
+        finish(&queue).await;
+        assert_eq!(queue.summary().unwrap().done, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn space_wakeup_and_add_at_run_end_do_not_spin_or_lose_work() {
+        use std::sync::atomic::AtomicUsize;
+        let work = tempdir().unwrap();
+        let (queue, _, _) = flaky_queue(work.path());
+        queue.settings.write().unwrap().max_concurrent_downloads = 2;
+        let probes = Arc::new(AtomicUsize::new(0));
+        for i in 0..12 {
+            let count = Arc::clone(&probes);
+            queue.set_free_space(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(0)
+            });
+            let held = deliver_automatic(&queue, "held").await;
+            let mut events = queue.subscribe_broadcast();
+            queue
+                .add_unattended(|| Ok(vec![add_url(&queue, "always-flaky")]))
+                .await
+                .unwrap();
+            wait_for_retry(&mut events).await;
+            assert!(queue.is_running());
+            match i % 3 {
+                0 => {
+                    queue.set_free_space(|_| Some(u64::MAX));
+                    queue.check_free_space().await.unwrap();
+                }
+                1 => {
+                    queue.start().await.unwrap();
+                }
+                _ => {
+                    assert!(!queue.release_item(&held).await.unwrap());
+                }
+            }
+            // The other worker is waiting on a long retry. A wake must dispatch immediately.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let QueueEvent::ItemStatusChanged {
+                        item_id,
+                        status: QueueItemStatus::Done,
+                        ..
+                    } = events.recv().await.unwrap()
+                        && item_id == held
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            let retry = queue
+                .list_items()
+                .unwrap()
+                .into_iter()
+                .find(|item| item.retry_at.is_some())
+                .unwrap();
+            queue.cancel_item(&retry.id).unwrap();
+            let last = deliver_automatic(&queue, "late").await;
+            finish(&queue).await;
+            assert_eq!(
+                queue.db.get_queue_item(&last).unwrap().unwrap().status,
+                if i % 3 == 0 { "done" } else { "queued" }
+            );
+            assert!(probes.swap(0, Ordering::Relaxed) < 40);
+            queue.clear(false).await.unwrap();
+        }
+    }
+
     async fn wait_for_retry(events: &mut broadcast::Receiver<QueueEvent>) -> (u32, i64) {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -3872,7 +4351,7 @@ mod tests {
         let (queue, _, _) = flaky_queue(work.path());
         let err = AppError::Process("HTTP Error 503".into());
         let id = add_url(&queue, "removed");
-        let record = queue.db.claim_next_queued_item().unwrap().unwrap();
+        let record = queue.db.claim_next_queued_item(&[]).unwrap().unwrap();
         queue.remove_item(&id).await.unwrap();
         let mut events = queue.subscribe_broadcast();
         assert!(queue.schedule_retry(&record, &err));
@@ -3883,7 +4362,7 @@ mod tests {
         ));
 
         let id = add_url(&queue, "cancelled");
-        let record = queue.db.claim_next_queued_item().unwrap().unwrap();
+        let record = queue.db.claim_next_queued_item(&[]).unwrap().unwrap();
         queue
             .runtime
             .lock()
@@ -4044,7 +4523,7 @@ mod tests {
             } else {
                 queue.stop().await.unwrap();
             }
-            assert!(queue.db.has_queued_items().unwrap());
+            assert!(queue.db.has_queued_items(&[]).unwrap());
             assert_eq!(queue.db.has_parked_queue_items(&[], false).unwrap(), !quit);
             queue.remove_item(&during).await.unwrap();
         }

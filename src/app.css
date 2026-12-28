@@ -284,3 +284,19 @@ body,
 .animate-spin-smooth {
   animation: spin 0.9s linear infinite;
 }
+
+/* A sized <progress> loses accent-color, so Chromium paints it green and grey. */
+progress:not(:indeterminate) {
+  appearance: none;
+  overflow: hidden;
+  border-radius: 9999px;
+  background-color: var(--surface-1);
+}
+
+progress:not(:indeterminate)::-webkit-progress-bar {
+  background-color: transparent;
+}
+
+progress:not(:indeterminate)::-webkit-progress-value {
+  background-color: var(--accent);
+}

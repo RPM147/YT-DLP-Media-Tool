@@ -141,6 +141,11 @@ pub async fn retry_failed_queue_items(state: State<'_, AppState>) -> AppResult<u
 }
 
 #[tauri::command]
+pub async fn release_queue_item(item_id: String, state: State<'_, AppState>) -> AppResult<bool> {
+    state.queue.release_item(&item_id).await
+}
+
+#[tauri::command]
 pub async fn start_queue(state: State<'_, AppState>) -> AppResult<QueueSummary> {
     state.queue.start().await
 }

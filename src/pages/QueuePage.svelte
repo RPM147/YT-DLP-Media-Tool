@@ -467,6 +467,12 @@
     </section>
   </div>
 
+  {#if queueStore.waitingForSpace.size > 0}
+    <div role="status" class="panel-card p-3.5 text-xs" style="color: var(--yellow);">
+      {t("queue.spaceBanner", { limit: settingsStore.data.min_free_space_gb })}
+    </div>
+  {/if}
+
   <!-- Queue Items List -->
   <section class="space-y-2.5">
     {#if queueStore.items.length === 0}
@@ -486,6 +492,7 @@
       </div>
     {:else}
       {#each queueStore.items as item, idx (item.id)}
+        {@const held = item.status === "queued" && queueStore.waitingForSpace.has(item.id)}
         {@const tel = queueStore.telemetry[item.id]}
         {@const opts = item.options}
         {@const action = item.status === "queued" ? t("common.pause")
@@ -501,7 +508,7 @@
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(item.status)}`}>
-                  {t(`queue.status.${item.status}` as TranslationKey)}
+                  {held ? t("queue.waitingForSpace") : t(`queue.status.${item.status}` as TranslationKey)}
                 </span>
                 {#if opts.subtitle_only}
                   <span class="badge-accent rounded px-1.5 py-0.5 text-[10px]">{t("options.subtitleOnly")}</span>
@@ -584,6 +591,12 @@
                 <Icon name="chevron-down" size={14} />
               </button>
 
+              {#if held}
+                <button type="button" class="btn-secondary px-2.5 py-1 text-xs"
+                  onclick={() => void queueStore.releaseItem(item.id)}>
+                  {t("queue.downloadAnyway")}
+                </button>
+              {/if}
               {#if item.status === "downloading" || item.status === "queued"}
                 <button
                   type="button"
@@ -680,7 +693,7 @@
           {#if item.status === "done" && (item.failed_count || item.existing_file_count)}
             <div class="text-xs" style="color: var(--yellow);">{downloadWarnings(item)}</div>
           {/if}
-          {#if item.retry_at && item.status === "queued" && queueStore.summary.running}
+          {#if !held && item.retry_at && item.status === "queued" && queueStore.summary.running}
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs" style="color: var(--yellow);">
               <span class="flex items-center gap-1.5">
                 <Icon name="refresh" size={13} />

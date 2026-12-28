@@ -415,7 +415,11 @@ fn progress_is_bounded_and_uses_microseconds_for_both_keys() {
 }
 
 fn manager(root: &Path) -> StudioManager {
-    StudioManager::new(root.into(), Arc::new(SleepInhibitor::new(true).unwrap()))
+    StudioManager::new(
+        root.into(),
+        Arc::new(SpeechManager::new(root, Arc::default())),
+        Arc::new(SleepInhibitor::new(true).unwrap()),
+    )
 }
 
 fn request(root: &Path) -> CompressTargetRequest {

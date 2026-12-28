@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import SpeechFallback from "./SpeechFallback.svelte";
+  import { speechStore } from "../stores/speech.svelte";
   import {
     parseAppError, pickDirectory, type CookieSource, type WatchAction, type WatchTab, type WatchTarget,
   } from "../api";
@@ -29,6 +32,8 @@
   let action = $state<WatchAction>(existing?.config.action ?? "notify");
   let presetId = $state("");
   let folder = $state(startOptions.output_dir);
+  onMount(() => { void speechStore.refresh(); });
+  let speechFallback = $state(existing?.config.transcript.speech_fallback ?? settingsStore.data.transcript_speech_fallback);
   let transcriptFolder = $state(startTranscript.output_dir);
   let cookies = $state<"start" | "current" | "none">(startCookies.kind === "none" ? "none" : "start");
   const startKey = cookieKey(startCookies);
@@ -86,7 +91,7 @@
       action,
       options: { ...base, output_dir: folder.trim(), cookie_source },
       transcript: {
-        ...startTranscript, output_dir: transcriptFolder.trim(), metadata_only: false, cookie_source,
+        ...startTranscript, speech_fallback: speechFallback, output_dir: transcriptFolder.trim(), metadata_only: false, cookie_source,
       },
     };
     try {
@@ -185,8 +190,11 @@
               onclick={async () => { transcriptFolder = await browse(transcriptFolder); }}>{t("common.browse")}</button>
           </div>
           <p style="color: var(--text-muted);">
-            {t(existing ? "watch.transcriptKeepDesc" : "watch.transcriptDesc", { languages: startTranscript.languages.join(", ") })}
+            {t(existing ? "watch.transcriptKeepDesc" : "watch.transcriptDesc", {
+              languages: startTranscript.languages.join(", "), days: speechFallback ? 7 : 3,
+            })}
           </p>
+          <SpeechFallback bind:checked={speechFallback} watch disabled={saving} />
         </div>
       {/if}
       <label class="block space-y-1">

@@ -68,6 +68,7 @@ struct TranscriptQueueRuntime {
 /// Claiming, cancelling, removing, clearing, and finalizing the active item all coordinate under
 /// `runtime` so DB `'running'` status and `active_item_id` never diverge.
 pub struct TranscriptQueueManager {
+    speech: Arc<crate::speech::SpeechManager>,
     sleep_inhibitor: Arc<crate::power::SleepInhibitor>,
     db: Database,
     settings: Arc<RwLock<AppSettings>>,
@@ -87,6 +88,7 @@ impl TranscriptQueueManager {
         db: Database,
         settings: Arc<RwLock<AppSettings>>,
         managed_bin_dir: PathBuf,
+        speech: Arc<crate::speech::SpeechManager>,
         sleep_inhibitor: Arc<crate::power::SleepInhibitor>,
         os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
     ) -> Arc<Self> {
@@ -108,6 +110,7 @@ impl TranscriptQueueManager {
             os_sink,
             factory,
             default_sleeper(),
+            speech,
             sleep_inhibitor,
         )
     }
@@ -118,12 +121,14 @@ impl TranscriptQueueManager {
         os_sink: Arc<RwLock<Arc<dyn OsIntegrationSink>>>,
         adapter_factory: AdapterFactoryFn,
         sleeper: SleeperFn,
+        speech: Arc<crate::speech::SpeechManager>,
         sleep_inhibitor: Arc<crate::power::SleepInhibitor>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(TRANSCRIPT_EVENT_CHANNEL_CAPACITY);
         let (running_watch_tx, _) = watch::channel(false);
 
         Arc::new(Self {
+            speech,
             sleep_inhibitor,
             db,
             settings,
@@ -962,7 +967,9 @@ impl TranscriptQueueManager {
         direct_channel: Option<&Channel<TranscriptEvent>>,
     ) -> AppResult<TranscriptReport> {
         let adapter = (self.adapter_factory)()?;
-        let service = TranscriptService::new(adapter).with_sleeper(Arc::clone(&self.sleeper));
+        let service = TranscriptService::new(adapter)
+            .with_speech(self.speech.clone())
+            .with_sleeper(Arc::clone(&self.sleeper));
 
         let tx_progress = self.events_tx.clone();
         let ch_progress = direct_channel.cloned();

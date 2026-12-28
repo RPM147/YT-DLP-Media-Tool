@@ -751,7 +751,7 @@ describe("Svelte 5 Runes stores", () => {
     const countdown = { active: true, waiting: false, action: "quit_app" as const, remaining_seconds: 30, total_seconds: 30 };
     queueStore.applySnapshot({
       summary: queueStore.summary, items: [], schedule: { active: false },
-      post_queue_action: "open_folder", post_queue_countdown: countdown,
+      post_queue_action: "open_folder", waiting_for_space: [], post_queue_countdown: countdown,
     });
     expect(queueStore.postQueueAction).toBe("open_folder");
     expect(queueStore.postQueueCountdown).toEqual(countdown);
@@ -1123,7 +1123,7 @@ describe("Svelte 5 Runes stores", () => {
 
     const initialSnap: QueueSnapshot = {
       post_queue_action: "none",
-      post_queue_countdown: { active: false, waiting: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
+      waiting_for_space: [], post_queue_countdown: { active: false, waiting: false, action: "none", remaining_seconds: 0, total_seconds: 0 },
       summary: {
         running: false,
         max_concurrent: 2,
@@ -1493,6 +1493,51 @@ describe("Svelte 5 Runes stores", () => {
     await dlPromise;
     expect(downloadsStore.status).toBe("cancelled");
     expect(downloadsStore.cancelling).toBe(false);
+  });
+
+  const historyRow = { id: "clip", title: "Clip", url: "https://example.org/clip", ext: "mp4",
+    size_mb: 1, output_dir: "D:/", file_path: "D:/clip.mp4", created_at: "2026-01-01" };
+
+  it("loads history without waiting for file checks and ignores an older check for the same id", async () => {
+    let resolveOld!: (ids: string[]) => void;
+    const old = new Promise<string[]>((resolve) => { resolveOld = resolve; });
+    const invoke = vi.fn().mockResolvedValueOnce([historyRow]).mockReturnValueOnce(old)
+      .mockResolvedValueOnce([historyRow]).mockResolvedValueOnce([historyRow.id])
+      .mockResolvedValueOnce([historyRow]).mockRejectedValueOnce(new Error("check failed"));
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    await historyStore.refresh();
+    expect(historyStore.loading).toBe(false);
+    expect(historyStore.entries).toEqual([historyRow]);
+    expect(invoke).toHaveBeenCalledWith("check_history_files", { ids: [historyRow.id] });
+    await historyStore.refresh("clip");
+    await vi.waitFor(() => expect(historyStore.missingIds.has(historyRow.id)).toBe(true));
+    resolveOld([]);
+    await old;
+    await historyStore.refresh();
+    await vi.waitFor(() => expect(logsStore.entries.at(-1)?.message).toContain("check failed"));
+    expect(historyStore.missingIds.has(historyRow.id)).toBe(true);
+    expect(toastStore.items).toHaveLength(0);
+    expect(historyStore.error).toBeNull();
+  });
+
+  it("keeps history on cancellation or error and removes a row once on success", async () => {
+    const invoke = vi.fn().mockRejectedValueOnce({ code: "CANCELLED", message: "Cancelled" })
+      .mockRejectedValueOnce({ code: "IO_ERROR", message: "File in use" }).mockResolvedValueOnce(true);
+    setApiTransport({ invoke, createChannel: onmessage => ({ onmessage }), isRuntimeAvailable: () => true });
+    historyStore.entries = [historyRow, { ...historyRow, id: "other", file_path: null }];
+    await historyStore.remove(historyRow, true);
+    expect(toastStore.items).toHaveLength(0);
+    expect(historyStore.entries).toHaveLength(2);
+    await historyStore.remove(historyRow, true);
+    expect(toastStore.items[0]).toMatchObject({ variant: "error", message: "File in use" });
+    expect(historyStore.entries).toHaveLength(2);
+    historyStore.missingIds.add(historyRow.id);
+    await Promise.all([historyStore.remove(historyRow, false), historyStore.remove(historyRow, false)]);
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith("remove_history_entry", { id: historyRow.id, trashFile: false });
+    expect(historyStore.entries.map(row => row.id)).toEqual(["other"]);
+    expect(historyStore.missingIds.size).toBe(0);
+    expect(toastStore.items.at(-1)?.variant).toBe("success");
   });
 
   it("historyStore discards stale out-of-order search responses", async () => {

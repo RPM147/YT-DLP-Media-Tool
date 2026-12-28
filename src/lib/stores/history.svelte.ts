@@ -1,8 +1,11 @@
+import { SvelteSet } from "svelte/reactivity";
 import {
+  checkHistoryFiles,
   clearHistory,
   isTauriRuntime,
   listHistory,
   parseAppError,
+  removeHistoryEntry,
   type HistoryEntry,
 } from "../api";
 import { t } from "../i18n/index.svelte";
@@ -11,6 +14,8 @@ import { toastStore } from "./toast.svelte";
 
 class HistoryStore {
   entries = $state<HistoryEntry[]>([]);
+  readonly missingIds = new SvelteSet<string>();
+  readonly removingIds = new SvelteSet<string>();
   loading = $state<boolean>(false);
   searchQuery = $state<string>("");
   extFilter = $state<string>("all");
@@ -48,6 +53,11 @@ class HistoryStore {
         return this.entries;
       }
       this.entries = rows;
+      const ids = new Set(rows.filter((row) => row.file_path).map((row) => row.id));
+      for (const id of this.missingIds) {
+        if (!ids.has(id)) this.missingIds.delete(id);
+      }
+      if (ids.size) void this.checkFiles([...ids], seq);
       return rows;
     } catch (err) {
       if (seq === this.reqSeq) {
@@ -63,15 +73,53 @@ class HistoryStore {
     }
   }
 
+  private async checkFiles(ids: string[], seq: number): Promise<void> {
+    try {
+      const missing = new Set(await checkHistoryFiles(ids));
+      if (seq !== this.reqSeq) return;
+      this.missingIds.clear();
+      for (const { id } of this.entries) {
+        if (missing.has(id)) this.missingIds.add(id);
+      }
+    } catch (err) {
+      logsStore.append("app", "warn", `Failed to check history files: ${parseAppError(err).message}`);
+    }
+  }
+
+  async remove(entry: HistoryEntry, trashFile: boolean): Promise<void> {
+    const { id } = entry;
+    if (this.removingIds.has(id)) return;
+    this.removingIds.add(id);
+    try {
+      const removed = await removeHistoryEntry(id, trashFile);
+      this.entries = this.entries.filter((row) => row.id !== id);
+      this.missingIds.delete(id);
+      if (removed) toastStore.success(t("history.removedToast"));
+      // A pending list may predate the deletion. Other rows can also share this file.
+      if (this.loading || (trashFile && this.entries.some((row) => row.file_path === entry.file_path))) {
+        void this.refresh();
+      }
+    } catch (err) {
+      const parsed = parseAppError(err);
+      if (parsed.code !== "CANCELLED") toastStore.error(parsed.message);
+    } finally {
+      this.removingIds.delete(id);
+    }
+  }
+
   async clear(): Promise<number> {
     if (!isTauriRuntime()) {
       const count = this.entries.length;
       this.entries = [];
+      this.missingIds.clear();
       return count;
     }
     try {
       const removed = await clearHistory();
+      ++this.reqSeq;
+      this.loading = false;
       this.entries = [];
+      this.missingIds.clear();
       toastStore.success(t("history.clearedToast", { count: removed }));
       logsStore.append("app", "info", `Cleared ${removed} history entries`);
       return removed;
@@ -85,11 +133,13 @@ class HistoryStore {
 
   reset(): void {
     this.entries = [];
+    this.missingIds.clear();
+    this.removingIds.clear();
     this.loading = false;
     this.searchQuery = "";
     this.extFilter = "all";
     this.error = null;
-    this.reqSeq = 0;
+    ++this.reqSeq;
   }
 }
 

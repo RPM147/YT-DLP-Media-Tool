@@ -298,6 +298,7 @@ pub fn build_txt_content(transcript: &str) -> String {
     format!("{}\n", transcript.trim())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn build_md_content(
     title: &str,
     url: &str,
@@ -306,6 +307,7 @@ pub fn build_md_content(
     video_id: &str,
     transcript: &str,
     timestamps: bool,
+    speech: bool,
 ) -> String {
     let mut lines = vec![
         "---".to_string(),
@@ -315,6 +317,9 @@ pub fn build_md_content(
         format!("channel: {}", yaml_str(channel)),
         format!("video_id: {}", yaml_str(video_id)),
     ];
+    if speech {
+        lines.push("source: speech".to_string());
+    }
     if timestamps {
         lines.push("timestamps: true".to_string());
     }
@@ -1442,6 +1447,7 @@ mod tests {
             "vid1",
             "Hello",
             false,
+            false,
         );
         let heading_lines: Vec<&str> = content.lines().filter(|l| l.starts_with("# ")).collect();
         assert_eq!(heading_lines, vec!["# Bad Title &lt;b&gt;bold&lt;/b&gt;"]);
@@ -1455,6 +1461,7 @@ mod tests {
             "vid1",
             "[00:00:01] Hello",
             true,
+            false,
         );
         assert!(ts_content.contains("timestamps: true"));
 
@@ -1482,6 +1489,7 @@ mod tests {
             "dash99",
             "Body text here.",
             true,
+            false,
         );
         let (dash_fm, dash_body) = split_md_frontmatter(&dashed_md);
         assert_eq!(
@@ -1509,6 +1517,7 @@ mod tests {
                 "Channel",
                 "huge1",
                 "Short body",
+                false,
                 false,
             ),
         )

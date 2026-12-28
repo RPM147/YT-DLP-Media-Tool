@@ -124,6 +124,8 @@ describe("following channels and playlists", () => {
     downloadsStore.options.output_dir = "D:/videos";
     downloadsStore.options.start_time = "00:10";
     transcriptsStore.request.metadata_only = true;
+    settingsStore.data.transcript_speech_fallback = true;
+    replies.get_speech_status = { models: [{ installed: false }] };
     setNativeBridge({ pickDirectory: vi.fn().mockResolvedValue("D:/picked") });
     replies.add_watch = watch("demo");
     watchesStore.openAdd(" https://www.youtube.com/@demo/shorts ");
@@ -133,6 +135,12 @@ describe("following channels and playlists", () => {
     expect(select("When a new video appears").value).toBe("notify");
     choose("Channel section", "streams");
     choose("What to get", "both");
+    const speech = Array.from(document.querySelectorAll("label"))
+      .find(node => node.textContent?.includes("Create from speech"))!.querySelector("input")!;
+    expect(speech.checked).toBe(true);
+    expect(document.body.textContent).toContain("24 hours");
+    speech.click();
+    flushSync();
     choose("When a new video appears", "download");
     choose("Download settings", "builtin-podcast-mp3");
     button("Browse").click();
@@ -153,7 +161,7 @@ describe("following channels and playlists", () => {
       quality: "Audio Only", format: "mp3", output_dir: "D:/picked", start_time: null,
       cookie_source: { kind: "browser", browser: "firefox" },
     });
-    expect(transcript).toMatchObject({ metadata_only: false, cookie_source: { kind: "browser", browser: "firefox" } });
+    expect(transcript).toMatchObject({ speech_fallback: false, metadata_only: false, cookie_source: { kind: "browser", browser: "firefox" } });
     await unmount(modal);
   });
 
@@ -206,6 +214,18 @@ describe("following channels and playlists", () => {
     expect(cookies.value).toBe("start");
     expect(cookies.options).toHaveLength(2);
     await unmount(modal);
+  });
+
+  it("shows when an imported list has not been checked yet", async () => {
+    watchesStore.applySnapshot({ watches: [watch("new", { last_checked_at: undefined })], videos: [] });
+    const page = mount(WatchPage, { target: document.body });
+    flushSync();
+    expect(document.body.textContent).toContain("Not checked yet");
+    watchesStore.applySnapshot({ watches: [watch("new")], videos: [] });
+    flushSync();
+    expect(document.body.textContent).not.toContain("Not checked yet");
+    expect(document.body.textContent).toContain("Last checked:");
+    await unmount(page);
   });
 
   it("saves both cookie sources before checking a paused list and reports a failed save", async () => {
@@ -434,6 +454,58 @@ describe("app update notice", () => {
     flushSync();
     await vi.waitFor(() => expect(sent("check_app_update")).toHaveLength(1));
     await unmount(app);
+  });
+});
+
+describe("free disk space", () => {
+  it("shows held items in both views and releases only the selected item", async () => {
+    settingsStore.data.min_free_space_gb = 25;
+    const demo = watch("demo");
+    demo.config.action = "download";
+    watchesStore.watches = [demo];
+    const item = {
+      id: "one", url: "https://example.org/one", title: "One", options: createDefaultDownloadOptions(),
+      status: "queued" as const, progress_pct: 0, sort_order: 0, created_at: "", updated_at: "",
+    };
+    queueStore.applySnapshot({
+      summary: { ...queueStore.summary, queued: 1 }, items: [item], schedule: { active: false },
+      post_queue_action: "none", post_queue_countdown: queueStore.postQueueCountdown, waiting_for_space: ["one"],
+    });
+    const following = mount(WatchPage, { target: document.body });
+    flushSync();
+    expect(document.body.textContent).toContain("at least 25 GiB");
+    expect(document.body.textContent).not.toContain("Items are waiting in the download queue");
+    queueStore.summary.queued = 2;
+    flushSync();
+    expect(document.body.textContent).toContain("Items are waiting in the download queue");
+    await unmount(following);
+
+    replies.release_queue_item = true;
+    const page = mount(QueuePage, { target: document.body });
+    flushSync();
+    expect(document.body.textContent).toContain("at least 25 GiB");
+    expect(document.body.textContent).toContain("Waiting for disk space");
+    button("Download anyway").click();
+    await vi.waitFor(() => expect(sent("release_queue_item")).toEqual([{ itemId: "one" }]));
+    expect(sent("start_queue")).toEqual([]);
+    queueStore.handleEvent({ event: "waiting_for_space", item_ids: [] });
+    flushSync();
+    expect(document.body.textContent).not.toMatch(/25 GiB|Download anyway|Waiting for disk space/);
+    await unmount(page);
+  });
+
+  it("saves the General disk limit and accepts zero", async () => {
+    uiStore.openSettings("general");
+    const modal = mount(SettingsModal, { target: document.body });
+    flushSync();
+    const field = document.querySelector<HTMLInputElement>("#min-free-space")!;
+    expect([field.type, field.min, field.max, field.value]).toEqual(["number", "0", "10000", "10"]);
+    field.value = "0";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    flushSync();
+    button("Save").click();
+    await vi.waitFor(() => expect(settingsStore.data.min_free_space_gb).toBe(0));
+    await unmount(modal);
   });
 });
 

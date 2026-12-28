@@ -7,6 +7,7 @@ const REPORT = "please report this issue on  https://github.com/yt-dlp/yt-dlp/is
 
 // Texts follow yt-dlp's source, with the prefix the backend adds to process errors.
 const CASES: [ErrorKind, string][] = [
+  ["speech", "Process error: Speech recognition is not installed. Download a model in Settings."],
   ["diskFull", "ERROR: unable to write data: [Errno 28] No space left on device"],
   ["diskFull", "ERROR: [WinError 112] Diskte yeterli yer yok: 'C:\\Videolar\\Private video.mp4'"],
   ["writeDenied", "ERROR: unable to open for writing: [Errno 13] Permission denied: 'D:\\Media\\Sign in.mp4.part'"],
@@ -39,6 +40,7 @@ const CASES: [ErrorKind, string][] = [
   ["forbidden", "ERROR: unable to download video data: HTTP Error 403: Forbidden"],
   ["network", "ERROR: [youtube] abc: Unable to download API page: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)"],
   ["network", "ERROR: [generic] Unable to download webpage: The read operation timed out"],
+  ["network", "ERROR: [download] Got error: [SSL: INVALID_SESSION_ID] invalid session id (_ssl.c:1087). Giving up after 10 retries"],
   ["network", "ERROR: Unable to download webpage: ('Connection aborted.', ConnectionResetError(10054, 'x', None, 10054, None))"],
   ["extractor", `ERROR: [tiktok] 1: Unable to extract webpage video data; ${REPORT}`],
   ["extractor", `ERROR: [youtube] abc: No video formats found!; ${REPORT}`],
@@ -70,7 +72,7 @@ describe("yt-dlp error explanations", () => {
   it("offers cookies or an update only where they can help, in both languages", () => {
     const actions = Object.fromEntries(CASES.map(([kind]) => [kind, errorAction(kind)]));
     expect(actions).toEqual({
-      diskFull: null, writeDenied: null, unsupported: null, proxy: null, drm: null, geo: null,
+      speech: null, diskFull: null, writeDenied: null, unsupported: null, proxy: null, drm: null, geo: null,
       private: "cookies", upcoming: null, rateLimit: null, login: "cookies", removed: null,
       format: "update", forbidden: "update", network: null, extractor: "update",
     });

@@ -3,8 +3,10 @@
   import { pickDirectory, pickFile, pickFiles, STUDIO_MEDIA_EXTENSIONS } from "../lib/api";
   import TimelineTrimmer from "../lib/components/TimelineTrimmer.svelte";
   import Icon from "../lib/components/Icon.svelte";
+  import SpeechModelHint from "../lib/components/SpeechModelHint.svelte";
   import { t, type TranslationKey } from "../lib/i18n/index.svelte";
   import { studioStore as studio, uiStore } from "../lib/stores";
+  import { speechStore } from "../lib/stores/speech.svelte";
   import { formatBytes, formatSecondsTimestamp } from "../lib/utils/format";
   import { TARGET_MB_PRESETS } from "../lib/utils/studio";
 
@@ -17,6 +19,7 @@
   const stages: Record<string, TranslationKey> = {
     trim_clip: "studio.trimming", audio_extract: "studio.extracting",
     loudnorm_pass1: "studio.measure", loudnorm_pass2: "studio.normalizing",
+    subtitle_create: "studio.creatingSub", subtitle_wait: "speech.wait",
     subtitle_soft: "studio.addingSub", subtitle_hard: "studio.burningSub", concat_clips: "studio.merging",
     chapter_split: "studio.splitting", compress_pass1: "studio.pass1",
     compress_pass2: "studio.pass2", compress_hw: "studio.hardware",
@@ -37,6 +40,7 @@
 
   $effect(() => {
     if (studio.activeTab === "compress" && !studio.encodersLoaded) void studio.refreshEncoders();
+    if (studio.activeTab === "subtitles") void speechStore.refresh();
   });
 
   async function browse() {
@@ -287,8 +291,18 @@
       <div class="flex flex-wrap items-center gap-3">
         <button type="button" class="btn-secondary px-3 py-2" disabled={busy}
           onclick={() => void browseSubtitles()}>{t("studio.browseSub")}</button>
+        <button type="button" class="btn-secondary px-3 py-2" disabled={!studio.canCreateSubtitles}
+          onclick={() => void studio.runCreateSubtitles()}>{t("studio.createSub")}</button>
         <span class="min-w-0 flex-1 truncate" title={studio.subtitlePath}>{studio.subtitlePath || t("studio.noFile")}</span>
       </div>
+      <p style="color: var(--text-muted);">{t("studio.createSubHelp")}</p>
+      <SpeechModelHint />
+      {#if !speechStore.status && speechStore.error}
+        <p role="alert">{t("speech.error", { error: speechStore.error })}</p>
+      {:else if speechStore.hasModel && speechStore.status?.runtime_missing.length}
+        <p role="status">{t("speech.runtime", { files: speechStore.status.runtime_missing.join(", ") })}</p>
+      {/if}
+      {#if info && !info.has_audio}<p role="status">{t("studio.noAudio")}</p>{/if}
       <div class="flex flex-wrap gap-2">
         {#each ["soft", "hard"] as mode}
           <button type="button" class={choice(studio.subtitleMode === mode)} disabled={busy}
@@ -454,12 +468,12 @@
     </section>
   {:else if studio.lastResult}
     {@const result = studio.lastResult}
-    {@const delta = result.input_size_bytes ? (result.total_output_bytes / result.input_size_bytes - 1) * 100 : null}
+    {@const delta = result.input_size_bytes && result.kind !== "subtitle_create" ? (result.total_output_bytes / result.input_size_bytes - 1) * 100 : null}
     <section class="panel-card space-y-3 p-4">
       <div class="flex flex-wrap items-center gap-3">
         <strong>{t("studio.completed")}</strong>
-        <span>{formatBytes(result.input_size_bytes)} → {formatBytes(result.total_output_bytes)}</span>
         {#if delta !== null}
+          <span>{formatBytes(result.input_size_bytes)} → {formatBytes(result.total_output_bytes)}</span>
           <span class="badge-green rounded-md px-2 py-1">{delta > 0 ? "+" : ""}{delta.toFixed(1)}%</span>
         {/if}
         <button class="btn-secondary ml-auto px-3 py-2 text-xs" type="button"

@@ -4,6 +4,19 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Videos without subtitles can get a transcript from their speech. Recognition runs on your computer after you download a model in Settings → Transcripts. Followed lists wait 24 hours for subtitles first.
+- Studio can create an SRT subtitle file from the speech in a media file.
+- Automatic downloads from followed lists wait when free disk space falls below a configurable limit (10 GiB by default). You can download them anyway from the queue.
+- Portable backups now include followed channels and playlists. Import adds only missing lists and counts videos as new only after the first check.
+- Download History now flags missing files and lets you remove individual entries, with the option to move the file to the Recycle Bin.
+
+### Fixed
+
+- Some download errors were shown only as "ERROR:". The full text now appears, and a dropped secure connection is retried automatically.
+- Progress bars now use the accent color instead of green and grey.
+
 ## [3.6.3] - 2026-12-27
 
 ### Fixed

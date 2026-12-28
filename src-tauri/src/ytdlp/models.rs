@@ -38,6 +38,31 @@ pub(crate) fn default_subtitle_include_auto() -> bool {
 
 pub const AUDIO_FORMATS: &[&str] = &["mp3", "aac", "flac", "wav", "opus", "m4a"];
 pub const VIDEO_FORMATS: &[&str] = &["mp4", "webm", "mkv"];
+
+pub(crate) fn is_media_or_subtitle_extension(ext: &str) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    let ext = ext.as_str();
+    VIDEO_FORMATS.contains(&ext)
+        || SUBTITLE_FORMATS.contains(&ext)
+        || AUDIO_FORMATS.contains(&ext)
+        || matches!(
+            ext,
+            "ogg"
+                | "m4v"
+                | "mov"
+                | "avi"
+                | "ts"
+                | "m2ts"
+                | "flv"
+                | "mka"
+                | "gif"
+                | "webp"
+                | "png"
+                | "jpg"
+                | "jpeg"
+        )
+}
+
 pub const AUDIO_QUALITIES: &[&str] = &["best", "320", "256", "192", "128", "96"];
 pub const VIDEO_QUALITIES: &[&str] = &[
     "Best Quality",

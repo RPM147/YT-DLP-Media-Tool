@@ -27,6 +27,39 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
     let url = args.last().map(String::as_str).unwrap_or_default();
     let has = |flag| args.iter().any(|a| a == flag);
     match mode {
+        "speech_ffmpeg" | "whisper-cli" => {
+            let action = files.first().copied().unwrap_or_default();
+            fs::write(exe.with_extension("args"), args.join("\n"))?;
+            if action == "sleep" {
+                super::write_atomic(
+                    exe.with_extension("pid").to_str().unwrap(),
+                    &process::id().to_string(),
+                )?;
+                thread::sleep(super::SLEEP);
+            }
+            if mode == "speech_ffmpeg" {
+                if action == "mute" {
+                    fail("Stream map '0:a:0' matches no streams.");
+                }
+                let seconds = if action == "long" { 43201 } else { 2 };
+                return fs::File::create(url)?.set_len(44 + 32000 * seconds);
+            }
+            let base = &args[args.iter().position(|s| s == "-of").unwrap() + 1];
+            assert!(Path::new(&format!("{base}.wav")).is_file());
+            assert!(Path::new(&args[1]).is_file() && Path::new(url).is_file());
+            for percent in [16, 10, 78, 100] {
+                eprintln!("whisper_print_progress_callback: progress =  {percent}%");
+            }
+            let text: &[u8] = match action {
+                "empty" => b"",
+                "bom" => "\u{feff}1\n00:00:00,000 --> 00:00:01,000\nÇığ\n".as_bytes(),
+                "broken" => b"1\n00:00:00,000 --> 00:00:01,000\nhello\xff world\n",
+                "cue" => b"1\n00:00:00,000 --> 00:00:01,000\n[Music]\n",
+                _ => "1\n00:00:00,000 --> 00:00:01,000\nÇığ\n".as_bytes(),
+            };
+            fs::write(format!("{base}.srt"), text)?;
+            fs::write(format!("{base}.json"), r#"{"result":{"language":"tr"}}"#)
+        }
         "studio_probe" => {
             assert_eq!(
                 &args[..7],
@@ -198,6 +231,57 @@ pub fn run(exe: &Path, args: &[String]) -> io::Result<()> {
             eprintln!("RPM_PP|started|Merger|Demo Track.mp4");
             eprintln!("RPM_PP|finished|Merger|Demo Track.mp4");
             print_file(files[0])
+        }
+        "speech_video" => {
+            if has("--flat-playlist") {
+                return print_file(files[0]);
+            }
+            let id = url.rsplit('=').next().unwrap();
+            if has("--dump-single-json") {
+                let extra = match id {
+                    "none" => "",
+                    "live" => r#","live_status":"is_live""#,
+                    "soon" => r#","live_status":"is_upcoming""#,
+                    "long" => r#","duration":43200.1"#,
+                    _ => r#","subtitles":{"en":[{}]}"#,
+                };
+                println!(r#"{{"id":"{id}","language":"de-DE"{extra}}}"#);
+                return Ok(());
+            }
+            let output = &args[args.iter().position(|s| s == "-o").unwrap() + 1];
+            if has("--write-subs") {
+                match id {
+                    "missing" => return Ok(()),
+                    "failed" => {
+                        writeln!(
+                            fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(exe.with_extension("attempts"))?,
+                            "retry"
+                        )?;
+                        fail("subtitle failed");
+                    }
+                    "locked" => fail("Could not copy Chrome cookie database."),
+                    _ => {}
+                }
+                let body = if id == "empty" { "" } else { "Hello" };
+                return fs::write(
+                    Path::new(output).with_file_name(format!("{id}.en.vtt")),
+                    format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{body}\n"),
+                );
+            }
+            assert!(has("--no-playlist") && has("ba/b") && has("lang,abr~64") && !has("-x"));
+            fs::write(output, "audio")?;
+            fs::write(exe.with_extension("audio"), output)?;
+            if files.len() > 1 {
+                super::write_atomic(
+                    exe.with_extension("pid").to_str().unwrap(),
+                    &process::id().to_string(),
+                )?;
+                thread::sleep(super::SLEEP);
+            }
+            Ok(())
         }
         "subtitles" | "transcript" => {
             if has("--flat-playlist") {

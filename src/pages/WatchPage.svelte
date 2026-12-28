@@ -25,7 +25,7 @@
     watchesStore.watches.filter((watch) => watch.enabled && watch.config.action === "download")
   );
   let downloadsWait = $derived(automatic.some((watch) => watch.config.target !== "transcript") &&
-    !queueStore.summary.running && queueStore.summary.queued > 0);
+    !queueStore.summary.running && queueStore.summary.queued > queueStore.waitingForSpace.size);
   let transcriptsWait = $derived(automatic.some((watch) => watch.config.target !== "video") &&
     !transcriptsStore.summary.running && transcriptsStore.summary.queued > 0);
 
@@ -91,6 +91,12 @@
       </button>
     </div>
   </section>
+
+  {#if queueStore.waitingForSpace.size > 0}
+    <div role="status" class="panel-card p-3.5 text-xs" style="color: var(--yellow);">
+      {t("queue.spaceBanner", { limit: settingsStore.data.min_free_space_gb })}
+    </div>
+  {/if}
 
   {#each [
     { waits: downloadsWait, text: t("watch.downloadsWait"), start: () => queueStore.start() },
@@ -184,8 +190,10 @@
                 <span role="status">
                   {#if checking}
                     {t("watch.checking")}
-                  {:else if watch.last_checked_at}
+                  {:else if watch.last_checked_at != null}
                     {t("watch.lastChecked", { time: formatIsoTimestamp(new Date(watch.last_checked_at).toISOString()) })}
+                  {:else}
+                    {t("watch.notChecked")}
                   {/if}
                 </span>
               </div>

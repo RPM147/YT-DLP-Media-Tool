@@ -45,6 +45,8 @@
     uiStore,
     type SettingsTabId,
   } from "../stores";
+  import SpeechFallback from "./SpeechFallback.svelte";
+  import { speechStore } from "../stores/speech.svelte";
   import { builtinPresets } from "../presets";
   import { formatBytes, isAudioFormat } from "../utils/format";
   import AdvancedDownloadControls from "./AdvancedDownloadControls.svelte";
@@ -184,6 +186,12 @@
     }
   });
 
+  $effect(() => {
+    if (open && activeTab === "transcripts" && isTauriRuntime()) {
+      void speechStore.refresh();
+    }
+  });
+
   function qualityLabel(q: string): string {
     if (q === "Best Quality") return t("options.qualityBest");
     if (q === "Audio Only") return t("options.qualityAudioOnly");
@@ -264,6 +272,7 @@
         const result = await exportSettingsBundle(path);
         toastStore.success(t("backup.exported", {
           presets: result.preset_count, recipes: result.recipe_count, rules: result.routing_rule_count,
+          watches: result.watch_count,
         }));
       } else {
         const path = await pickFile(t(mode === "merge" ? "backup.merge" : "backup.replace"), filters);
@@ -273,9 +282,13 @@
         settingsStore.applyVisuals(result.settings);
         syncDraft(result.settings);
         applyDefaults(result.settings);
-        toastStore.success(t("backup.imported", {
+        const message = t("backup.imported", {
           presets: result.presets_imported, recipes: result.recipes_imported, rules: result.routing_rules_imported,
-        }));
+          watches: result.watches_imported,
+        });
+        toastStore.success(result.watches_skipped > 0
+          ? message + " " + t("backup.skipped", { count: result.watches_skipped })
+          : message);
       }
     } catch (err) {
       toastStore.error(parseAppError(err).message);
@@ -346,6 +359,7 @@
         return;
       }
     }
+    draft.min_free_space_gb = Math.min(10000, Math.max(0, Math.trunc(draft.min_free_space_gb ?? settingsStore.data.min_free_space_gb)));
     const saved = await settingsStore.save(draft);
     if (saved) {
       applyDefaults(saved);
@@ -487,6 +501,18 @@
                   <span>{t("common.browse")}</span>
                 </button>
               </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <label for="min-free-space" class="block text-xs font-semibold" style="color: var(--text-secondary);">
+                {t("settings.minFreeSpace")}
+              </label>
+              <input id="min-free-space" type="number" min="0" max="10000" step="1"
+                aria-describedby="min-free-space-desc" class="input-field w-28 px-3 py-2 text-sm"
+                bind:value={draft.min_free_space_gb} />
+              <p id="min-free-space-desc" class="text-xs" style="color: var(--text-muted);">
+                {t("settings.minFreeSpaceDesc")}
+              </p>
             </div>
 
             <!-- Theme & Language -->
@@ -1031,6 +1057,65 @@
                 <input type="number" min="1" max="1000" class="input-field tabular-nums px-2.5 py-2 text-sm" bind:value={draft.transcript_progress_interval} />
               </label>
             </div>
+
+            <fieldset class="panel-inset min-w-0 space-y-3 p-3.5 text-xs">
+              <legend class="px-1 font-semibold">{t("speech.title")}</legend>
+              <p style="color: var(--text-secondary);">{t("speech.description")}</p>
+              <SpeechFallback bind:checked={draft.transcript_speech_fallback} settings />
+              {#if speechStore.status}
+                {@const status = speechStore.status}
+                {#each status.models as model (model.id)}
+                  {@const label = t(model.id === "large" ? "speech.large" : "speech.small")}
+                  <div class="flex flex-wrap items-center gap-2">
+                    <label class="mr-auto flex cursor-pointer items-center gap-2">
+                      <input type="radio" name="speech_model" value={model.id} bind:group={draft.speech_model}
+                        class="h-4 w-4 accent-[var(--accent)]" />
+                      <span class="font-medium">{label}</span>
+                      <span style="color: var(--text-muted);">{formatBytes(model.size_bytes)}</span>
+                    </label>
+                    {#if speechStore.installing === model.id}
+                      {@const progress = speechStore.progress}
+                      <div class="min-w-36 flex-1 space-y-1">
+                        <progress class="block h-2 w-full accent-[var(--accent)]" aria-label={label}
+                          max={progress?.total ?? 1} value={progress?.received}></progress>
+                        <span class="block truncate tabular-nums" style="color: var(--text-secondary);">
+                          {#if progress}
+                            {progress.file} · {progress.verifying ? t("tools.verifyingUpdate") :
+                              formatBytes(progress.received) + " / " + formatBytes(progress.total)}
+                          {:else}
+                            {t("speech.preparing")}
+                          {/if}
+                        </span>
+                      </div>
+                      <button type="button" class="btn-secondary px-3 py-1.5" aria-label={t("common.cancel") + " " + label}
+                        onclick={() => void speechStore.cancel()}>{t("common.cancel")}</button>
+                    {:else}
+                      {#if model.installed}
+                        <span class="text-(--green)">{t("speech.installed")}</span>
+                      {/if}
+                      {@const action = model.installed ? t("common.remove") : t("speech.download")}
+                      <button type="button" class="btn-secondary px-3 py-1.5" aria-label={action + " " + label}
+                        disabled={!!speechStore.installing || speechStore.removing}
+                        onclick={() => void speechStore.change(model.id, model.installed ? "remove" : "download")}>
+                        {action}
+                      </button>
+                    {/if}
+                  </div>
+                {/each}
+                {#if status.runtime_missing.length}
+                  <p class="break-words text-(--yellow)" role="status">
+                    {t("speech.runtime", { files: status.runtime_missing.join(", ") })}
+                    <button type="button" class="text-(--accent) underline"
+                      onclick={() => void uiStore.openUrl("https://aka.ms/vs/17/release/vc_redist.x64.exe")}>
+                      {t("speech.runtimeLink")}
+                    </button>
+                  </p>
+                {/if}
+              {/if}
+              {#if speechStore.error}
+                <p role="alert" class="break-words text-(--red)">{t("speech.error", { error: speechStore.error })}</p>
+              {/if}
+            </fieldset>
           </div>
         {:else if activeTab === "tools"}
           {@const update = toolsStore.appUpdate}

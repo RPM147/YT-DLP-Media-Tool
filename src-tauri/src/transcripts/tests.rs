@@ -103,6 +103,7 @@ impl MockAdapter {
                     upload_date: Some("20240101".to_string()),
                     subtitles: subs.clone(),
                     automatic_captions: Vec::new(),
+                    ..Default::default()
                 })
             }),
             sub_fn: Arc::new(move |_url, video_id, lang, _sub_type, out_dir, _cookies| {
@@ -159,6 +160,8 @@ fn make_request(out_dir: &Path) -> TranscriptRequest {
 
 fn sample_video(id: &str, title: &str, upload_date: Option<&str>) -> RawVideoEntry {
     RawVideoEntry {
+        live_or_upcoming: false,
+        over_speech_limit: false,
         id: id.to_string(),
         title: title.to_string(),
         url: format!("https://www.youtube.com/watch?v={id}"),
@@ -196,6 +199,7 @@ fn write_existing_pair(
                 channel,
                 video_id,
                 "Existing transcript",
+                false,
                 false,
             ),
         )
@@ -299,6 +303,8 @@ async fn phase3_request_normalization_defaults_and_legacy_json_keys() {
     let video = TranscriptVideo::from_entry(
         7,
         &RawVideoEntry {
+            live_or_upcoming: false,
+            over_speech_limit: false,
             id: "abc123".into(),
             title: "A Video".into(),
             url: String::new(),
@@ -420,6 +426,7 @@ async fn phase4_language_selection_manual_only_and_auto_fallback() {
                 upload_date: None,
                 subtitles: Vec::new(),
                 automatic_captions: vec!["tr".into()],
+                ..Default::default()
             })
         }),
         sub_fn: Arc::new(|_, _, _, _, _, _| panic!("should not download")),
@@ -1731,6 +1738,7 @@ async fn phase13_full_reports_progress_cumulative_and_index_pipe_escape() {
                     upload_date: Some("20260601".into()),
                     subtitles: vec!["en".into()],
                     automatic_captions: Vec::new(),
+                    ..Default::default()
                 })
             } else {
                 Ok(VideoSubtitleMetadata {
@@ -1741,6 +1749,7 @@ async fn phase13_full_reports_progress_cumulative_and_index_pipe_escape() {
                     upload_date: Some("20260602".into()),
                     subtitles: Vec::new(),
                     automatic_captions: Vec::new(),
+                    ..Default::default()
                 })
             }
         }),
@@ -1835,6 +1844,7 @@ fn phase10_and_phase11_request_from_settings_preserves_all_defaults() {
         transcript_timestamps: true,
         transcript_metadata_only: true,
         transcript_auto_fallback: false,
+        transcript_speech_fallback: true,
         transcript_manual_only: true,
         transcript_keep_cues: true,
         transcript_retries: 5,
@@ -1852,6 +1862,7 @@ fn phase10_and_phase11_request_from_settings_preserves_all_defaults() {
     assert!(req.timestamps);
     assert!(req.metadata_only);
     assert!(!req.auto_fallback);
+    assert!(req.speech_fallback);
     assert!(req.manual_only);
     assert!(req.keep_cues);
     assert_eq!(req.retries, 5);
@@ -1885,6 +1896,7 @@ fn unattended_transcript_queue(work: &Path) -> Arc<TranscriptQueueManager> {
         Database::open_in_memory().unwrap(),
         Arc::new(RwLock::new(settings)),
         work.join("bin"),
+        Arc::new(crate::speech::SpeechManager::new(work, Default::default())),
         Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
         Arc::new(RwLock::new(Arc::new(RecordingOsSink::default()))),
     )
@@ -2046,6 +2058,7 @@ async fn transcript_queue_runs_sequentially_records_jobs_notifies_and_stays_inde
                     upload_date: Some("20260601".into()),
                     subtitles: vec!["en".into()],
                     automatic_captions: Vec::new(),
+                    ..Default::default()
                 })
             }),
             sub_fn: Arc::new(|_, video_id, lang, _, out_dir, _| {
@@ -2065,6 +2078,10 @@ async fn transcript_queue_runs_sequentially_records_jobs_notifies_and_stays_inde
         Arc::clone(&os_sink_lock),
         adapter_factory,
         instant_sleeper(),
+        Arc::new(crate::speech::SpeechManager::new(
+            dir.path(),
+            settings.clone(),
+        )),
         Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
     );
 
@@ -2221,6 +2238,7 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
                 upload_date: Some("20260601".into()),
                 subtitles: vec!["en".into()],
                 automatic_captions: Vec::new(),
+                ..Default::default()
             })
         }
 
@@ -2251,6 +2269,10 @@ async fn transcript_queue_per_item_cancel_advances_and_stop_requeues_and_db_reco
             }))
         }),
         instant_sleeper(),
+        Arc::new(crate::speech::SpeechManager::new(
+            dir.path(),
+            settings.clone(),
+        )),
         power.clone(),
     );
 
@@ -2453,6 +2475,7 @@ async fn transcript_queue_clear_while_running_cookie_lock_and_metadata_vs_dry_ru
                 upload_date: Some("20260702".into()),
                 subtitles: vec!["en".into()],
                 automatic_captions: Vec::new(),
+                ..Default::default()
             })
         }
 
@@ -2484,6 +2507,10 @@ async fn transcript_queue_clear_while_running_cookie_lock_and_metadata_vs_dry_ru
             }))
         }),
         instant_sleeper(),
+        Arc::new(crate::speech::SpeechManager::new(
+            dir.path(),
+            settings.clone(),
+        )),
         Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
     );
 
@@ -2794,6 +2821,7 @@ async fn transcript_queue_concurrency_stress_template_url_precedence_and_panic_r
                 upload_date: Some("20260703".into()),
                 subtitles: vec!["en".into()],
                 automatic_captions: Vec::new(),
+                ..Default::default()
             })
         }
 
@@ -2819,6 +2847,10 @@ async fn transcript_queue_concurrency_stress_template_url_precedence_and_panic_r
         Arc::clone(&os_sink),
         Arc::new(|| Ok(Arc::new(StressAdapter))),
         instant_sleeper(),
+        Arc::new(crate::speech::SpeechManager::new(
+            dir.path(),
+            settings.clone(),
+        )),
         Arc::new(crate::power::SleepInhibitor::new(false).unwrap()),
     );
 

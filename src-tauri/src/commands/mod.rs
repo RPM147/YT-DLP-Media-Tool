@@ -1,23 +1,29 @@
+pub mod history;
 pub mod player;
 pub mod queue;
+pub mod speech;
 pub mod studio;
 pub mod transcripts;
 pub mod watch;
 pub mod ytdlp;
 
+pub use history::{check_history_files, remove_history_entry};
 pub use player::{launch_ffplay, resolve_player_preview};
 pub use queue::{
     add_queue_item, add_queue_items, cancel_post_queue_action, cancel_queue_item,
     cancel_queue_schedule, clear_download_archive, clear_queue, export_queue_batch_file,
     get_download_archive_status, get_queue_schedule, get_queue_snapshot, import_queue_batch_file,
-    import_queue_batch_text, import_queue_drop, list_queue, remove_queue_item, reorder_queue,
-    retry_failed_queue_items, retry_queue_item, schedule_queue, set_post_queue_action, start_queue,
-    stop_queue, subscribe_queue_events,
+    import_queue_batch_text, import_queue_drop, list_queue, release_queue_item, remove_queue_item,
+    reorder_queue, retry_failed_queue_items, retry_queue_item, schedule_queue,
+    set_post_queue_action, start_queue, stop_queue, subscribe_queue_events,
+};
+pub use speech::{
+    cancel_speech_install, get_speech_status, install_speech_model, remove_speech_model,
 };
 pub use studio::{
     cancel_studio_job, list_studio_encoders, probe_media_file, run_studio_audio_extract,
-    run_studio_chapter_split, run_studio_compress, run_studio_concat, run_studio_subtitles,
-    run_studio_trim_clip, studio_media_exists,
+    run_studio_chapter_split, run_studio_compress, run_studio_concat, run_studio_create_subtitles,
+    run_studio_subtitles, run_studio_trim_clip, studio_media_exists,
 };
 pub use transcripts::{
     add_transcript_queue_item, add_transcript_queue_items, cancel_transcript_queue_item,
@@ -51,38 +57,19 @@ use crate::{AppInfo, AppState, build_app_info};
 
 // Output folders are user-selectable. Resolve links before checking the actual file type.
 fn checked_output_path(path: &Path) -> AppResult<PathBuf> {
-    use crate::ytdlp::models::{AUDIO_FORMATS, SUBTITLE_FORMATS, VIDEO_FORMATS};
+    use crate::ytdlp::models::is_media_or_subtitle_extension;
     let target = dunce::canonicalize(path)?;
     let metadata = target.metadata()?;
     let ext = target
         .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .unwrap_or_default();
     if metadata.is_dir()
         || (metadata.is_file()
-            && (VIDEO_FORMATS.contains(&ext.as_str())
-                || SUBTITLE_FORMATS.contains(&ext.as_str())
-                || AUDIO_FORMATS.contains(&ext.as_str())
+            && (is_media_or_subtitle_extension(ext)
                 || matches!(
-                    ext.as_str(),
-                    "ogg"
-                        | "m4v"
-                        | "mov"
-                        | "avi"
-                        | "ts"
-                        | "m2ts"
-                        | "flv"
-                        | "mka"
-                        | "txt"
-                        | "md"
-                        | "json"
-                        | "csv"
-                        | "gif"
-                        | "webp"
-                        | "png"
-                        | "jpg"
-                        | "jpeg"
+                    ext.to_ascii_lowercase().as_str(),
+                    "txt" | "md" | "json" | "csv"
                 )))
     {
         return Ok(target);

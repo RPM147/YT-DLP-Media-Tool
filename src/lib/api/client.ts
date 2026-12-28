@@ -5,6 +5,7 @@ import type {
   TrimClipRequest,
   AudioExtractRequest,
   SubtitleApplyRequest,
+  SubtitleCreateRequest,
   ConcatClipsRequest,
   HardwareEncoderInfo,
   MediaProbeInfo,
@@ -12,6 +13,9 @@ import type {
   StudioJobResult,
   AppInfo,
   AppSettings,
+  SpeechStatus,
+  SpeechModel,
+  SpeechProgress,
   SettingsBundleSummary,
   SettingsBundleImportResult,
   SettingsImportMode,
@@ -31,6 +35,7 @@ import type {
   DownloadResult,
   FfplayLaunchResult,
   HistoryEntry,
+  HistoryEntryId,
   PlayerPreviewResolution,
   PlaylistEntry,
   QueueAddRequest,
@@ -166,6 +171,22 @@ export function installOrUpdateTool(tool: ToolKind): Promise<ToolInstallResult> 
   return call<ToolInstallResult>("install_or_update_tool", { tool });
 }
 
+export function getSpeechStatus(): Promise<SpeechStatus> {
+  return call("get_speech_status");
+}
+
+export function installSpeechModel(model: SpeechModel, onProgress: (event: SpeechProgress) => void): Promise<void> {
+  return call("install_speech_model", { model, channel: activeTransport.createChannel(onProgress) });
+}
+
+export function cancelSpeechInstall(): Promise<boolean> {
+  return call("cancel_speech_install");
+}
+
+export function removeSpeechModel(model: SpeechModel): Promise<void> {
+  return call("remove_speech_model", { model });
+}
+
 export function getSettings(): Promise<AppSettings> {
   return call<AppSettings>("get_settings");
 }
@@ -190,6 +211,14 @@ export function listHistory(
     query: query ?? null,
     limit: limit ?? null,
   });
+}
+
+export function checkHistoryFiles(ids: HistoryEntryId[]): Promise<HistoryEntryId[]> {
+  return call<HistoryEntryId[]>("check_history_files", { ids });
+}
+
+export function removeHistoryEntry(id: HistoryEntryId, trashFile: boolean): Promise<boolean> {
+  return call<boolean>("remove_history_entry", { id, trashFile });
 }
 
 export function clearHistory(): Promise<number> {
@@ -336,6 +365,11 @@ export function clearQueue(onlyFinished = false): Promise<number> {
 
 export function reorderQueue(orderedIds: string[]): Promise<QueueItem[]> {
   return call<QueueItem[]>("reorder_queue", { orderedIds });
+}
+
+/** True if the queue still needs a manual start. */
+export function releaseQueueItem(itemId: string): Promise<boolean> {
+  return call<boolean>("release_queue_item", { itemId });
 }
 
 export function retryQueueItem(itemId: string): Promise<QueueItem> {
@@ -681,6 +715,13 @@ export function runStudioAudioExtract(
   onEvent: (event: StudioEvent) => void
 ): Promise<StudioJobResult> {
   return call("run_studio_audio_extract", { request, onEvent: activeTransport.createChannel(onEvent) });
+}
+
+export function runStudioCreateSubtitles(
+  request: SubtitleCreateRequest,
+  onEvent: (event: StudioEvent) => void
+): Promise<StudioJobResult> {
+  return call("run_studio_create_subtitles", { request, onEvent: activeTransport.createChannel(onEvent) });
 }
 
 export function runStudioSubtitles(

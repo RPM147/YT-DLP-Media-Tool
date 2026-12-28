@@ -1,5 +1,6 @@
 pub mod clipboard;
 pub mod commands;
+mod disk;
 pub mod error;
 #[cfg(windows)]
 mod file_drop;
@@ -7,10 +8,12 @@ pub mod player;
 pub mod power;
 pub mod process;
 pub mod queue;
+pub mod speech;
 pub mod storage;
 pub mod studio;
 pub mod tools;
 pub mod transcripts;
+mod trash;
 pub mod tray;
 pub mod watch;
 pub mod ytdlp;
@@ -205,6 +208,7 @@ pub struct AppState {
     is_quitting: Arc<AtomicBool>,
     pub queue: Arc<QueueManager>,
     pub transcript_queue: Arc<TranscriptQueueManager>,
+    pub speech: Arc<speech::SpeechManager>,
     pub studio: Arc<studio::StudioManager>,
     pub watch: Arc<watch::WatchManager>,
 }
@@ -229,16 +233,22 @@ impl AppState {
         let active_downloads = ActiveDownloads::default();
         let os_sink_dyn: Arc<dyn OsIntegrationSink> = Arc::new(NoopOsSink);
         let os_sink = Arc::new(RwLock::new(os_sink_dyn));
+        let speech = Arc::new(speech::SpeechManager::new(
+            &data_dir,
+            settings_shared.clone(),
+        ));
         let transcript_queue = TranscriptQueueManager::new(
             db.clone(),
             Arc::clone(&settings_shared),
             managed_bin_dir.clone(),
+            speech.clone(),
             sleep_inhibitor.clone(),
             Arc::clone(&os_sink),
         );
         let transcripts = transcript_queue.clone();
         let studio = Arc::new(studio::StudioManager::new(
             data_dir.clone(),
+            speech.clone(),
             sleep_inhibitor.clone(),
         ));
         let studio_for_queue = studio.clone();
@@ -268,6 +278,7 @@ impl AppState {
         );
 
         Ok(Self {
+            speech,
             data_dir,
             managed_bin_dir,
             clipboard_watcher: clipboard::ClipboardWatcher::new(
@@ -321,6 +332,7 @@ impl AppState {
     pub fn cancel_all_background_work(&self) {
         let _ = self.cancel_app_update_download();
         self.clipboard_watcher.stop();
+        self.speech.shutdown();
         self.watch.shutdown();
         self.queue.cancel_all_nonblocking();
         self.transcript_queue.cancel_all_nonblocking();
@@ -368,7 +380,11 @@ impl AppState {
                 "Choose a backup file separate from settings.json".into(),
             ));
         }
-        storage::export_settings_bundle_to_path(&path, &self.get_settings()?)
+        storage::export_settings_bundle_to_path(
+            &path,
+            &self.get_settings()?,
+            self.watch.export_backup()?,
+        )
     }
 
     pub fn import_settings_bundle(
@@ -377,26 +393,36 @@ impl AppState {
         mode: storage::SettingsImportMode,
     ) -> AppResult<storage::SettingsBundleImportResult> {
         let path = storage::validate_settings_bundle_path(path)?;
-        let mut result =
+        let (mut result, watches) =
             storage::import_settings_bundle_from_path(&path, &self.get_settings()?, mode)?;
         result.settings = self.save_settings(result.settings)?;
+        (result.watches_imported, result.watches_skipped) =
+            self.watch.import_backup(watches, &result.settings)?;
         Ok(result)
     }
 
     pub fn save_settings(&self, incoming: AppSettings) -> AppResult<AppSettings> {
-        let saved = {
+        let (saved, space_limit_changed) = {
             let mut guard = self
                 .settings
                 .write()
                 .map_err(|_| AppError::Internal("Settings lock poisoned".to_string()))?;
             let saved = save_settings_to_path(&self.settings_path(), &incoming)?;
+            let space_limit_changed = saved.min_free_space_gb != guard.min_free_space_gb;
             self.sleep_inhibitor
                 .set_enabled(saved.prevent_sleep_while_active);
             *guard = saved.clone();
             self.clipboard_watcher
                 .set_enabled(saved.clipboard_watcher_enabled);
-            saved
+            (saved, space_limit_changed)
         };
+        if space_limit_changed {
+            // Apply the new limit now instead of at the next minute.
+            let queue = Arc::clone(&self.queue);
+            tauri::async_runtime::spawn(async move {
+                let _ = queue.check_free_space().await;
+            });
+        }
         self.current_os_sink()
             .sync_tray_state(self.queue.is_running(), saved.language);
         Ok(saved)
@@ -472,6 +498,17 @@ impl AppState {
         let (ffprobe, ffmpeg) = self.studio_tools()?;
         self.studio
             .extract_media_audio(&ffprobe, &ffmpeg, request, emit)
+            .await
+    }
+
+    pub async fn run_studio_create_subtitles(
+        &self,
+        request: studio::SubtitleCreateRequest,
+        emit: impl FnMut(studio::StudioEvent) + Send,
+    ) -> AppResult<studio::StudioJobResult> {
+        let (ffprobe, ffmpeg) = self.studio_tools()?;
+        self.studio
+            .create_media_subtitles(&ffprobe, &ffmpeg, request, emit)
             .await
     }
 
@@ -917,6 +954,7 @@ pub fn run() {
             commands::studio::run_studio_compress,
             commands::studio::run_studio_trim_clip,
             commands::studio::run_studio_audio_extract,
+            commands::studio::run_studio_create_subtitles,
             commands::studio::run_studio_subtitles,
             commands::studio::run_studio_concat,
             commands::studio::cancel_studio_job,
@@ -932,11 +970,17 @@ pub fn run() {
             commands::check_app_update,
             commands::get_latest_ytdlp_version,
             commands::install_or_update_tool,
+            commands::speech::get_speech_status,
+            commands::speech::install_speech_model,
+            commands::speech::cancel_speech_install,
+            commands::speech::remove_speech_model,
             commands::get_settings,
             commands::save_settings,
             commands::export_settings_bundle,
             commands::import_settings_bundle,
             commands::list_history,
+            commands::history::check_history_files,
+            commands::history::remove_history_entry,
             commands::clear_history,
             commands::ytdlp::get_info,
             commands::ytdlp::get_playlist_entries,
@@ -960,6 +1004,7 @@ pub fn run() {
             commands::queue::clear_queue,
             commands::queue::reorder_queue,
             commands::queue::retry_queue_item,
+            commands::queue::release_queue_item,
             commands::queue::retry_failed_queue_items,
             commands::queue::start_queue,
             commands::queue::stop_queue,
@@ -1009,6 +1054,12 @@ pub fn run() {
         {
             state.mark_quitting();
             state.cancel_all_background_work();
+            // Let cancelled ProcessSpec jobs reap their children and drop temporary files
+            // before Tauri exits the process.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while state.transcript_queue.has_active_work() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     });
 }
@@ -1656,6 +1707,26 @@ mod tests {
 
         let state = AppState::initialize(data.path().to_path_buf(), Some(legacy_home.path()))
             .expect("init state");
+        let missing = state
+            .db
+            .add_history_entry(
+                &storage::db::NewHistoryEntry {
+                    title: "Missing".into(),
+                    url: "https://example.org/missing".into(),
+                    ext: "mp4".into(),
+                    size_mb: 1.0,
+                    output_dir: data.path().to_string_lossy().into_owned(),
+                    file_path: Some(
+                        data.path()
+                            .join("missing.mp4")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    created_at: None,
+                },
+                None,
+            )
+            .unwrap();
         // A local proxy that refuses every tunnel keeps the test offline.
         let (proxy_url, proxy_requests) = refusing_proxy();
         let mut proxied = state.get_settings().expect("settings");
@@ -1670,9 +1741,15 @@ mod tests {
                 commands::check_app_update,
                 commands::get_latest_ytdlp_version,
                 commands::install_or_update_tool,
+                commands::speech::get_speech_status,
+                commands::speech::install_speech_model,
+                commands::speech::cancel_speech_install,
+                commands::speech::remove_speech_model,
                 commands::get_settings,
                 commands::save_settings,
                 commands::list_history,
+                commands::history::check_history_files,
+                commands::history::remove_history_entry,
                 commands::clear_history,
             ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
@@ -1700,6 +1777,11 @@ mod tests {
         assert_eq!(info_json["app_id"], APP_ID);
 
         for (cmd, body, hosts) in [
+            (
+                "install_speech_model",
+                serde_json::json!({"model": "small", "channel": "__CHANNEL__:88"}),
+                &["github.com"][..],
+            ),
             (
                 "check_app_update",
                 serde_json::json!({}),
@@ -1793,6 +1875,55 @@ mod tests {
         let entries: Vec<HistoryEntry> = list_res.deserialize().expect("deserialize history");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "IPC Track");
+
+        let speech = app.state::<AppState>().speech.status().unwrap();
+        assert_eq!(speech.engine_version, "b5907");
+        assert!(speech.models.iter().all(|m| !m.installed));
+        for (cmd, body, expected) in [
+            (
+                "get_speech_status",
+                serde_json::json!({}),
+                serde_json::json!(speech),
+            ),
+            (
+                "cancel_speech_install",
+                serde_json::json!({}),
+                serde_json::json!(false),
+            ),
+            (
+                "remove_speech_model",
+                serde_json::json!({"model": "small"}),
+                serde_json::json!(null),
+            ),
+            (
+                "check_history_files",
+                serde_json::json!({ "ids": [entries[0].id, missing.id] }),
+                serde_json::json!([missing.id]),
+            ),
+            (
+                "remove_history_entry",
+                serde_json::json!({ "id": entries[0].id, "trashFile": false }),
+                serde_json::json!(true),
+            ),
+        ] {
+            let response = tauri::test::get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: cmd.into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: "http://tauri.localhost".parse().unwrap(),
+                    body: body.into(),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            )
+            .expect("history response");
+            assert_eq!(
+                response.deserialize::<serde_json::Value>().unwrap(),
+                expected
+            );
+        }
 
         // 5. clear_history
         let clear_res = tauri::test::get_ipc_response(
@@ -2225,6 +2356,7 @@ mod tests {
                 commands::queue::clear_queue,
                 commands::queue::reorder_queue,
                 commands::queue::retry_queue_item,
+                commands::queue::release_queue_item,
                 commands::queue::retry_failed_queue_items,
                 commands::queue::start_queue,
                 commands::queue::stop_queue,
@@ -2481,6 +2613,59 @@ mod tests {
             .deserialize()
             .expect("deserialize snap");
         assert_eq!(snap.summary.queued, 4);
+        assert!(snap.waiting_for_space.is_empty());
+
+        // The four existing rows are parked. Releasing a held item must leave them alone.
+        let queue = app.state::<AppState>().queue.clone();
+        queue.set_free_space(|_| Some(0));
+        let held = queue
+            .add_item_with_origin(
+                QueueAddRequest {
+                    url: "https://example.org/automatic".into(),
+                    title: None,
+                    options: None,
+                },
+                true,
+            )
+            .unwrap();
+        tauri::async_runtime::block_on(queue.check_free_space()).unwrap();
+        let snapshot: QueueSnapshot = invoke_cmd("get_queue_snapshot", serde_json::json!({}))
+            .unwrap()
+            .deserialize()
+            .unwrap();
+        assert_eq!(snapshot.waiting_for_space, [held.id.as_str()]);
+        // A new limit applies at once. The event shows it, because a snapshot checks space itself.
+        let mut events = queue.subscribe_broadcast();
+        for (limit, expected) in [(0, vec![]), (10, vec![held.id.clone()])] {
+            let mut settings = app.state::<AppState>().get_settings().unwrap();
+            settings.min_free_space_gb = limit;
+            app.state::<AppState>().save_settings(settings).unwrap();
+            tauri::async_runtime::block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if let queue::QueueEvent::WaitingForSpace { item_ids } =
+                            events.recv().await.unwrap()
+                        {
+                            assert_eq!(item_ids, expected);
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("the new limit was not applied")
+            });
+        }
+        let waiting: bool = invoke_cmd(
+            "release_queue_item",
+            serde_json::json!({ "itemId": held.id }),
+        )
+        .expect("release_queue_item")
+        .deserialize()
+        .unwrap();
+        assert!(waiting);
+        assert!(queue.snapshot().unwrap().waiting_for_space.is_empty());
+        assert!(!queue.is_running());
+        tauri::async_runtime::block_on(queue.remove_item(&held.id)).unwrap();
 
         // 6. schedule_queue / get_queue_schedule / cancel_queue_schedule
         let bad_sched = invoke_cmd(
@@ -3011,11 +3196,15 @@ mod tests {
 
         let q1: TranscriptQueueItem = invoke_cmd(
             "add_transcript_queue_item",
-            serde_json::json!({ "request": { "url": "https://www.youtube.com/@q1" } }),
+            serde_json::json!({ "request": {
+                "url": "https://www.youtube.com/@q1",
+                "request": { "speech_fallback": true }
+            } }),
         )
         .expect("add_transcript_queue_item")
         .deserialize()
         .expect("q1");
+        assert!(q1.request.speech_fallback);
 
         let q_batch: Vec<TranscriptQueueItem> = invoke_cmd(
             "add_transcript_queue_items",

@@ -16,7 +16,7 @@
   let active = $state(0);
 
   async function openHistory(entry: HistoryEntry) {
-    const path = entry.file_path;
+    const path = historyStore.missingIds.has(entry.id) ? null : entry.file_path;
     if (path && isStudioMediaPath(path) && await studioMediaExists(path).catch(() => false)) {
       uiStore.sendToStudio(path);
     } else {

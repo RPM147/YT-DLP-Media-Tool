@@ -17,6 +17,7 @@
   import { isStudioMediaPath, formatIsoTimestamp, formatSizeMb } from "../lib/utils/format";
 
   let confirmClear = $state<boolean>(false);
+  let confirmRemoveId = $state<string | null>(null);
   let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
@@ -75,6 +76,10 @@
   }
 </script>
 
+<svelte:window onkeydown={(event) => {
+  if (event.key === "Escape") confirmRemoveId = null;
+}} />
+
 <div class="mx-auto flex max-w-6xl flex-col gap-4 p-5 pb-10">
   <header class="flex flex-wrap items-center justify-between gap-3">
     <div>
@@ -99,7 +104,7 @@
 
       <button
         type="button"
-        disabled={historyStore.entries.length === 0}
+        disabled={historyStore.entries.length === 0 || historyStore.removingIds.size > 0}
         onclick={() => void handleClear()}
         class={confirmClear ? "btn-danger px-3 py-2 text-xs" : "btn-ghost px-3 py-2 text-xs"}
       >
@@ -171,6 +176,9 @@
   {:else}
     <div class="space-y-2">
       {#each historyStore.filteredEntries as entry (entry.id)}
+        {@const missing = historyStore.missingIds.has(entry.id)}
+        {@const hasFile = entry.file_path && !missing}
+        {@const removing = historyStore.removingIds.has(entry.id)}
         <article class="panel-card flex flex-wrap items-center justify-between gap-3 p-3.5">
           <div class="min-w-0 flex-1">
             <div class="flex flex-wrap items-center gap-2">
@@ -182,6 +190,9 @@
               <h3 class="min-w-0 max-w-full truncate text-sm font-semibold" style="color: var(--text-primary);">
                 {entry.title}
               </h3>
+              {#if missing}
+                <span class="badge-muted rounded px-1.5 py-0.5 text-xs">{t("history.missing")}</span>
+              {/if}
             </div>
             <div class="mt-1 flex flex-wrap items-center gap-2 text-xs" style="color: var(--text-muted);">
               <span class="tabular-nums">{formatSizeMb(entry.size_mb)}</span>
@@ -193,13 +204,13 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5">
-            {#if entry.file_path && isStudioMediaPath(entry.file_path)}
+            {#if hasFile && isStudioMediaPath(entry.file_path)}
               <button type="button" class="btn-secondary flex items-center gap-1 px-2 py-1 text-xs"
                 onclick={() => uiStore.sendToStudio(entry.file_path!)}>
                 <Icon name="scissors" size={13} /> {t("nav.studio")}
               </button>
             {/if}
-            {#if entry.file_path}
+            {#if hasFile}
               <button
                 type="button"
                 onclick={() => void uiStore.openPath(entry.file_path!)}
@@ -257,7 +268,42 @@
             >
               <Icon name="plus" size={14} />
             </button>
+            <button
+              type="button"
+              class="btn-ghost p-1.5"
+              title={t("history.remove")}
+              aria-label={t("history.remove")}
+              aria-expanded={confirmRemoveId === entry.id}
+              disabled={removing}
+              onclick={() => confirmRemoveId = confirmRemoveId === entry.id ? null : entry.id}
+            >
+              <Icon name="trash" size={14} />
+            </button>
           </div>
+
+          {#if confirmRemoveId === entry.id}
+            <div class="flex basis-full flex-wrap items-center justify-end gap-2 text-xs">
+              <button type="button" class="btn-secondary px-2.5 py-1.5" disabled={removing}
+                onclick={() => void historyStore.remove(entry, false)}>
+                {t("history.removeOnly")}
+              </button>
+              {#if hasFile}
+                <button type="button" class="btn-danger px-2.5 py-1.5" disabled={removing}
+                  onclick={() => void historyStore.remove(entry, true)}>
+                  {t("history.trashFile")}
+                </button>
+              {/if}
+              <button type="button" class="btn-ghost px-2.5 py-1.5" disabled={removing}
+                onclick={() => confirmRemoveId = null}>
+                {t("common.cancel")}
+              </button>
+              {#if hasFile}
+                <p class="basis-full text-right" style="color: var(--text-muted);">
+                  {t("history.keepSidecars")}
+                </p>
+              {/if}
+            </div>
+          {/if}
         </article>
       {/each}
     </div>

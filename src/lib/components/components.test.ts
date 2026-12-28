@@ -145,6 +145,12 @@ describe("Svelte 5 component rendering and user interactions", () => {
     expect(invoke).toHaveBeenCalledWith("studio_media_exists", { path: entry.file_path });
     run(entry.title);
     await vi.waitFor(() => expect(downloadsStore.options.url).toBe(entry.url));
+    downloadsStore.setUrl("");
+    historyStore.missingIds.add(entry.id);
+    invoke.mockClear();
+    run(entry.title);
+    expect(downloadsStore.options.url).toBe(entry.url);
+    expect(invoke).not.toHaveBeenCalledWith("studio_media_exists", { path: entry.file_path });
     run("My transcript");
     expect(uiStore.activePage).toBe("transcripts");
     expect(transcriptsStore.activeTab).toBe("preview");
@@ -201,11 +207,12 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const saveFile = vi.fn().mockResolvedValue(path);
     setNativeBridge({ saveFile, pickFile: vi.fn().mockResolvedValue(path) });
     const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === "export_settings_bundle") return { path, preset_count: 2, recipe_count: 3, routing_rule_count: 4 };
+      if (cmd === "export_settings_bundle") return { path, preset_count: 2, recipe_count: 3, routing_rule_count: 4, watch_count: 5 };
       if (cmd === "import_settings_bundle") return {
         settings: { ...createDefaultSettings(), theme_mode: "light", download_path: "D:/" + args?.mode,
           routing_rules: [{ id: "r", name: String(args?.mode), enabled: true, host_pattern: "a.test", output_dir: "D:/News" }] },
-        presets_imported: 0, recipes_imported: 0, routing_rules_imported: 1,
+        presets_imported: 0, recipes_imported: 0, routing_rules_imported: 2,
+        watches_imported: 3, watches_skipped: args?.mode === "merge" ? 4 : 0,
       };
       return {};
     });
@@ -215,7 +222,7 @@ describe("Svelte 5 component rendering and user interactions", () => {
     const comp = mount(SettingsModal, { target: document.body });
     flushSync();
     findButton("Export Backup (.json)").click();
-    await vi.waitFor(() => expect(toastStore.items[0]?.message).toContain("2 presets, 3 prompts and 4 rules"));
+    await vi.waitFor(() => expect(toastStore.items[0]?.message).toBe("Exported 2 presets, 3 prompts, 4 rules and 5 followed lists."));
     expect(saveFile).toHaveBeenCalledWith(expect.any(String), [expect.objectContaining({ extensions: ["json"] })],
       "rpms-media-tool-backup.json");
     expect(invoke).toHaveBeenCalledWith("export_settings_bundle", { path });
@@ -223,6 +230,10 @@ describe("Svelte 5 component rendering and user interactions", () => {
       findButton(mode === "merge" ? "Import (Merge)" : "Import (Replace)").click();
       await vi.waitFor(() => expect(downloadsStore.options.output_dir).toBe("D:/" + mode));
       expect(invoke).toHaveBeenCalledWith("import_settings_bundle", { path, mode });
+      expect(toastStore.items.at(-1)?.message).toBe(
+        "Imported 0 presets, 0 prompts, 2 rules and 3 followed lists." +
+        (mode === "merge" ? " Skipped 4 followed lists." : ""),
+      );
       expect(document.documentElement.dataset.theme).toBe("latte");
       findButton("Advanced").click();
       flushSync();

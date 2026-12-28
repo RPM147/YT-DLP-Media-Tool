@@ -1325,10 +1325,108 @@ pub fn atomic_replace_file(staged_tmp: &Path, dest: &Path) -> AppResult<()> {
     }
 }
 
+pub(crate) struct Download<'a> {
+    pub name: &'a str,
+    pub url: &'a str,
+    pub sha256: &'a str,
+    pub limit: u64,
+    pub exact_size: bool,
+}
+
+pub(crate) async fn download_verified(
+    client: &Client,
+    spec: Download<'_>,
+    path: &Path,
+    token: &CancellationToken,
+    mut progress: impl FnMut(u64, bool),
+) -> AppResult<String> {
+    let Download {
+        name,
+        url,
+        sha256: expected,
+        limit,
+        exact_size,
+    } = spec;
+    let response = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(AppError::Cancelled),
+        response = client.get(url).send() => response?,
+    };
+    if !response.status().is_success() {
+        return Err(AppError::Network(format!(
+            "Download failed for '{url}' (HTTP {})",
+            response.status()
+        )));
+    }
+    let total = response.content_length();
+    if exact_size && total.is_some_and(|len| len != limit) {
+        return Err(AppError::Network(format!("Unexpected size for {name}")));
+    }
+    let mut file = tokio::fs::File::create_new(path).await?;
+    let mut hasher = Sha256::new();
+    let mut stream = response.bytes_stream();
+    let mut received = 0;
+    let mut last = 0;
+    loop {
+        let chunk = tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(AppError::Cancelled),
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk) = chunk else { break };
+        let bytes = chunk?;
+        received += bytes.len() as u64;
+        if received > limit {
+            return Err(AppError::Validation(format!(
+                "Tool download exceeds {limit} bytes"
+            )));
+        }
+        hasher.update(&bytes);
+        file.write_all(&bytes).await?;
+        if received - last >= 256 * 1024 {
+            progress(received, false);
+            last = received;
+        }
+    }
+    file.flush().await?;
+    file.sync_all().await?;
+    progress(received, true);
+    if (exact_size && received != limit) || total.is_some_and(|len| len != received) {
+        return Err(AppError::Network("Incomplete download".into()));
+    }
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        return Err(AppError::ChecksumMismatch {
+            artifact: name.to_owned(),
+            expected: expected.to_owned(),
+            actual,
+        });
+    }
+    Ok(actual)
+}
+
 fn extract_zip_binaries_atomically(
     zip_path: &Path,
     managed_bin_dir: &Path,
     target_filenames: &[String],
+) -> AppResult<Vec<PathBuf>> {
+    extract_zip_binaries(
+        zip_path,
+        managed_bin_dir,
+        target_filenames,
+        None,
+        MAX_EXTRACTED_BINARY_BYTES,
+        &CancellationToken::new(),
+    )
+}
+
+pub(crate) fn extract_zip_binaries(
+    zip_path: &Path,
+    managed_bin_dir: &Path,
+    target_filenames: &[String],
+    exact_prefix: Option<&str>,
+    limit: u64,
+    token: &CancellationToken,
 ) -> AppResult<Vec<PathBuf>> {
     let archive_file = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(archive_file)?;
@@ -1341,6 +1439,10 @@ fn extract_zip_binaries_atomically(
     };
 
     for idx in 0..archive.len() {
+        if token.is_cancelled() {
+            cleanup_staged(&staged);
+            return Err(AppError::Cancelled);
+        }
         let entry = archive
             .by_index(idx)
             .inspect_err(|_| cleanup_staged(&staged))?;
@@ -1355,10 +1457,10 @@ fn extract_zip_binaries_atomically(
             .into_owned();
         let base_name = entry_name.rsplit(['/', '\\']).next().unwrap_or(&entry_name);
 
-        let Some(matched_target) = target_filenames
-            .iter()
-            .find(|expected| expected.eq_ignore_ascii_case(base_name))
-        else {
+        let Some(matched_target) = target_filenames.iter().find(|expected| match exact_prefix {
+            Some(prefix) => entry_name.strip_prefix(prefix) == Some(expected.as_str()),
+            None => expected.eq_ignore_ascii_case(base_name),
+        }) else {
             continue;
         };
 
@@ -1366,10 +1468,10 @@ fn extract_zip_binaries_atomically(
             continue;
         }
 
-        if entry.size() > MAX_EXTRACTED_BINARY_BYTES {
+        if entry.size() > limit {
             cleanup_staged(&staged);
             return Err(AppError::Archive(format!(
-                "Archive entry '{}' exceeds maximum allowed size ({MAX_EXTRACTED_BINARY_BYTES} bytes)",
+                "Archive entry '{}' exceeds maximum allowed size ({limit} bytes)",
                 entry_name
             )));
         }
@@ -1381,11 +1483,11 @@ fn extract_zip_binaries_atomically(
 
         let write_result = (|| -> AppResult<()> {
             let mut out = File::create(&stage_path)?;
-            let mut limited = entry.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+            let mut limited = entry.take(limit + 1);
             let copied = std::io::copy(&mut limited, &mut out)?;
-            if copied > MAX_EXTRACTED_BINARY_BYTES {
+            if copied > limit {
                 return Err(AppError::Archive(format!(
-                    "Archive entry '{}' exceeded maximum allowed uncompressed size ({MAX_EXTRACTED_BINARY_BYTES} bytes)",
+                    "Archive entry '{}' exceeded maximum allowed uncompressed size ({limit} bytes)",
                     entry_name
                 )));
             }
@@ -1496,52 +1598,23 @@ pub async fn install_resolved_artifact(
         Uuid::new_v4().simple()
     ));
 
-    let download_result: AppResult<String> = async {
-        let response = client.get(&spec.download_url).send().await?;
-        if !response.status().is_success() {
-            return Err(AppError::Network(format!(
-                "Download failed for '{}' (HTTP {})",
-                spec.download_url,
-                response.status()
-            )));
-        }
-
-        let mut file = tokio::fs::File::create_new(&download_tmp).await?;
-        let mut hasher = Sha256::new();
-        let mut stream = response.bytes_stream();
-        let mut remaining = MAX_DOWNLOAD_BYTES;
-
-        while let Some(chunk) = stream.next().await {
-            let bytes = chunk?;
-            remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
-                AppError::Validation(format!("Tool download exceeds {MAX_DOWNLOAD_BYTES} bytes"))
-            })?;
-            hasher.update(&bytes);
-            file.write_all(&bytes).await?;
-        }
-
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(hex::encode(hasher.finalize()))
-    }
-    .await;
-
-    let actual_sha256 = match download_result {
-        Ok(hash) => hash,
-        Err(err) => {
-            let _ = fs::remove_file(&download_tmp);
-            return Err(err);
-        }
-    };
-
-    if actual_sha256 != expected_sha256 {
+    let actual_sha256 = download_verified(
+        client,
+        Download {
+            name: &spec.artifact_name,
+            url: &spec.download_url,
+            sha256: &expected_sha256,
+            limit: MAX_DOWNLOAD_BYTES,
+            exact_size: false,
+        },
+        &download_tmp,
+        &CancellationToken::new(),
+        |_, _| {},
+    )
+    .await
+    .inspect_err(|_| {
         let _ = fs::remove_file(&download_tmp);
-        return Err(AppError::ChecksumMismatch {
-            artifact: spec.artifact_name.clone(),
-            expected: expected_sha256,
-            actual: actual_sha256,
-        });
-    }
+    })?;
 
     let installed_binaries = match &spec.packaging {
         ArtifactPackaging::DirectBinary { target_filename } => {
@@ -1599,7 +1672,7 @@ pub async fn install_or_update_official_tool(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
     use std::sync::Arc;
@@ -1614,7 +1687,7 @@ mod tests {
         hex::encode(hasher.finalize())
     }
 
-    fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut writer = zip::ZipWriter::new(&mut cursor);
@@ -1628,7 +1701,7 @@ mod tests {
         cursor.into_inner()
     }
 
-    async fn spawn_mock_http_server(
+    pub(crate) async fn spawn_mock_http_server(
         routes: HashMap<String, (u16, String, Vec<u8>)>,
     ) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0")

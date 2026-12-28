@@ -1,8 +1,10 @@
 use super::*;
 use crate::AppState;
 use crate::process::fixtures::media_stub;
+use crate::storage::SettingsImportMode;
 use crate::tools::ToolKind;
 use crate::tray::TaskbarProgressUpdate;
+use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use tempfile::{TempDir, tempdir};
@@ -67,6 +69,7 @@ impl Fixture {
             .custom_tool_paths
             .insert(ToolKind::YtDlp, stub.to_string_lossy().into_owned());
         state.save_settings(settings).unwrap();
+        state.queue.set_free_space(|_| Some(u64::MAX));
         Arc::get_mut(&mut state.watch).unwrap().pause = Duration::ZERO;
         Self { state, work }
     }
@@ -124,6 +127,329 @@ fn request(url: &str, target: WatchTarget, action: WatchAction) -> WatchAddReque
             },
             ..Default::default()
         },
+    }
+}
+
+fn backup_entry(url: &str) -> Value {
+    json!({"url": url, "title": "  Demo  ", "config": {}, "enabled": true, "uses_cookies": false})
+}
+
+fn write_backup(f: &Fixture, entries: Vec<Value>) -> String {
+    let path = f.path("import.json");
+    let bundle = json!({
+        "schema_version": 1, "app_version": "3.6.3", "exported_at": "today",
+        "settings": {"watch_interval_hours": 12}, "watches": entries
+    });
+    fs::write(&path, bundle.to_string()).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn backups_omit_local_data_and_restore_only_local_cookies() {
+    let source = Fixture::new();
+    let path = source.path("export.json");
+    let path = path.to_str().unwrap();
+    assert_eq!(
+        source
+            .state
+            .export_settings_bundle(path)
+            .unwrap()
+            .watch_count,
+        0
+    );
+    assert!(!fs::read_to_string(path).unwrap().contains("\"watches\""));
+    let old = source
+        .state
+        .import_settings_bundle(path, SettingsImportMode::Merge)
+        .unwrap();
+    assert_eq!((old.watches_imported, old.watches_skipped), (0, 0));
+
+    source.list_ids(&["private-seen"]);
+    let watch = source
+        .follow(PLAYLIST, WatchTarget::Both, WatchAction::Queue)
+        .await;
+    let mut config = watch.config;
+    let options = &mut config.options;
+    options.cookie_source = CookieSource::File {
+        path: "C:/private-cookie.txt".into(),
+    };
+    options.proxy_url = Some("http://private-proxy:1234".into());
+    options.output_dir = "C:/private-video".into();
+    options.download_id = Some("private-download".into());
+    options.url = "https://private-video".into();
+    options.output_template = r"C:\private-template".into();
+    options.quality = "1080p".into();
+    options.format = "/private-format".into();
+    options.audio_quality = "http://private-host".into();
+    options.subtitle_langs.push("C:/private-lang".into());
+    options
+        .sponsorblock_categories
+        .push(r"\\private-share".into());
+    config.transcript.output_dir = "C:/private-transcript".into();
+    config.transcript.job_id = Some("private-job".into());
+    config.transcript.languages.push("/private-text".into());
+    config.transcript.cookie_source = CookieSource::Browser {
+        browser: "chrome".into(),
+        profile: Some("private-profile".into()),
+    };
+    source
+        .state
+        .db
+        .update_watch(&watch.id, &serde_json::to_string(&config).unwrap(), false)
+        .unwrap();
+    source
+        .state
+        .db
+        .record_watch_error(&watch.id, 123456789, "private-error")
+        .unwrap();
+    assert_eq!(
+        source
+            .state
+            .export_settings_bundle(path)
+            .unwrap()
+            .watch_count,
+        1
+    );
+    let text = fs::read_to_string(path).unwrap();
+    for secret in [
+        "private-",
+        &watch.id,
+        "123456789",
+        "created_at",
+        "last_checked_at",
+        "last_error",
+        "download_id",
+        "job_id",
+        "proxy_url",
+        "profile",
+        "video_id",
+    ] {
+        assert!(!text.contains(secret), "{secret}");
+    }
+    let mut bundle: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(bundle["schema_version"], 1);
+    assert_eq!(bundle["watches"][0]["uses_cookies"], true);
+
+    for local in [
+        CookieSource::None,
+        CookieSource::Browser {
+            browser: "firefox".into(),
+            profile: None,
+        },
+    ] {
+        let f = Fixture::new();
+        let mut settings = f.state.get_settings().unwrap();
+        settings.cookie_source = local.clone();
+        f.state.save_settings(settings).unwrap();
+        if local != CookieSource::None {
+            // Even an edited file cannot supply a cookie source or a destination.
+            bundle["watches"][0]["config"] = json!(config);
+            fs::write(path, bundle.to_string()).unwrap();
+        }
+        let mut events = f.state.watch.events_tx.subscribe();
+        let result = f
+            .state
+            .import_settings_bundle(path, SettingsImportMode::Replace)
+            .unwrap();
+        assert_eq!((result.watches_imported, result.watches_skipped), (1, 0));
+        events.try_recv().unwrap();
+        let restored = &f.state.watch.snapshot().unwrap().watches[0];
+        assert_ne!(restored.id, watch.id);
+        assert_eq!(restored.url, PLAYLIST);
+        assert_eq!(restored.title, watch.title);
+        assert!(!restored.enabled);
+        assert!(restored.last_checked_at.is_none() && restored.last_error.is_none());
+        assert!(
+            f.state
+                .db
+                .known_watch_video_ids(&restored.id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(restored.config.options.cookie_source, local);
+        assert_eq!(restored.config.transcript.cookie_source, local);
+        assert_eq!(restored.config.options.quality, "1080p");
+        assert_eq!(restored.config.action, WatchAction::Queue);
+        assert_eq!(restored.config.target, WatchTarget::Both);
+        assert!(
+            !serde_json::to_string(&restored.config)
+                .unwrap()
+                .contains("private-")
+        );
+        assert_eq!(f.check().await.checked, 0);
+    }
+}
+
+#[test]
+fn portable_watch_strips_credentials_and_keeps_relative_templates() {
+    let mut entry = backup_entry("https://private-user:private-password@example.org/list");
+    entry["title"] = entry["url"].clone();
+    entry["config"] = json!({
+        "options": {"output_template": r"Music\%(title)s.%(ext)s"},
+        "transcript": {"cookie_source": {"kind":"file", "path":"private-file"}}
+    });
+    let mut backup: WatchBackup = serde_json::from_value(entry).unwrap();
+    backup.strip_local_data();
+    assert_eq!(backup.url, "https://example.org/list");
+    assert_eq!(
+        backup.config.options.output_template,
+        r"Music\%(title)s.%(ext)s"
+    );
+    assert!(!serde_json::to_string(&backup).unwrap().contains("private-"));
+    backup.config.options.output_template = "%(title|http://private-proxy)s".into();
+    backup.strip_local_data();
+    assert!(!backup.config.options.output_template.contains("private-"));
+}
+
+#[tokio::test]
+async fn cancelling_an_imported_check_keeps_the_baseline_pending() {
+    let f = Fixture::new();
+    let path = write_backup(&f, vec![backup_entry(CHANNEL)]);
+    f.state
+        .import_settings_bundle(&path, SettingsImportMode::Merge)
+        .unwrap();
+    fs::write(f.path("list.txt"), "slow").unwrap();
+    fs::write(f.path("calls.log"), "").unwrap();
+    let watch = Arc::clone(&f.state.watch);
+    let check = tokio::spawn(async move { watch.check_now(None).await.unwrap() });
+    until("baseline starts", || !f.limits().is_empty()).await;
+    f.state.cancel_all_background_work();
+    let summary = tokio::time::timeout(Duration::from_secs(5), check)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((summary.checked, summary.failed), (0, 0));
+    let pending = &f.state.db.list_watches().unwrap()[0];
+    assert!(pending.needs_baseline && pending.last_checked_at.is_none());
+}
+
+#[tokio::test]
+async fn both_import_modes_only_add_missing_lists_and_skip_bad_entries() {
+    for mode in [SettingsImportMode::Merge, SettingsImportMode::Replace] {
+        let f = Fixture::new();
+        f.list_ids(&["old"]);
+        let existing = f
+            .follow(CHANNEL, WatchTarget::Both, WatchAction::Queue)
+            .await;
+        f.state
+            .watch
+            .update(&existing.id, existing.config, false)
+            .unwrap();
+        let before = f.state.watch.find(&existing.id).unwrap();
+        let mut blank = backup_entry("https://youtube.com/watch?v=x&list=PL1");
+        blank["title"] = json!("  ");
+        let mut invalid = backup_entry("https://example.org/invalid");
+        invalid["config"] = json!({"options":{"rate_limit":"bad"}});
+        let mut long = backup_entry("https://youtube.com/@other");
+        long["title"] = json!("ğ".repeat(1000));
+        let path = write_backup(
+            &f,
+            vec![
+                backup_entry("https://youtube.com/@DEMO/videos"),
+                blank,
+                json!({"config": false}),
+                backup_entry(PLAYLIST),
+                backup_entry("https://youtube.com/playlist?list=pl1"),
+                invalid,
+                backup_entry("file:///bad"),
+                long,
+                backup_entry("https://youtube.com/@OTHER"),
+            ],
+        );
+        let result = f.state.import_settings_bundle(&path, mode).unwrap();
+        assert_eq!((result.watches_imported, result.watches_skipped), (3, 3));
+        let records = f.state.db.list_watches().unwrap();
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0], before);
+        assert_eq!(records[1].title, PLAYLIST);
+        assert_eq!(records[2].title, "Demo");
+        assert_eq!(records[3].title.chars().count(), MAX_BACKUP_TITLE_CHARS);
+        assert!(
+            records[1..]
+                .iter()
+                .all(|r| r.needs_baseline && r.last_checked_at.is_none())
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_caps_input_and_database_errors_leave_saved_settings_in_place() {
+    let f = Fixture::new();
+    let mut entries: Vec<_> = (0..1000)
+        .map(|i| backup_entry(&format!("https://youtube.com/@channel{i}")))
+        .collect();
+    entries.push(backup_entry(PLAYLIST));
+    let path = write_backup(&f, entries);
+    let result = f
+        .state
+        .import_settings_bundle(&path, SettingsImportMode::Merge)
+        .unwrap();
+    assert_eq!((result.watches_imported, result.watches_skipped), (1000, 1));
+    assert_eq!(
+        f.state.export_settings_bundle(&path).unwrap().watch_count,
+        1000
+    );
+
+    let db = rusqlite::Connection::open(f.state.data_dir.join(crate::storage::DATABASE_FILENAME))
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_import BEFORE INSERT ON watches
+                      BEGIN SELECT RAISE(ABORT, 'import failed'); END;",
+    )
+    .unwrap();
+    let path = write_backup(&f, vec![backup_entry(PLAYLIST)]);
+    assert!(
+        f.state
+            .import_settings_bundle(&path, SettingsImportMode::Replace)
+            .is_err()
+    );
+    assert_eq!(f.state.get_settings().unwrap().watch_interval_hours, 12);
+    assert_eq!(f.state.db.list_watches().unwrap().len(), 1000);
+}
+
+#[tokio::test]
+async fn imported_lists_start_with_a_silent_baseline_even_after_a_failure() {
+    for (url, limit, fail_first) in [
+        (CHANNEL, "1:200", true),
+        (PLAYLIST, "1:5000", false),
+        ("https://www.youtube.com/OldName", "1:5000", false),
+    ] {
+        let f = Fixture::new();
+        let sink = Arc::new(RecordingSink::default());
+        f.state.attach_os_sink(sink.clone());
+        let mut entry = backup_entry(url);
+        entry["config"] = json!({"target":"both", "action":"queue"});
+        let path = write_backup(&f, vec![entry]);
+        f.state
+            .import_settings_bundle(&path, SettingsImportMode::Merge)
+            .unwrap();
+        let id = &f.state.db.list_watches().unwrap()[0].id;
+        if fail_first {
+            assert_eq!(f.check().await.failed, 1);
+            let failed = f.state.watch.find(id).unwrap();
+            assert!(failed.needs_baseline && failed.last_checked_at.is_some());
+        }
+        f.list_ids(&["old", "older"]);
+        f.state
+            .watch
+            .check_due(|| Utc::now().timestamp_millis() + 2 * HOUR_MS)
+            .await;
+        assert_eq!(f.limits(), vec![limit; if fail_first { 2 } else { 1 }]);
+        let checked = f.state.watch.find(id).unwrap();
+        assert!(!checked.needs_baseline && checked.last_error.is_none());
+        assert!(checked.last_checked_at.is_some());
+        assert_eq!(f.state.db.known_watch_video_ids(id).unwrap().len(), 2);
+        assert!(f.new_ids().is_empty());
+        assert!(sink.0.lock().unwrap().is_empty());
+        assert!(f.state.queue.list_items().unwrap().is_empty());
+        assert!(f.state.transcript_queue.list_items().unwrap().is_empty());
+
+        f.list_ids(&["later", "old", "older"]);
+        assert_eq!(f.check().await.new_count, 1);
+        let items = f.state.queue.list_items().unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].url.ends_with("later"));
+        assert_eq!(f.state.transcript_queue.list_items().unwrap().len(), 1);
     }
 }
 
@@ -317,6 +643,72 @@ async fn channels_read_a_short_window_and_widen_it_after_a_long_break() {
 }
 
 #[tokio::test]
+async fn space_hold_survives_restart_and_only_applies_to_watch_downloads() {
+    let mut f = Fixture::new();
+    f.state.queue.set_free_space(|_| Some(0));
+    f.list_ids(&["old"]);
+    let watch = f
+        .follow(PLAYLIST, WatchTarget::Video, WatchAction::Download)
+        .await;
+    f.list_ids(&["old", "automatic"]);
+    f.check().await;
+    let id = f.state.queue.list_items().unwrap()[0].id.clone();
+    assert_eq!(
+        f.state.queue.snapshot().unwrap().waiting_for_space,
+        [id.as_str()]
+    );
+    assert!(!f.state.queue.is_running());
+
+    f.state = AppState::initialize(f.path("data"), None).unwrap();
+    f.state.queue.set_free_space(|_| Some(0));
+    assert_eq!(
+        f.state.queue.snapshot().unwrap().waiting_for_space,
+        [id.as_str()]
+    );
+    f.state.watch.resume_interrupted().await.unwrap();
+    assert_eq!(
+        f.state.queue.snapshot().unwrap().waiting_for_space,
+        [id.as_str()]
+    );
+    let mut config = watch.config.clone();
+    config.action = WatchAction::Notify;
+    f.state
+        .watch
+        .update(&watch.id, config.clone(), true)
+        .unwrap();
+    f.list_ids(&["old", "automatic", "manual"]);
+    f.check().await;
+    let result = f
+        .state
+        .watch
+        .handle_videos(
+            vec![WatchVideoRef {
+                watch_id: watch.id.clone(),
+                video_id: "manual".into(),
+            }],
+            WatchVideoAction::Download,
+        )
+        .await
+        .unwrap();
+    assert!(!result.waiting);
+    f.state.queue.wait_until_idle().await;
+    assert_eq!(f.state.queue.summary().unwrap().done, 1);
+    assert_eq!(f.state.queue.snapshot().unwrap().waiting_for_space, [id]);
+    f.state.queue.set_free_space(|_| Some(u64::MAX));
+    f.state.queue.check_free_space().await.unwrap();
+    f.state.queue.wait_until_idle().await;
+    assert_eq!(f.state.queue.summary().unwrap().done, 2);
+
+    config.action = WatchAction::Queue;
+    f.state.watch.update(&watch.id, config, true).unwrap();
+    f.state.queue.set_free_space(|_| Some(0));
+    f.list_ids(&["old", "automatic", "manual", "queued"]);
+    f.check().await;
+    assert_eq!(f.state.queue.summary().unwrap().queued, 1);
+    assert!(f.state.db.automatic_queue_folders().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn automatic_downloads_respect_a_stopped_queue_and_the_current_proxy() {
     let f = Fixture::new();
     f.list_ids(&["old"]);
@@ -428,7 +820,9 @@ async fn unattended_delivery_starts_transcript_even_if_download_start_fails() {
         config: &watch.config,
         video: &video,
         download: true,
+        automatic: false,
         transcript: true,
+        speech_fallback: false,
     };
     let err = f.state.watch.deliver(&[delivery], true).await.unwrap_err();
     assert!(err.to_string().contains("start failed"), "{err}");
@@ -667,8 +1061,9 @@ async fn queues_that_closing_the_app_interrupted_go_on() {
     };
     let interrupt = |f: &mut Fixture| {
         f.state.db.mark_queue_started(true).unwrap();
-        f.state.db.claim_next_queued_item().unwrap().unwrap();
+        f.state.db.claim_next_queued_item(&[]).unwrap().unwrap();
         f.state = AppState::initialize(f.work.path().join("data"), None).unwrap();
+        f.state.queue.set_free_space(|_| Some(u64::MAX));
         Arc::get_mut(&mut f.state.watch).unwrap().pause = Duration::ZERO;
     };
     let add = |f: &Fixture, id: &str| {
@@ -907,4 +1302,125 @@ async fn addresses_and_options_are_checked_before_following() {
     let watch = f.state.watch.add(single).await.unwrap();
     assert_eq!(watch.config.options.playlist_items, None);
     assert_eq!(watch.config.options.start_time, None);
+}
+
+#[tokio::test]
+async fn speech_watch_retry_uses_first_seen_current_option_and_only_the_linked_row() {
+    for enabled in [false, true] {
+        let f = Fixture::new();
+        f.list_ids(&["old"]);
+        let mut add = request(PLAYLIST, WatchTarget::Transcript, WatchAction::Queue);
+        add.config.transcript.speech_fallback = true;
+        let watch = f.state.watch.add(add).await.unwrap();
+        f.list_ids(&["old", "new"]);
+        f.check().await;
+        let queue = &f.state.transcript_queue;
+        let db = &f.state.db;
+        let first = queue.list_items().unwrap().remove(0);
+        assert!(!first.request.speech_fallback);
+        let own = queue
+            .add_item(TranscriptQueueAddRequest {
+                url: first.url.clone(),
+                request: Some(first.request.clone()),
+            })
+            .unwrap();
+        let seen = db
+            .get_watch_video(&watch.id, "new")
+            .unwrap()
+            .unwrap()
+            .first_seen_at;
+        let mut config = watch.config;
+        config.transcript.timestamps = !first.request.timestamps;
+        let limit = if enabled { 7 * DAY_MS } else { 3 * DAY_MS };
+        for (age, option, expected) in [
+            (DAY_MS - 1, true, false),
+            (DAY_MS, true, true),
+            (DAY_MS + 1, false, false),
+            (2 * DAY_MS, true, true),
+            (limit, enabled, enabled),
+            (limit + 1, enabled, false),
+        ] {
+            db.update_transcript_queue_item_status(&first.id, "done", None)
+                .unwrap();
+            db.finish_watch_transcript(&first.id, true).unwrap();
+            config.transcript.speech_fallback = option;
+            f.state
+                .watch
+                .hand_over(&watch.id, &config, &[], seen + age)
+                .await
+                .unwrap();
+            let row = db.get_transcript_queue_item(&first.id).unwrap().unwrap();
+            if age > limit {
+                assert_eq!(row.status, "done");
+                assert!(
+                    db.list_watch_transcript_retries(&watch.id, 0)
+                        .unwrap()
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(row.status, "queued");
+                let mut original = first.request.clone();
+                original.speech_fallback = expected;
+                assert_eq!(
+                    serde_json::from_str::<TranscriptRequest>(&row.request_json).unwrap(),
+                    original
+                );
+            }
+            assert!(!queue.is_running());
+            assert_eq!(queue.list_items().unwrap()[1], own);
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_watch_transcript_has_no_wait_and_no_speech_is_final() {
+    let f = Fixture::new();
+    f.list_ids(&["old"]);
+    let mut add = request(PLAYLIST, WatchTarget::Transcript, WatchAction::Notify);
+    add.config.transcript.speech_fallback = true;
+    let watch = f.state.watch.add(add).await.unwrap();
+    write_info(&f.path("info.json"), "{}");
+    f.list_ids(&["old", "new"]);
+    f.check().await;
+    f.state
+        .watch
+        .handle_videos(
+            vec![WatchVideoRef {
+                watch_id: watch.id.clone(),
+                video_id: "new".into(),
+            }],
+            WatchVideoAction::Transcript,
+        )
+        .await
+        .unwrap();
+    let queue = &f.state.transcript_queue;
+    let item = queue.list_items().unwrap().remove(0);
+    assert!(item.request.speech_fallback);
+    until("manual run ends", || !queue.is_running()).await;
+    let mut report = queue
+        .run_single(
+            TranscriptRequest {
+                speech_fallback: false,
+                ..item.request
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(has_no_transcript(&report));
+    report.skipped.as_mut().unwrap()[0].reason = "no_speech".into();
+    f.state
+        .watch
+        .on_transcript_event(&TranscriptEvent::ItemCompleted {
+            item_id: Some(item.id),
+            report: Box::new(report),
+            job: None,
+        });
+    assert!(
+        f.state
+            .db
+            .list_watch_transcript_retries(&watch.id, 0)
+            .unwrap()
+            .is_empty()
+    );
 }

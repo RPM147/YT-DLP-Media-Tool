@@ -453,11 +453,13 @@ pub struct AppSettings {
     pub theme_accent: String,
     pub concurrent_fragments: u32,
     pub transcript_output_path: String,
+    pub speech_model: String,
     pub transcript_languages: String,
     pub transcript_output_format: String,
     pub transcript_timestamps: bool,
     pub transcript_metadata_only: bool,
     pub transcript_auto_fallback: bool,
+    pub transcript_speech_fallback: bool,
     pub transcript_manual_only: bool,
     pub transcript_keep_cues: bool,
     pub transcript_retries: u32,
@@ -496,6 +498,8 @@ pub struct AppSettings {
     pub auto_retry_downloads: bool,
     /// Hours between checks of followed channels and playlists.
     pub watch_interval_hours: u32,
+    /// Minimum available GiB for automatic downloads. Zero disables the check.
+    pub min_free_space_gb: u32,
     pub custom_tool_paths: BTreeMap<ToolKind, String>,
 }
 
@@ -526,11 +530,13 @@ impl Default for AppSettings {
             theme_accent: DEFAULT_ACCENT_HEX.to_string(),
             concurrent_fragments: 4,
             transcript_output_path: transcript_dir.to_string_lossy().into_owned(),
+            speech_model: "large".into(),
             transcript_languages: "en,en-US,en-GB,en-orig".to_string(),
             transcript_output_format: "both".to_string(),
             transcript_timestamps: false,
             transcript_metadata_only: false,
             transcript_auto_fallback: true,
+            transcript_speech_fallback: false,
             transcript_manual_only: false,
             transcript_keep_cues: false,
             transcript_retries: 3,
@@ -554,6 +560,7 @@ impl Default for AppSettings {
             check_app_updates: true,
             auto_retry_downloads: true,
             watch_interval_hours: DEFAULT_WATCH_INTERVAL_HOURS,
+            min_free_space_gb: 10,
             custom_tool_paths: BTreeMap::new(),
         }
     }
@@ -588,6 +595,9 @@ impl AppSettings {
             }
         };
 
+        if !matches!(self.speech_model.as_str(), "large" | "small") {
+            self.speech_model = defaults.speech_model;
+        }
         normalize_non_empty(&mut self.download_path, defaults.download_path);
         normalize_non_empty(&mut self.default_quality, defaults.default_quality);
         normalize_non_empty(&mut self.default_format, defaults.default_format);
@@ -633,6 +643,7 @@ impl AppSettings {
         self.max_history = self.max_history.clamp(1, 10_000);
         self.concurrent_fragments = self.concurrent_fragments.clamp(1, 32);
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 4);
+        self.min_free_space_gb = self.min_free_space_gb.min(10_000);
         if !WATCH_INTERVAL_HOURS.contains(&self.watch_interval_hours) {
             self.watch_interval_hours = DEFAULT_WATCH_INTERVAL_HOURS;
         }
@@ -719,11 +730,13 @@ pub struct PortableSettings {
     pub max_history: u32,
     pub theme_accent: String,
     pub concurrent_fragments: u32,
+    pub speech_model: String,
     pub transcript_languages: String,
     pub transcript_output_format: String,
     pub transcript_timestamps: bool,
     pub transcript_metadata_only: bool,
     pub transcript_auto_fallback: bool,
+    pub transcript_speech_fallback: bool,
     pub transcript_manual_only: bool,
     pub transcript_keep_cues: bool,
     pub transcript_retries: u32,
@@ -750,6 +763,8 @@ pub struct PortableSettings {
     pub auto_retry_downloads: bool,
     /// Hours between checks of followed channels and playlists.
     pub watch_interval_hours: u32,
+    /// Minimum available GiB for automatic downloads. Zero disables the check.
+    pub min_free_space_gb: u32,
 }
 
 impl Default for PortableSettings {
@@ -775,11 +790,13 @@ impl From<AppSettings> for PortableSettings {
             max_history: settings.max_history,
             theme_accent: settings.theme_accent,
             concurrent_fragments: settings.concurrent_fragments,
+            speech_model: settings.speech_model,
             transcript_languages: settings.transcript_languages,
             transcript_output_format: settings.transcript_output_format,
             transcript_timestamps: settings.transcript_timestamps,
             transcript_metadata_only: settings.transcript_metadata_only,
             transcript_auto_fallback: settings.transcript_auto_fallback,
+            transcript_speech_fallback: settings.transcript_speech_fallback,
             transcript_manual_only: settings.transcript_manual_only,
             transcript_keep_cues: settings.transcript_keep_cues,
             transcript_retries: settings.transcript_retries,
@@ -805,6 +822,7 @@ impl From<AppSettings> for PortableSettings {
             check_app_updates: settings.check_app_updates,
             auto_retry_downloads: settings.auto_retry_downloads,
             watch_interval_hours: settings.watch_interval_hours,
+            min_free_space_gb: settings.min_free_space_gb,
         }
     }
 }
@@ -826,11 +844,13 @@ impl From<PortableSettings> for AppSettings {
             max_history: portable.max_history,
             theme_accent: portable.theme_accent,
             concurrent_fragments: portable.concurrent_fragments,
+            speech_model: portable.speech_model,
             transcript_languages: portable.transcript_languages,
             transcript_output_format: portable.transcript_output_format,
             transcript_timestamps: portable.transcript_timestamps,
             transcript_metadata_only: portable.transcript_metadata_only,
             transcript_auto_fallback: portable.transcript_auto_fallback,
+            transcript_speech_fallback: portable.transcript_speech_fallback,
             transcript_manual_only: portable.transcript_manual_only,
             transcript_keep_cues: portable.transcript_keep_cues,
             transcript_retries: portable.transcript_retries,
@@ -856,6 +876,7 @@ impl From<PortableSettings> for AppSettings {
             check_app_updates: portable.check_app_updates,
             auto_retry_downloads: portable.auto_retry_downloads,
             watch_interval_hours: portable.watch_interval_hours,
+            min_free_space_gb: portable.min_free_space_gb,
             ..Self::default()
         }
     }
@@ -867,6 +888,8 @@ pub struct SettingsBundle {
     pub exported_at: String,
     pub app_version: String,
     pub settings: PortableSettings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watches: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -875,6 +898,7 @@ pub struct SettingsBundleSummary {
     pub preset_count: usize,
     pub recipe_count: usize,
     pub routing_rule_count: usize,
+    pub watch_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -884,6 +908,8 @@ pub struct SettingsBundleImportResult {
     pub presets_imported: usize,
     pub recipes_imported: usize,
     pub routing_rules_imported: usize,
+    pub watches_imported: usize,
+    pub watches_skipped: usize,
 }
 
 pub fn validate_settings_bundle_path(raw: &str) -> AppResult<PathBuf> {
@@ -913,6 +939,7 @@ fn check_bundle_size(bytes: u64) -> AppResult<()> {
 pub fn export_settings_bundle_to_path(
     path: &Path,
     settings: &AppSettings,
+    watches: Vec<Value>,
 ) -> AppResult<SettingsBundleSummary> {
     let path = bundle_path(path)?;
     let mut clean = settings.clone();
@@ -930,8 +957,14 @@ pub fn export_settings_bundle_to_path(
         exported_at: chrono::Utc::now().to_rfc3339(),
         app_version: env!("CARGO_PKG_VERSION").into(),
         settings: clean.into(),
+        watches,
     };
-    let bytes = serde_json::to_vec_pretty(&bundle)?;
+    // A thousand full watch configurations can exceed the v1 size limit with indentation.
+    let bytes = if bundle.watches.is_empty() {
+        serde_json::to_vec_pretty(&bundle)?
+    } else {
+        serde_json::to_vec(&bundle)?
+    };
     check_bundle_size(bytes.len() as u64)?;
     atomic_write_bytes(&path, &bytes)?;
     Ok(SettingsBundleSummary {
@@ -939,6 +972,7 @@ pub fn export_settings_bundle_to_path(
         preset_count: bundle.settings.download_presets.len(),
         recipe_count: bundle.settings.llm_prompt_recipes.len(),
         routing_rule_count: bundle.settings.routing_rules.len(),
+        watch_count: bundle.watches.len(),
     })
 }
 
@@ -946,7 +980,7 @@ pub fn import_settings_bundle_from_path(
     path: &Path,
     current: &AppSettings,
     mode: SettingsImportMode,
-) -> AppResult<SettingsBundleImportResult> {
+) -> AppResult<(SettingsBundleImportResult, Vec<Value>)> {
     let file = File::open(bundle_path(path)?)?;
     check_bundle_size(file.metadata()?.len())?;
     let mut bytes = Vec::new();
@@ -1007,13 +1041,18 @@ pub fn import_settings_bundle_from_path(
     settings.download_path = current.download_path.clone();
     settings.transcript_output_path = current.transcript_output_path.clone();
     settings.download_archive_path = current.download_archive_path.clone();
-    Ok(SettingsBundleImportResult {
-        presets_imported: settings.download_presets.len() - before.0,
-        recipes_imported: settings.llm_prompt_recipes.len() - before.1,
-        routing_rules_imported: settings.routing_rules.len() - before.2,
-        settings,
-        mode,
-    })
+    Ok((
+        SettingsBundleImportResult {
+            presets_imported: settings.download_presets.len() - before.0,
+            recipes_imported: settings.llm_prompt_recipes.len() - before.1,
+            routing_rules_imported: settings.routing_rules.len() - before.2,
+            watches_imported: 0,
+            watches_skipped: 0,
+            settings,
+            mode,
+        },
+        bundle.watches,
+    ))
 }
 
 fn is_valid_hex_color(value: &str) -> bool {
@@ -1394,10 +1433,11 @@ mod tests {
                 SettingsImportMode::Replace,
             )
             .unwrap()
+            .0
             .settings
             .check_ytdlp_updates
         };
-        export_settings_bundle_to_path(&path, &disabled).unwrap();
+        export_settings_bundle_to_path(&path, &disabled, vec![]).unwrap();
         assert!(!restore());
 
         let mut bundle: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1413,40 +1453,70 @@ mod tests {
     }
 
     #[test]
+    fn speech_model_defaults_sanitizes_and_survives_backup() {
+        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.speech_model, "large");
+        settings.speech_model = "../bad".into();
+        settings.sanitize();
+        assert_eq!(settings.speech_model, "large");
+        assert!(!settings.transcript_speech_fallback);
+        settings.transcript_speech_fallback = true;
+        settings.speech_model = "small".into();
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("speech.json");
+        export_settings_bundle_to_path(&path, &settings, vec![]).unwrap();
+        let (result, _) = import_settings_bundle_from_path(
+            &path,
+            &AppSettings::default(),
+            SettingsImportMode::Replace,
+        )
+        .unwrap();
+        assert_eq!(result.settings.speech_model, "small");
+        assert!(result.settings.transcript_speech_fallback);
+    }
+
+    #[test]
     fn background_settings_have_safe_defaults_and_survive_backups() {
         let mut old = serde_json::to_value(AppSettings::default()).unwrap();
         for key in [
             "check_app_updates",
             "auto_retry_downloads",
             "watch_interval_hours",
+            "min_free_space_gb",
         ] {
             old.as_object_mut().unwrap().remove(key).unwrap();
         }
         let loaded: AppSettings = serde_json::from_value(old).unwrap();
         assert!(loaded.check_app_updates && loaded.auto_retry_downloads);
+        assert_eq!(loaded.min_free_space_gb, 10);
         assert_eq!(loaded.watch_interval_hours, 6);
 
         let mut changed = AppSettings {
             check_app_updates: false,
             auto_retry_downloads: false,
             watch_interval_hours: 24,
+            min_free_space_gb: 0,
             ..Default::default()
         };
         let dir = tempdir().unwrap();
         let path = dir.path().join("backup.json");
-        export_settings_bundle_to_path(&path, &changed).unwrap();
+        export_settings_bundle_to_path(&path, &changed, vec![]).unwrap();
         let restored = import_settings_bundle_from_path(
             &path,
             &AppSettings::default(),
             SettingsImportMode::Replace,
         )
         .unwrap()
+        .0
         .settings;
         assert!(!restored.check_app_updates && !restored.auto_retry_downloads);
         assert_eq!(restored.watch_interval_hours, 24);
 
+        assert_eq!(restored.min_free_space_gb, 0);
+        changed.min_free_space_gb = 10_001;
         changed.watch_interval_hours = 0;
         changed.sanitize();
+        assert_eq!(changed.min_free_space_gb, 10_000);
         assert_eq!(changed.watch_interval_hours, 6);
     }
 
@@ -1464,7 +1534,7 @@ mod tests {
         current.download_presets[0].output_dir = folder.clone();
         current.routing_rules[0].output_dir = folder.clone();
         current.routing_rules[0].preset_id = None;
-        export_settings_bundle_to_path(&path, &current).unwrap();
+        export_settings_bundle_to_path(&path, &current, vec![]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("private-folder"));
         let mut bundle: Value = serde_json::from_str(&text).unwrap();
@@ -1475,6 +1545,7 @@ mod tests {
         let restored =
             import_settings_bundle_from_path(&path, &current, SettingsImportMode::Replace)
                 .unwrap()
+                .0
                 .settings;
         assert_eq!(restored.download_presets[0].output_dir, folder);
         assert_eq!(restored.routing_rules[0].output_dir, folder);
@@ -1484,6 +1555,7 @@ mod tests {
             SettingsImportMode::Merge,
         )
         .unwrap()
+        .0
         .settings;
         assert!(fresh.download_presets[0].output_dir.is_none());
         assert!(fresh.routing_rules.is_empty());
@@ -1505,7 +1577,7 @@ mod tests {
         current.transcript_output_path = "private-transcripts".into();
         current.download_archive_path = Some("private-archive.txt".into());
         current.sanitize();
-        let summary = export_settings_bundle_to_path(&path, &current).unwrap();
+        let summary = export_settings_bundle_to_path(&path, &current, vec![]).unwrap();
         assert_eq!(
             (
                 summary.preset_count,
@@ -1537,7 +1609,7 @@ mod tests {
             (SettingsImportMode::Merge, 1),
             (SettingsImportMode::Replace, 2),
         ] {
-            let result = import_settings_bundle_from_path(&path, &current, mode).unwrap();
+            let (result, _) = import_settings_bundle_from_path(&path, &current, mode).unwrap();
             assert_eq!(
                 (
                     result.presets_imported,
@@ -1567,7 +1639,7 @@ mod tests {
         }
         let ids: Vec<_> = (0..50).map(|i| i.to_string()).collect();
         let full = preferences(&ids.iter().map(String::as_str).collect::<Vec<_>>());
-        let capped =
+        let (capped, _) =
             import_settings_bundle_from_path(&path, &full, SettingsImportMode::Merge).unwrap();
         assert_eq!(
             (
@@ -1592,7 +1664,7 @@ mod tests {
                 Err(AppError::Validation(_))
             ));
         }
-        export_settings_bundle_to_path(&path, &settings).unwrap();
+        export_settings_bundle_to_path(&path, &settings, vec![]).unwrap();
         let mut bundle: SettingsBundle = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         bundle.schema_version += 1;
         fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();

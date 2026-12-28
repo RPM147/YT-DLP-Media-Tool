@@ -206,6 +206,18 @@ pub fn format_clipboard_detected_notification(
     }
 }
 
+pub fn format_space_notification(language: AppLanguage, limit: u32) -> (String, String) {
+    let body = match language {
+        AppLanguage::En => {
+            format!("Automatic downloads are waiting for at least {limit} GiB of free disk space.")
+        }
+        AppLanguage::Tr => {
+            format!("Otomatik indirmeler diskte en az {limit} GiB boş alan açılmasını bekliyor.")
+        }
+    };
+    (APP_NAME.to_string(), body)
+}
+
 pub fn format_queue_completion_notification(
     language: AppLanguage,
     completed_count: usize,

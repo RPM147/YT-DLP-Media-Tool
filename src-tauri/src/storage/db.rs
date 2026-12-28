@@ -418,6 +418,15 @@ impl Database {
         Ok(rows)
     }
 
+    pub fn get_history_entry(&self, id: &str) -> AppResult<Option<HistoryEntry>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, title, url, ext, size_mb, output_dir, file_path, created_at
+             FROM download_history WHERE id = ?1",
+        )?;
+        Ok(stmt.query_row([id], map_history_row).optional()?)
+    }
+
     pub fn delete_history_entry(&self, id: &str) -> AppResult<bool> {
         let conn = self.lock_conn()?;
         let changed = conn.execute("DELETE FROM download_history WHERE id = ?1", params![id])?;
@@ -472,6 +481,19 @@ impl Database {
         options_json: &str,
         status: &str,
     ) -> AppResult<QueueItemRecord> {
+        self.append_queue_item_with_origin(url, title, options_json, status, false)
+    }
+
+    /// An automatic item belongs to unattended work even while waiting for space.
+    /// An explicit stop resets started, but leaves the origin intact.
+    pub fn append_queue_item_with_origin(
+        &self,
+        url: &str,
+        title: &str,
+        options_json: &str,
+        status: &str,
+        automatic: bool,
+    ) -> AppResult<QueueItemRecord> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let sort_order: i64 = tx.query_row(
@@ -483,9 +505,9 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "INSERT INTO queue_items
-                (id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0.0, NULL, ?6, ?7, ?8)",
-            params![id, url, title, options_json, status, sort_order, now, now],
+                (id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, automatic, started)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0.0, NULL, ?6, ?7, ?8, ?9, ?9)",
+            params![id, url, title, options_json, status, sort_order, now, now, automatic],
         )?;
         tx.commit()?;
         Ok(QueueItemRecord {
@@ -533,11 +555,39 @@ impl Database {
         Ok(items)
     }
 
-    pub fn has_queued_items(&self) -> AppResult<bool> {
+    pub fn automatic_queue_folders(&self) -> AppResult<Vec<(String, String)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, CASE WHEN json_valid(options_json) THEN json_extract(options_json, '$.output_dir') END
+             FROM queue_items
+             WHERE status = 'queued' AND automatic = 1 ORDER BY id",
+        )?;
+        Ok(stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn release_automatic(&self, id: Option<&str>) -> AppResult<usize> {
+        Ok(self.lock_conn()?.execute(
+            "UPDATE queue_items SET automatic = 0
+             WHERE status = 'queued' AND automatic = 1 AND (?1 IS NULL OR id = ?1)",
+            [id],
+        )?)
+    }
+
+    pub fn has_queued_items(&self, held: &[String]) -> AppResult<bool> {
         let conn = self.lock_conn()?;
         let exists: i64 = conn
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued')")?
-            .query_row([], |row| row.get(0))?;
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM queue_items WHERE status = 'queued'
+                AND id NOT IN (SELECT value FROM json_each(?1)))",
+            )?
+            .query_row([serde_json::to_string(held)?], |row| row.get(0))?;
         Ok(exists != 0)
     }
 
@@ -549,7 +599,7 @@ impl Database {
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM queue_items
                  WHERE status = 'queued' AND (started = 0 OR ?2)
-                 AND id NOT IN (SELECT value FROM json_each(?1)))",
+                 AND ((?2 AND automatic = 1) OR id NOT IN (SELECT value FROM json_each(?1))))",
             )?
             .query_row(params![serde_json::to_string(added)?, scheduled], |row| {
                 row.get(0)
@@ -567,13 +617,14 @@ impl Database {
     }
 
     /// Earliest Unix millisecond at which a queued item may start, or `None` without queued items.
-    pub fn next_queued_ready_at(&self) -> AppResult<Option<i64>> {
+    pub fn next_queued_ready_at(&self, held: &[String]) -> AppResult<Option<i64>> {
         let conn = self.lock_conn()?;
         let ready_at = conn
             .prepare_cached(
-                "SELECT MIN(COALESCE(retry_at, 0)) FROM queue_items WHERE status = 'queued'",
+                "SELECT MIN(COALESCE(retry_at, 0)) FROM queue_items WHERE status = 'queued'
+                 AND id NOT IN (SELECT value FROM json_each(?1))",
             )?
-            .query_row([], |row| row.get(0))?;
+            .query_row([serde_json::to_string(held)?], |row| row.get(0))?;
         Ok(ready_at)
     }
 
@@ -606,7 +657,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn claim_next_queued_item(&self) -> AppResult<Option<QueueItemRecord>> {
+    pub fn claim_next_queued_item(&self, held: &[String]) -> AppResult<Option<QueueItemRecord>> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next = tx
@@ -614,9 +665,10 @@ impl Database {
                 "SELECT id, url, title, options_json, status, progress_pct, error_msg, sort_order, created_at, updated_at, failed_count, existing_file_count, retry_count, retry_at
                  FROM queue_items
                  WHERE status = 'queued' AND (retry_at IS NULL OR retry_at <= ?1)
+                 AND id NOT IN (SELECT value FROM json_each(?2))
                  ORDER BY sort_order ASC, created_at ASC, rowid ASC
                  LIMIT 1",
-                [Utc::now().timestamp_millis()],
+                params![Utc::now().timestamp_millis(),serde_json::to_string(held)?],
                 map_queue_row,
             )
             .optional()?;
@@ -738,7 +790,7 @@ impl Database {
         let now = now_utc_iso();
         tx.execute(
             "UPDATE queue_items
-             SET status = 'queued', started = 0, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
+             SET status = 'queued', automatic = 0, started = 0, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?2
              WHERE id = ?1",
             params![id, now],
         )?;
@@ -878,7 +930,7 @@ impl Database {
         if !targets.is_empty() {
             tx.execute(
                 "UPDATE queue_items
-                 SET status = 'queued', started = 0, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
+                 SET status = 'queued', automatic = 0, started = 0, progress_pct = 0.0, failed_count = 0, existing_file_count = 0, retry_count = 0, retry_at = NULL, error_msg = NULL, updated_at = ?1
                  WHERE status IN ('error', 'cancelled')",
                 params![now],
             )?;
@@ -1449,6 +1501,8 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
         )?;
     }
 
+    tx.execute_batch(super::watches::WATCH_TABLES_SQL)?;
+
     // Additive upgrades also apply to installations that already have the v1 schema.
     for (table, column, definition) in [
         ("queue_items", "failed_count", "INTEGER NOT NULL DEFAULT 0"),
@@ -1459,8 +1513,10 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
         ),
         ("queue_items", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
         ("queue_items", "retry_at", "INTEGER"),
+        ("queue_items", "automatic", "INTEGER NOT NULL DEFAULT 0"),
         ("queue_items", "started", "INTEGER NOT NULL DEFAULT 0"),
         ("transcript_queue", "started", "INTEGER NOT NULL DEFAULT 0"),
+        ("watches", "needs_baseline", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
@@ -1473,8 +1529,6 @@ fn apply_migrations(conn: &mut Connection) -> AppResult<()> {
             ))?;
         }
     }
-
-    tx.execute_batch(super::watches::WATCH_TABLES_SQL)?;
 
     // Keep the pending subset ordered for both EXISTS and FIFO claims,
     // including databases that have already applied v1.
@@ -1709,7 +1763,7 @@ mod tests {
         let transcript = db
             .insert_transcript_queue_item("url", "{}", "queued", 0)
             .unwrap();
-        db.claim_next_queued_item().unwrap().unwrap();
+        db.claim_next_queued_item(&[]).unwrap().unwrap();
         db.claim_next_queued_transcript_item().unwrap().unwrap();
         assert!(
             db.schedule_queue_item_retry(&download.id, 1, 123, "error")
@@ -1722,6 +1776,30 @@ mod tests {
         assert!(!db.has_parked_queue_items(&[], false).unwrap());
         assert!(!db.has_parked_transcript_items(&[]).unwrap());
         assert!(db.has_parked_queue_items(&[], true).unwrap());
+    }
+
+    #[test]
+    fn existing_watches_keep_their_seen_videos_after_migration() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.lock_conn()
+                .unwrap()
+                .execute_batch(
+                    "ALTER TABLE watches DROP COLUMN needs_baseline;
+                     INSERT INTO watches (id, url, title, config_json, enabled, created_at)
+                     VALUES ('old', 'https://example.org/list', 'Old', '{}', 0, 'today');
+                     INSERT INTO watch_videos (watch_id, video_id, first_seen_at)
+                     VALUES ('old', 'seen', 1);",
+                )
+                .unwrap();
+        }
+        let db = Database::open(&path).unwrap();
+        let watch = db.get_watch("old").unwrap().unwrap();
+        assert!(!watch.needs_baseline);
+        assert!(!watch.enabled);
+        assert!(db.known_watch_video_ids("old").unwrap().contains("seen"));
     }
 
     #[test]
@@ -1739,22 +1817,27 @@ mod tests {
         drop(old);
         let db = Database::open(&path).unwrap();
         assert_eq!(db.applied_migrations().unwrap(), [1]);
-        assert!(db.has_queued_items().unwrap());
+        assert!(db.automatic_queue_folders().unwrap().is_empty());
+        assert!(db.has_queued_items(&[]).unwrap());
         // Nothing tells whether an older version was running these, so they wait for the user.
         assert!(
             db.has_parked_queue_items(&[], false).unwrap()
                 && db.has_parked_transcript_items(&[]).unwrap()
         );
-        assert_eq!(db.claim_next_queued_item().unwrap().unwrap().id, "a");
+        assert_eq!(db.claim_next_queued_item(&[]).unwrap().unwrap().id, "a");
         assert_eq!(
             db.claim_next_queued_transcript_item().unwrap().unwrap().id,
             "b"
         );
-        assert!(!db.has_queued_items().unwrap() && !db.has_parked_transcript_items(&[]).unwrap());
+        assert!(
+            !db.has_queued_items(&[]).unwrap() && !db.has_parked_transcript_items(&[]).unwrap()
+        );
         // Closing the app in the middle does not turn them into items that the user left waiting.
         drop(db);
         let db = Database::open(&path).unwrap();
-        assert!(db.has_queued_items().unwrap() && !db.has_parked_queue_items(&[], false).unwrap());
+        assert!(
+            db.has_queued_items(&[]).unwrap() && !db.has_parked_queue_items(&[], false).unwrap()
+        );
         assert!(!db.has_parked_transcript_items(&[]).unwrap());
         assert!(db.claim_next_queued_transcript_item().unwrap().is_some());
     }
@@ -2118,7 +2201,7 @@ mod tests {
         assert_eq!(a.sort_order, 0);
         assert_eq!(b.sort_order, 1);
         assert_eq!(c.sort_order, 2);
-        assert!(db.has_queued_items().expect("has queued"));
+        assert!(db.has_queued_items(&[]).expect("has queued"));
 
         // Reorder: put C first, ignore unknown & duplicate IDs, keep A then B after C.
         let reordered = db
@@ -2134,7 +2217,7 @@ mod tests {
 
         // Claim respects new sort_order -> C claimed first.
         let claimed = db
-            .claim_next_queued_item()
+            .claim_next_queued_item(&[])
             .expect("claim")
             .expect("some item");
         assert_eq!(claimed.id, c.id);
@@ -2186,7 +2269,7 @@ mod tests {
             .expect("cancel b");
         db.update_queue_item_status(&a.id, "done", 100.0, None)
             .expect("done a");
-        assert!(!db.has_queued_items().expect("none queued"));
+        assert!(!db.has_queued_items(&[]).expect("none queued"));
 
         // Reset failed & cancelled back to queued.
         let reset = db.reset_failed_queue_items().expect("reset failed");

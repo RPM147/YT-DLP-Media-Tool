@@ -1,7 +1,7 @@
 import {
   cancelStudioJob, isTauriRuntime, listStudioEncoders, parseAppError, probeMediaFile,
   runStudioChapterSplit, runStudioCompress, runStudioTrimClip, runStudioAudioExtract,
-  runStudioSubtitles, runStudioConcat,
+  runStudioCreateSubtitles, runStudioSubtitles, runStudioConcat,
   type TrimClipMode, type AudioExtractFormat, type SubtitleApplyMode, type ConcatMode,
   type HardwareEncoderInfo, type MediaProbeInfo, type StudioEvent, type StudioJobResult,
 } from "../api";
@@ -9,6 +9,7 @@ import { t } from "../i18n/index.svelte";
 import { formatSecondsTimestamp, parseTimestampToSeconds } from "../utils/format";
 import { computeTargetBitratesEstimate } from "../utils/studio";
 import { logsStore } from "./logs.svelte";
+import { speechStore } from "./speech.svelte";
 import { toastStore } from "./toast.svelte";
 
 export type StudioSubTab = "split" | "trim" | "audio" | "subtitles" | "compress" | "merge";
@@ -84,6 +85,7 @@ class StudioStore {
   private probeRevision = 0;
   private encoderRevision = 0;
   private failedJobId: string | null = null;
+  private jobSourcePath = "";
 
   get isActive() {
     return this.status === "running";
@@ -233,6 +235,17 @@ class StudioStore {
     }, send));
   }
 
+  get canCreateSubtitles() {
+    return !this.isActive && !this.probing && !!this.probeInfo?.has_audio &&
+      speechStore.hasModel && !speechStore.status?.runtime_missing.length;
+  }
+
+  async runCreateSubtitles() {
+    const info = this.probeInfo;
+    if (!info || !this.canCreateSubtitles) return;
+    await this.run((job_id, send) => runStudioCreateSubtitles({ job_id, input_path: info.path }, send));
+  }
+
   async runSubtitles() {
     const info = this.probeInfo;
     const subtitle_path = this.subtitlePath.trim();
@@ -352,6 +365,7 @@ class StudioStore {
     this.clearJob();
     const job_id = crypto.randomUUID();
     this.activeJobId = job_id;
+    this.jobSourcePath = this.sourcePath;
     this.status = "running";
     try {
       const result = await start(job_id, (event) => this.handleEvent(event));
@@ -407,6 +421,14 @@ class StudioStore {
         return;
       case "completed":
         this.lastResult = event.result;
+        if (event.result.kind === "subtitle_create" && event.result.outputs[0] &&
+            this.sourcePath === this.jobSourcePath && this.probeInfo?.path === event.result.input_path) {
+          this.subtitlePath = event.result.outputs[0].path;
+          const language = event.result.detected_language;
+          if (!this.subtitleLanguage.trim() && language && /^[a-z]{2,3}$/i.test(language)) {
+            this.subtitleLanguage = language;
+          }
+        }
         this.percent = 100;
         toastStore.success(t("studio.completed"));
         logsStore.append("app", "success", t("studio.completed"));
@@ -417,7 +439,9 @@ class StudioStore {
         break;
       case "error":
         this.failedJobId = event.job_id;
-        this.errorMessage = t("studio.failed", { error: event.message });
+        this.errorMessage = t("studio.failed", {
+          error: event.message.endsWith("No speech was detected") ? t("speech.none") : event.message,
+        });
         this.hardwareFallbackSuggested = event.hardware_fallback_suggested;
         toastStore.error(this.errorMessage);
         logsStore.append("app", "error", this.errorMessage);

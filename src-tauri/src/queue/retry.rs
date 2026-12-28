@@ -40,7 +40,7 @@ fn patterns() -> &'static Patterns {
             r"|name resolution|connection (refused|reset|aborted|timed out)|remote end closed connection",
             r"|timed out|network is unreachable|no route to host",
             r"|(winerror|errno) (10051|10053|10054|10060|10061|10065|11001)\b",
-            r"|\d+ bytes read|content too short|did not get any data blocks|unexpected_eof",
+            r"|\d+ bytes read|content too short|did not get any data blocks|unexpected_eof|invalid_session_id",
         ))
         .expect("valid temporary failure regex"),
     })
@@ -80,6 +80,7 @@ mod tests {
             "[download] Got error: 1048576 bytes read, 2097152 more expected. Giving up after 10 retries",
             "[download] Got error: The read operation timed out",
             "content too short (expected 10 bytes and served 5)",
+            "[download] Got error: [SSL: INVALID_SESSION_ID] invalid session id (_ssl.c:1087). Giving up after 10 retries",
         ] {
             let waits: Vec<_> = (0..4).map(|n| delay(message, n)).collect();
             assert_eq!(waits, [Some(30), Some(120), Some(600), None], "{message}");
