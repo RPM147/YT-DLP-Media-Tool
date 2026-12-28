@@ -402,7 +402,7 @@ describe("following channels and playlists", () => {
 });
 
 describe("app update notice", () => {
-  const update = { current_version: "3.6.3", latest_version: "3.7.0", latest_tag: "v3.7.0", update_available: true, release_url: "" };
+  const update = { current_version: "3.7.0", latest_version: "3.8.0", latest_tag: "v3.8.0", update_available: true, release_url: "" };
 
   it("appears after the daily check without starting anything", async () => {
     vi.useFakeTimers({ now: new Date("2026-12-23T08:00:00Z") });
@@ -417,28 +417,28 @@ describe("app update notice", () => {
 
     const comp = mount(ToolStatusBanner, { target: document.body });
     flushSync();
-    expect(document.body.textContent).toContain("Version 3.7.0 is available. You have 3.6.3.");
+    expect(document.body.textContent).toContain("Version 3.8.0 is available. You have 3.7.0.");
     settingsStore.data = { ...createDefaultSettings(), check_app_updates: false };
     flushSync();
-    expect(document.body.textContent).not.toContain("3.7.0");
+    expect(document.body.textContent).not.toContain("3.8.0");
     settingsStore.data = createDefaultSettings();
     flushSync();
-    toolsStore.appUpdate = { ...update, latest_version: "3.6.3", update_available: false };
+    toolsStore.appUpdate = { ...update, latest_version: "3.7.0", update_available: false };
     button("Open update").click();
     expect(uiStore.settingsTab).toBe("tools");
-    await vi.waitFor(() => expect(toolsStore.appUpdate?.latest_version).toBe("3.7.0"));
+    await vi.waitFor(() => expect(toolsStore.appUpdate?.latest_version).toBe("3.8.0"));
     expect(sent("check_app_update")).toHaveLength(3);
     toolsStore.openAppUpdate();
     expect(sent("check_app_update")).toHaveLength(3);
     expect(sent("download_app_update")).toEqual([]);
     document.querySelector<HTMLButtonElement>('button[aria-label="Close"]')!.click();
     flushSync();
-    expect(document.body.textContent).not.toContain("3.7.0");
+    expect(document.body.textContent).not.toContain("3.8.0");
     vi.advanceTimersByTime(24 * 60 * 60 * 1000);
-    replies.check_app_update = { ...update, latest_version: "3.8.0" };
+    replies.check_app_update = { ...update, latest_version: "3.9.0" };
     await toolsStore.checkAppUpdateQuietly();
     flushSync();
-    expect(document.body.textContent).toContain("3.8.0");
+    expect(document.body.textContent).toContain("3.9.0");
     await unmount(comp);
   });
 

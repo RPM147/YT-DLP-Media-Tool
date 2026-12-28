@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-28
+
 ### Added
 
 - Videos without subtitles can get a transcript from their speech. Recognition runs on your computer after you download a model in Settings → Transcripts. Followed lists wait 24 hours for subtitles first.
@@ -201,7 +203,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 For Python releases V1.0 through V2.3, see the [legacy-python-v2.3] tag.
 
-[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.3...HEAD
+[Unreleased]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.7.0...HEAD
+[3.7.0]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.3...v3.7.0
 [3.6.3]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.2...v3.6.3
 [3.6.2]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.1...v3.6.2
 [3.6.1]: https://github.com/RPM147/YT-DLP-Media-Tool/compare/v3.6.0...v3.6.1

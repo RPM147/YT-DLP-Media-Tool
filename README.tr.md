@@ -1,14 +1,14 @@
-# RPM's Media Tool v3.6
+# RPM's Media Tool v3.7
 
 [English](README.md) | **Türkçe**
 
-Windows x64’te video ve ses indirin, indirmeleri kurallarla klasörlere ayırın ve toplu işleri zamanlayın. Transkript arşivinizde aradığınız bölümü bulun, o noktadan oynatın veya klibi FFmpeg Stüdyosunda düzenleyin. 3.6.3 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
+Windows x64’te video ve ses indirin, indirmeleri kurallarla klasörlere ayırın ve toplu işleri zamanlayın. Transkript arşivinizde aradığınız bölümü bulun, o noktadan oynatın veya klibi FFmpeg Stüdyosunda düzenleyin. 3.7.0 sürümü Rust, Tauri v2 ve Svelte 5 kullanır. Varsayılan dil İngilizcedir. **Settings → General → Language** bölümünden Türkçeyi seçebilirsiniz.
 
 Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde](CHANGELOG.md) bulabilirsiniz.
 
 ## Windows kurulumu
 
-1. [v3.6.3 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.6.3) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.6.3/RPMs-Media-Tool_3.6.3_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.6.3/RPMs-Media-Tool_3.6.3_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
+1. [v3.7.0 sürümünden](https://github.com/RPM147/YT-DLP-Media-Tool/releases/tag/v3.7.0) [Windows x64 kurulum paketini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.7.0/RPMs-Media-Tool_3.7.0_x64-setup.exe) ve [SHA256 özetini](https://github.com/RPM147/YT-DLP-Media-Tool/releases/download/v3.7.0/RPMs-Media-Tool_3.7.0_x64-setup.exe.sha256) indirin. Çalıştırmadan önce dosyayı doğrulayın. NSIS kurulumunda İngilizce veya Türkçe seçin. Kurulum geçerli kullanıcıya yapılır. WebView2 eksikse kurulum programı gerekli yükleyiciyi indirir.
 2. **RPM's Media Tool** uygulamasını açın. Üstte eksik araç uyarısı görürseniz **Eksiklerin Tümünü Kur** seçeneğine tıklayın. Bu işlem internet bağlantısı gerektirir. FFmpeg arşivi `ffmpeg`, `ffprobe` ve `ffplay` araçlarını birlikte kurar.
 3. **Ayarlar → Araçlar & Güncelleme** bölümünden araç yollarını ve sürümlerini kontrol edin. Uygulamanın sürümünü GitHub'daki son sürümle karşılaştırmak için **Güncellemeleri Denetle** düğmesine tıklayın. Yönetilen `yt-dlp` kopyasını güncellemek için yanındaki **Yeniden Kur / Güncelle** düğmesini kullanın. Uygulama açıkken günde bir kez GitHub'a yeni `yt-dlp` sürümü olup olmadığını sorar ve varsa üstte haber verir. Siz **Güncelle** düğmesine tıklamadan hiçbir şey kurulmaz. Uygulamanın yeni sürümleri de aynı şekilde denetlenir ve bildirilir. İki denetimi de bu bölümden kapatabilirsiniz.
 4. **İndir** sayfasına bir bağlantı yapıştırın, biçimi ve çıktı klasörünü seçin. **Şimdi İndir** veya **Kuyruğa Ekle** düğmesine tıklayın.
@@ -16,7 +16,7 @@ Her sürümdeki yenilikleri ve hata düzeltmelerini [değişiklik günlüğünde
 Kurulum paketi dijital imza taşımaz. İndirme klasöründe aşağıdaki PowerShell komutunu çalıştırın ve sonucu özet dosyasındaki ilk değerle karşılaştırın. Beş harici araç ayrıca kurulur ve birkaç yüz MiB ek alan gerektirebilir.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.6.3_x64-setup.exe
+Get-FileHash -Algorithm SHA256 .\RPMs-Media-Tool_3.7.0_x64-setup.exe
 ```
 
 ### Araçların seçim sırası
@@ -61,6 +61,13 @@ Uygulama güncellemeleri, araç indirmeleri ve günlük güncelleme denetimleri,
 **Masaüstü özellikleri** arasında sistem tepsisi denetimleri, isteğe bağlı tepsiye küçültme, isteğe bağlı olarak Windows ile tepside başlatma, Windows görev çubuğunda ilerleme ve tamamlanma bildirimleri bulunur. Varsayılan olarak uygulama indirme, transkript ve FFmpeg Stüdyosu işlemleri sırasında veya kuyruğun başlama saatini beklerken Windows’un uyku moduna geçmesini önler. Ekran yine de kapanabilir. Uygulama içinde `Ctrl+K` ile **Komut paleti** açılır.
 
 Catppuccin Mocha veya Latte temasını ve vurgu rengini seçebilirsiniz. Erişim yetkiniz olan özel medya için tarayıcı profili veya Netscape biçiminde bir `cookies.txt` dosyası kullanabilirsiniz. Uygulama çerez kaynağı seçiminizi `settings.json` dosyasına kaydeder ve her açılışta geri yükler. Tarayıcı veritabanı kilitliyse uygulama yeniden deneme veya kaynak değiştirme seçeneklerini sunar. **Ayarlar → Genel** bölümünden taşınabilir ayarlarınızı bir JSON dosyasına yedekleyebilirsiniz.
+
+### v3.7 ile gelen yenilikler
+
+- **Konuşmadan transkript:** Altyazısı olmayan videoların transkriptini bilgisayarınızda, Stüdyoda da SRT dosyasını konuşmadan oluşturun.
+- **İndirme geçmişi:** Dosyası yerinde olmayan kayıtları görün ve kayıtları tek tek kaldırın. İsterseniz dosyayı da kaldırın.
+- **Takip listelerinin yedeği:** Taşınabilir yedekler artık takip ettiğiniz kanalları ve oynatma listelerini de içerir.
+- **Disk alanı sınırı:** Diskte yer azaldığında otomatik indirmeler bekler.
 
 ### v3.6 ile gelen yenilikler
 
@@ -168,6 +175,7 @@ Tüm fazlar tamamlandı. [Python v2.3 kaynak koduna](https://github.com/RPM147/Y
 | v3.4 | Görsel bölüm ve zaman çizelgesi kırpıcısı, FFmpeg Stüdyosu (kayıpsız bölüm bölücü ve iki geçişli yazılım / donanım kodlayıcılı hedef boyut sıkıştırıcısı), hazır ve özel LLM istem tarifleri, CI ve test güvenilirlik iyileştirmeleri | Tamamlandı |
 | v3.5 | FFmpeg Stüdyosu v2, transkriptte zaman damgasından oynatma ve A/B noktalarıyla klip seçimi, geri alınabilen otomatik yönlendirme kuralları, komut paleti ve taşınabilir JSON ayar yedekleri | Tamamlandı |
 | v3.6 | Kanal ve oynatma listesi takibi, başarısız indirmeleri otomatik yeniden deneme, uygulama sürümü bildirimi ve isteğe bağlı Windows ile başlatma | Tamamlandı |
+| v3.7 | Konuşmadan transkript ve SRT dosyası, geçmiş kayıtlarını tek tek kaldırma, yedekte takip listeleri ve otomatik indirmeler için disk alanı sınırı | Tamamlandı |
 
 ## Katkılar ve lisans
 
