@@ -95,7 +95,9 @@ async fn publishes_bom_free_srt_beside_audio_without_overwriting() {
     let file = &result.outputs[0];
     assert_eq!(
         Path::new(&file.path),
-        s.dir.path().join("Çağrı 日本語.tr (2).srt")
+        dunce::canonicalize(s.dir.path())
+            .unwrap()
+            .join("Çağrı 日本語.tr (2).srt")
     );
     let text = fs::read_to_string(&file.path).unwrap();
     assert!(text.starts_with("1\n") && text.contains("Çığ"));
